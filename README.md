@@ -538,9 +538,12 @@ assert (z * z.conj()).real.tolist() == [5.0, 25.0]
 ## 存储与张量视图
 
 `Storage` 管理自有内存、借用的缓冲区或 DLPack 张量的生命周期。
-`TensorDesc` 保存元素类型、形状、字节偏移和步长。CPU 内核借用包含地址的 `TensorView`，
-设备内核另行接收不透明的缓冲区句柄。每个张量有自己的描述符，
-切片只创建新视图，并持有根张量的引用。多次切片仍直接引用同一个根张量。
+每个张量持有一份 `Layout`，保存形状、元素类型、字节步长和偏移。
+切片只创建新布局和张量对象，多次切片仍直接引用同一个根张量。
+
+算子推导使用 `AbstractValue`，只需要形状、元素类型和弱类型标志。
+执行时 `View(backend)` 借用布局和数据。`CpuView` 包含主机地址，
+CUDA 和 Metal 视图使用设备缓冲区句柄。详见[算子设计](docs/op.md#31-tensorlayoutview-与-abstractvalue)。
 
 ```python
 from zigo import Tensor
@@ -810,7 +813,9 @@ uv build
 - `src/scalar.zig` 处理 Python 标量与 Zig 数值之间的转换。
 - `src/core/device.zig` 和 `src/core/storage/` 管理设备资源，`src/storage.zig` 适配 Python 资源。
 - `src/dlpack.zig` 处理 CPU、CUDA 张量与 DLPack 胶囊之间的导入和导出。
-- `src/tensor_view.zig` 负责多维布局、广播、切片组合和元素寻址。
+- `src/core/shape.zig` 和 `src/core/layout.zig` 负责维度校验、广播、切片组合和字节偏移计算。
+- `src/core/view.zig` 定义各后端借用的视图和 CPU 元素访问接口。
+- `src/dispatch/abstract.zig` 定义原语推导使用的逻辑类型。
 - `src/dimensions.zig` 解析嵌套序列、维度参数和多维索引。
 - `src/tensor.zig` 定义原生张量类型、序列接口和视图权限。
 - `src/bindings/dispatch.zig` 生成 Python 方法表和数值槽，处理参数、结果分配和写回。

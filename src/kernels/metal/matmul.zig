@@ -1,9 +1,8 @@
 //! FP32 resident Metal matmul. All MPS objects stay live under the local
 //! autorelease pool until the command buffer has finished.
 const core = @import("../../root.zig");
-const View = core.TensorView;
+const View = core.View(.metal);
 const device = @import("../../core/device.zig");
-const api = @import("../../dispatch/kernel_api.zig");
 const metal = @import("../../core/storage/metal.zig");
 const send = metal.send;
 const matrix = @import("../device_matrix.zig");
@@ -28,21 +27,21 @@ fn bind(buffer: device.Buffer, offset: usize, desc: Id) device.Error!Id {
     return send(?Id, try alloc("MPSMatrix"), "initWithBuffer:offset:descriptor:", .{ buffer.handle, offset, desc }) orelse error.MetalFailure;
 }
 
-pub fn run(dst: View, a: View, b: View, buffers: api.Resident) device.Error!void {
-    const dev = device.Device{ .location = buffers.dst.location };
+pub fn run(dst: View, a: View, b: View) device.Error!void {
+    const dev = device.Device{ .location = dst.data.location };
     const gpu = try dev.metalDevice();
     if (dst.len() == 0) return;
-    const start: usize = @intCast(dst.offset);
-    if (a.shape[a.ndim - 1] == 0) {
-        const bytes = try metal.bytes(buffers.dst);
+    const start: usize = @intCast(dst.layout.offset);
+    if (a.layout.shape.axes[a.layout.shape.rank - 1] == 0) {
+        const bytes = try metal.bytes(dst.data);
         @memset(bytes[start..][0..dst.nbytes()], 0);
         return;
     }
-    var left = try matrix.Input.init(a, buffers.a);
+    var left = try matrix.Input.init(a.layout, a.data);
     defer left.deinit();
-    var right = try matrix.Input.init(b, buffers.b.?);
+    var right = try matrix.Input.init(b.layout, b.data);
     defer right.deinit();
-    const plan = core.MatmulPlan.initPrepared(matrix.dense(a), matrix.dense(b), dst.dtype, dst.dims());
+    const plan = core.MatmulPlan.initPrepared(matrix.dense(a.layout), matrix.dense(b.layout), dst.layout.dtype, dst.dims());
     const pool = send(?Id, try class("NSAutoreleasePool"), "new", .{}) orelse return error.OutOfMemory;
     defer send(void, pool, "drain", .{});
     const op = send(?Id, try alloc("MPSMatrixMultiplication"), "initWithDevice:transposeLeft:transposeRight:resultRows:resultColumns:interiorColumns:alpha:beta:", .{
@@ -61,7 +60,7 @@ pub fn run(dst: View, a: View, b: View, buffers: api.Resident) device.Error!void
         defer send(void, lhs, "release", .{});
         const rhs = try bind(right.buffer, offset_b, desc_b);
         defer send(void, rhs, "release", .{});
-        const out = try bind(buffers.dst, offset_c, desc_c);
+        const out = try bind(dst.data, offset_c, desc_c);
         defer send(void, out, "release", .{});
         send(void, op, "encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:", .{ command, lhs, rhs, out });
     }

@@ -24,7 +24,7 @@ const Matrix = struct {
     cols: usize,
 };
 
-pub fn run(comptime T: type, plan: *const Plan, out: [*]align(1) T) bool {
+pub fn run(comptime T: type, plan: *const Plan, inputs: [2][*]const u8, out: [*]align(1) T) bool {
     const low = @sizeOf(T) == 2;
     const Acc = if (low) f32 else T;
     const lanes = comptime isa.vectorLength(Acc) orelse return false;
@@ -42,7 +42,7 @@ pub fn run(comptime T: type, plan: *const Plan, out: [*]align(1) T) bool {
     if (trial.choice == .opposite_axis) schedule = schedule.alternate(batches, plan.rows, plan.cols, K.nr);
     if (trial.choice == .pack_rhs) direct = false;
     if (!low and direct and schedule.workers == 1) {
-        for (0..batches) |batch| small.run(T, plan, out, batch, 0, 0, plan.rows, plan.cols);
+        for (0..batches) |batch| small.run(T, plan, inputs, out, batch, 0, 0, plan.rows, plan.cols);
         trial.finish();
         return true;
     }
@@ -67,13 +67,14 @@ pub fn run(comptime T: type, plan: *const Plan, out: [*]align(1) T) bool {
     // scalar fallback. The shared B area is optional and repacked each call.
     const scratch = submission.buffers().per_worker.reserve(Acc, count * scratch_len) catch return false;
     const prefetch = trial.choice == .prefetch;
-    const shared = if (direct) null else Shared(T, K).prepare(&submission, plan, schedule, mc, prefetch);
+    const shared = if (direct) null else Shared(T, K).prepare(&submission, plan, inputs[1], schedule, mc, prefetch);
     const job = Job(T, K){
         .shared = shared,
         .direct = direct,
         .prefetch = prefetch,
         .transpose_a = transpose_a,
         .plan = plan,
+        .inputs = inputs,
         .out = out,
         .mc = mc,
         .nc = nc,
@@ -92,6 +93,7 @@ fn Job(comptime T: type, comptime K: type) type {
     const Acc = if (low) f32 else T;
     return struct {
         plan: *const Plan,
+        inputs: [2][*]const u8,
         out: [*]align(1) T,
         mc: usize,
         nc: usize,
@@ -139,7 +141,7 @@ fn Job(comptime T: type, comptime K: type) type {
             scratch: []Acc,
         ) void {
             const p = self.plan;
-            if (!low and self.direct) return small.run(T, p, self.out, batch, row, col, m, n);
+            if (!low and self.direct) return small.run(T, p, self.inputs, self.out, batch, row, col, m, n);
             const a = p.left.position(batch) + @as(isize, @intCast(row)) * p.row_step;
             const b = p.right.position(batch) + @as(isize, @intCast(col)) * p.col_step;
             const dst = self.out + (batch * p.rows + row) * p.cols + col;
@@ -153,21 +155,21 @@ fn Job(comptime T: type, comptime K: type) type {
                 const pack_a = low or self.transpose_a;
                 const mat = if (pack_a) blk: {
                     if (isa.has_avx2 and self.transpose_a) {
-                        avx2.pack(T, Acc, scratch.ptr, size, m, size, p.left.data, base, p.left_step);
+                        avx2.pack(T, Acc, scratch.ptr, size, m, size, self.inputs[0], base, p.left_step);
                     } else if (low) {
                         for (0..m) |i| {
-                            half.widen(T, scratch[i * size ..][0..size], p.left.data, base + @as(isize, @intCast(i)) * p.row_step, p.left_step);
+                            half.widen(T, scratch[i * size ..][0..size], self.inputs[0], base + @as(isize, @intCast(i)) * p.row_step, p.left_step);
                         }
                     } else unreachable;
                     break :blk Matrix{ .data = @ptrCast(scratch.ptr), .row_step = @intCast(size * @sizeOf(Acc)), .left_step = @sizeOf(Acc), .cols = if (low) n else p.cols };
-                } else Matrix{ .data = p.left.data, .row_step = p.row_step, .left_step = p.left_step, .cols = p.cols };
+                } else Matrix{ .data = self.inputs[0], .row_step = p.row_step, .left_step = p.left_step, .cols = p.cols };
                 var j: usize = 0;
                 while (j < n) : (j += K.nr) {
                     const width = @min(K.nr, n - j);
                     const offset = b + @as(isize, @intCast(depth)) * p.right_step + @as(isize, @intCast(j)) * p.col_step;
                     var panel: [max_kc * K.nr]Acc align(64) = undefined;
                     const rhs = if (self.shared) |*buf| buf.at(batch, col + j, depth) else blk: {
-                        K.pack(T, &panel, p.right.data, offset, p.right_step, p.col_step, size, width, self.prefetch);
+                        K.pack(T, &panel, self.inputs[1], offset, p.right_step, p.col_step, size, width, self.prefetch);
                         break :blk &panel;
                     };
                     K.update(mat, if (pack_a) 0 else base, rhs, c + j, m, depth != 0, size, width);
@@ -321,12 +323,11 @@ test "packed GEMM covers row, depth and vector tails across blocks" {
         var y: [n]T = undefined;
         for (&x, 0..) |*v, i| v.* = @floatFromInt(i % 13);
         for (&y, 0..) |*v, i| v.* = @floatFromInt(i % 7);
-        var left = core.TensorView.fromBytes(std.mem.sliceAsBytes(&x), dtype);
-        left.setContiguous(&.{ max_mc + 1, 1 });
-        const right = core.TensorView.fromBytes(std.mem.sliceAsBytes(&y), dtype);
+        const left = core.Layout.dense(dtype, &.{ max_mc + 1, 1 });
+        const right = core.Layout.vector(dtype, n);
         const plan = try core.MatmulPlan.init(left.broadcastTo(&.{ max_mc + 1, max_kc + 1 }).?, right.broadcastTo(&.{ max_kc + 1, n }).?);
         var out: [x.len * n]T = @splat(std.math.nan(T));
-        try std.testing.expect(run(T, &plan, &out));
+        try std.testing.expect(run(T, &plan, .{ std.mem.sliceAsBytes(&x).ptr, std.mem.sliceAsBytes(&y).ptr }, &out));
         for (x, 0..) |a, i| {
             for (y, 0..) |b, j| try std.testing.expectEqual(a * b * (max_kc + 1), out[i * n + j]);
         }
@@ -334,7 +335,7 @@ test "packed GEMM covers row, depth and vector tails across blocks" {
 }
 
 test "shared right panels are padded, batch-specific and bounded" {
-    const View = @import("../../root.zig").TensorView;
+    const Layout = @import("../../root.zig").Layout;
     const K = Kernel(f32, 8, false);
     const Packed = Shared(f32, K);
     defer parallel.shutdown();
@@ -344,15 +345,14 @@ test "shared right panels are padded, batch-specific and bounded" {
     // The B view is [2, 3, 17] with a non-unit column stride.
     var values: [2 * 17 * 3]f32 = undefined;
     for (&values, 0..) |*x, i| x.* = @floatFromInt(i);
-    var right = View.fromBytes(std.mem.sliceAsBytes(&values), .float32);
-    right.setContiguous(&.{ 2, 3, 17 });
+    var right = Layout.dense(.float32, &.{ 2, 3, 17 });
     right.strides[1] = 4;
     right.strides[2] = 3 * 4;
-    const scalar = View.fromBytes(std.mem.asBytes(&values[0]), .float32);
+    const scalar = Layout.vector(.float32, 1);
     const left = scalar.broadcastTo(&.{ 2, 96, 3 }).?;
     const plan = try Plan.init(left, right);
     const schedule = Schedule{ .workers = 4, .by_col = false, .grain = 24, .stripes = 4, .units = 8 };
-    const shared = Packed.prepare(&submission, &plan, schedule, 96, false) orelse return error.TestUnexpectedResult;
+    const shared = Packed.prepare(&submission, &plan, std.mem.sliceAsBytes(&values).ptr, schedule, 96, false) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(f32, 48), shared.at(0, 16, 0)[0]);
     try std.testing.expectEqual(@as(f32, 99), shared.at(1, 16, 0)[0]);
     try std.testing.expectEqual(@as(f32, 101), shared.at(1, 16, 0)[2 * K.nr]);
@@ -360,10 +360,10 @@ test "shared right panels are padded, batch-specific and bounded" {
 
     values[0] = 123;
     const repeated = try Plan.init(left, right.select(0, 0));
-    const reused = Packed.prepare(&submission, &repeated, schedule, 96, false) orelse return error.TestUnexpectedResult;
+    const reused = Packed.prepare(&submission, &repeated, std.mem.sliceAsBytes(&values).ptr, schedule, 96, false) orelse return error.TestUnexpectedResult;
     try std.testing.expect(reused.data.ptr == shared.data.ptr);
     try std.testing.expectEqual(@as(f32, 123), reused.at(0, 0, 0)[0]);
     try std.testing.expect(reused.at(0, 0, 0) == reused.at(1, 0, 0));
     const big = try Plan.init(scalar.broadcastTo(&.{ 2, 96, 4096 }).?, scalar.broadcastTo(&.{ 4096, 1024 }).?);
-    try std.testing.expect(Packed.prepare(&submission, &big, schedule, 96, false) == null);
+    try std.testing.expect(Packed.prepare(&submission, &big, std.mem.sliceAsBytes(&values).ptr, schedule, 96, false) == null);
 }

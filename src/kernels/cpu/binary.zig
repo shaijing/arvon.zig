@@ -5,7 +5,7 @@ const core = @import("../../root.zig");
 const iterator = @import("../../core/iterator.zig");
 const vectorized = @import("vectorized.zig");
 const parallel = @import("parallel.zig");
-const View = core.TensorView;
+const View = core.CpuView;
 const Error = parallel.Error;
 
 inline fn load(comptime T: type, ptr: [*]const u8) T {
@@ -44,7 +44,7 @@ fn Kernel(comptime T: type, comptime op: core.Op) type {
                 if (self.mixed) {
                     try self.tail(&s, 0, true);
                 } else {
-                    const done = if (self.it.layout == .strided) 0 else try vectorized.prefix(T, op, &s, self.check);
+                    const done = if (self.it.pattern == .strided) 0 else try vectorized.prefix(T, op, &s, self.check);
                     try self.tail(&s, done, false);
                 }
             }
@@ -62,19 +62,19 @@ fn Kernel(comptime T: type, comptime op: core.Op) type {
 }
 
 pub fn run(comptime op: core.Op, dtype: core.DType, dst: View, a: View, b: View) Error!void {
-    std.debug.assert(dst.dtype == dtype);
+    std.debug.assert(dst.layout.dtype == dtype);
     const it = iterator.TensorIterator.init(&dst, &a, &b);
     if (it.len == 0) return;
     switch (dtype) {
         inline else => |d| {
             const T = d.Type();
             const K = Kernel(T, op);
-            const mixed = a.dtype != d or b.dtype != d;
+            const mixed = a.layout.dtype != d or b.layout.dtype != d;
             var kernel: K = .{
                 .it = &it,
                 .mixed = mixed,
-                .lhs = if (mixed) reader(T, a.dtype) else undefined,
-                .rhs = if (mixed) reader(T, b.dtype) else undefined,
+                .lhs = if (mixed) reader(T, a.layout.dtype) else undefined,
+                .rhs = if (mixed) reader(T, b.layout.dtype) else undefined,
                 .check = true,
             };
             // A full read-only pass ensures overflow, conversion or division
@@ -91,9 +91,11 @@ test "SIMD prefix and scalar tail preserve integer overflow atomicity" {
     inline for (.{ core.DType.int8, core.DType.uint8, core.DType.int16, core.DType.uint16, core.DType.int32, core.DType.uint32, core.DType.int64, core.DType.uint64 }) |d| {
         const T = d.Type();
         var data: [69]T = @splat(3);
-        var view = View.fromBytes(std.mem.sliceAsBytes(&data), d);
+        const layout = core.Layout.vector(d, data.len);
+        var view = View{ .data = std.mem.sliceAsBytes(&data).ptr, .layout = &layout };
         view.writable = true;
-        const scalar = View.fromBytes(std.mem.asBytes(&@as(T, 1)), d).broadcastTo(view.dims()).?;
+        const expanded = core.Layout.vector(d, 1).broadcastTo(view.dims()).?;
+        const scalar = View{ .layout = &expanded, .data = std.mem.asBytes(&@as(T, 1)).ptr };
         try run(.add, d, view, view, scalar);
         try std.testing.expectEqualSlices(T, &@as([69]T, @splat(4)), &data);
         try run(.sub, d, view, view, scalar);
@@ -111,9 +113,11 @@ test "parallel ranges, unaligned floats, and late division failure" {
     const n = 2 * 128 * 1024 + 7;
     const raw = try std.testing.allocator.alloc(u8, 1 + n * @sizeOf(f32));
     defer std.testing.allocator.free(raw);
-    var view = View.fromBytes(raw[1..], .float32);
+    const layout = core.Layout.vector(.float32, n);
+    var view = View{ .data = raw[1..].ptr, .layout = &layout };
     view.writable = true;
-    const scalar = View.fromBytes(std.mem.asBytes(&@as(f32, 3)), .float32).broadcastTo(view.dims()).?;
+    const expanded = core.Layout.vector(.float32, 1).broadcastTo(view.dims()).?;
+    const scalar = View{ .layout = &expanded, .data = std.mem.asBytes(&@as(f32, 3)).ptr };
     try run(.mul, .float32, view, scalar, scalar);
     try run(.div, .float32, view, view, scalar);
     for (0..n) |i| try std.testing.expectEqual(3, view.read(f32, i));
@@ -125,12 +129,16 @@ test "parallel ranges, unaligned floats, and late division failure" {
 
 test "mixed strided inputs and transposed destination" {
     var data: [6]f64 = @splat(-1);
-    var dst = View.external(.float64, @intFromPtr(&data), &.{ 3, 2 }, &.{ 8, 24 }).?;
+    var origin: usize = undefined;
+    const layout = core.Layout.external(.float64, @intFromPtr(&data), &.{ 3, 2 }, &.{ 8, 24 }, &origin).?;
+    var dst = View{ .data = @ptrFromInt(origin), .layout = &layout };
     dst.writable = true;
     const x = [_]i16{ 1, 2, 3, 4, 5, 6 };
     const y = [_]f32{ 10, 20 };
-    const a = View.fromBytes(std.mem.sliceAsBytes(&x), .int16).reshaped(dst.dims()).?.sliceAxis(0, 2, 3, -1);
-    const b = View.fromBytes(std.mem.sliceAsBytes(&y), .float32).broadcastTo(dst.dims()).?;
+    const reversed = core.Layout.dense(.int16, dst.dims()).sliceAxis(0, 2, 3, -1);
+    const a = View{ .data = std.mem.sliceAsBytes(&x).ptr, .layout = &reversed };
+    const row = core.Layout.vector(.float32, 2).broadcastTo(dst.dims()).?;
+    const b = View{ .data = std.mem.sliceAsBytes(&y).ptr, .layout = &row };
     try run(.add, .float64, dst, a, b);
     try std.testing.expectEqualSlices(f64, &.{ 15, 13, 11, 26, 24, 22 }, &data);
 }

@@ -1,5 +1,5 @@
 //! CPython device names and explicit storage transfers. A resident operand
-//! carries only layout metadata through TensorView. All device access uses the
+//! carries only layout metadata through Layout. All device access uses the
 //! opaque handle owned by the root storage.
 const std = @import("std");
 const py = @import("py");
@@ -10,7 +10,7 @@ const failure = @import("dispatch.zig").failure;
 const Obj = pyz.Object;
 const Location = core.DeviceLocation;
 const Buffer = core.device.Buffer;
-const View = core.TensorView;
+const Layout = core.Layout;
 
 pub fn parse(obj: Obj) ?Location {
     if (py.PyType_IsSubtype(obj.*.ob_type, &py.PyUnicode_Type) == 0) {
@@ -34,52 +34,51 @@ pub fn get(obj: Obj, _: ?*anyopaque) callconv(.c) Obj {
     };
 }
 
-fn copy(dst: ?Buffer, out: View, src: ?Buffer, in: View) !void {
-    const dev = core.Device{ .location = if (dst) |buf| buf.location else src.?.location };
-    try dev.copy(dst orelse try Buffer.host(out), out, src orelse try Buffer.host(in), in);
+/// Device-to-device assignment uses a snapshot because two imported
+/// buffers can alias even if the two Python owners are unrelated.
+pub fn assign(obj: Obj, out: *const Layout, src: Buffer, input: *const Layout) !void {
+    const dst = try T.header(obj).resource();
+    const dev = core.Device{ .location = dst.location };
+    if (src.location == .cpu) return dev.copy(dst, out, src, input);
+    if (!src.location.eql(dst.location)) return error.DeviceMismatch;
+    var tmp = try dev.allocate(input.nbytes());
+    defer tmp.deinit(core.memory.allocator);
+    const dense = Layout.dense(input.dtype, input.dims());
+    try dev.copy(tmp.buffer().?, &dense, src, input);
+    return dev.copy(dst, out, tmp.buffer().?, &dense);
 }
 
-/// Copy into a device tensor. Snapshot a device source before writing an
-/// arbitrary slice, since two DLPack leases may refer to the same allocation.
-pub fn assign(obj: Obj, out: View, src: ?Buffer, in: View) !void {
-    const dst = T.buffer(obj).?;
-    if (src) |input| {
-        if (!input.location.eql(dst.location)) return error.DeviceMismatch;
-        const dev = core.Device{ .location = dst.location };
-        var tmp = try dev.allocate(in.nbytes());
-        defer tmp.deinit(core.memory.allocator);
-        var dense = View{ .data = (&[_]u8{}).ptr, .dtype = in.dtype, .writable = true };
-        dense.setContiguous(in.dims());
-        try dev.copy(tmp.buffer().?, dense, input, in);
-        return dev.copy(dst, out, tmp.buffer().?, dense);
-    }
-    try copy(dst, out, null, in);
+fn transferData(dst: Obj, src: Obj) !void {
+    const out = T.header(dst);
+    const input = T.header(src);
+    const dev = core.Device{ .location = if (T.location(dst) == .cpu) T.location(src) else T.location(dst) };
+    try dev.copy(try out.resource(), &out.layout, try input.resource(), &input.layout);
 }
 
 pub fn transfer(obj: Obj, target: Location, force_copy: bool) Obj {
     const h = T.header(obj);
     const from = T.location(obj);
     if (from.eql(target) and !force_copy) return T.retain(obj);
-    if (from == .cpu and target == .cpu) return T.convert(obj.*.ob_type, h.view(), h.desc.meta.dtype);
+    if (from == .cpu and target == .cpu) return T.convert(obj.*.ob_type, h.view(), h.layout.dtype);
     if (h.node != null) return pyz.fail(py.PyExc_RuntimeError, "detach() before transferring a tensor that requires gradients");
     if (from != .cpu and target != .cpu and !from.eql(target))
         return pyz.fail(py.PyExc_ValueError, "transfer through cpu() before switching accelerators");
-    const result = T.allocateAt(obj.*.ob_type, h.desc.meta.dims(), h.desc.meta.dtype, target);
+    const result = T.allocateAt(obj.*.ob_type, h.layout.dims(), h.layout.dtype, target);
     if (result == null) return null;
-    copy(T.buffer(result), T.header(result).view(), T.buffer(obj), h.view()) catch |err| {
+    transferData(result, obj) catch |err| {
         pyz.decref(result);
         return failure(err);
     };
     return result;
 }
 
-pub fn readItem(obj: Obj, view: View, index: usize, out: []u8) !void {
-    var scalar = view;
-    scalar.offset = view.position(index);
-    scalar.ndim = 0;
-    var local = View.fromBytes(out, view.dtype);
-    local.writable = true;
-    try copy(null, local, T.buffer(obj), scalar);
+pub fn readItem(obj: Obj, layout: *const Layout, index: usize, out: []u8) !void {
+    var scalar = Layout.dense(layout.dtype, &.{});
+    scalar.offset = layout.position(index);
+    const local = Layout.dense(layout.dtype, &.{});
+    const dev = core.Device{ .location = T.location(obj) };
+    const dst = try Buffer.host(.{ .data = out.ptr, .layout = &local, .writable = true });
+    try dev.copy(dst, &local, try T.header(obj).resource(), &scalar);
 }
 
 fn to(obj: Obj, args: Obj, kwargs: Obj) callconv(.c) Obj {

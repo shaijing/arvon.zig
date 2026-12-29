@@ -1,7 +1,8 @@
 //! Physical placement, scoped device selection and explicit synchronous
 //! transfers. Device memory is opaque to CPU kernels and Python buffers.
 const std = @import("std");
-const View = @import("../tensor_view.zig").TensorView;
+const Layout = @import("layout.zig").Layout;
+const Host = @import("view.zig").View(.cpu);
 const storage = @import("storage.zig");
 const cuda_api = @import("storage/cuda.zig");
 const metal_api = @import("storage/metal.zig");
@@ -38,11 +39,13 @@ pub const Buffer = struct {
     location: DeviceLocation,
     handle: *anyopaque,
     size: usize,
+    writable: bool = true,
 
-    pub fn span(view: View) Error!usize {
+    pub fn span(view: *const Layout) Error!usize {
         if (view.len() == 0) return 0;
         var lo: i128 = view.offset;
         var hi = lo + view.dtype.width();
+        if (lo < 0 or hi > std.math.maxInt(isize)) return error.Overflow;
         for (view.dims(), 0..) |d, axis| {
             const delta = @as(i128, view.strides[axis]) * (d - 1);
             lo += @min(delta, 0);
@@ -52,11 +55,11 @@ pub const Buffer = struct {
         return std.math.cast(usize, hi) orelse error.Overflow;
     }
 
-    pub fn host(view: View) Error!Buffer {
-        return .{ .location = .cpu, .handle = @ptrCast(@constCast(view.data)), .size = try span(view) };
+    pub fn host(view: Host) Error!Buffer {
+        return .{ .location = .cpu, .handle = @ptrCast(@constCast(view.data)), .size = try span(view.layout), .writable = view.writable };
     }
 
-    pub fn validate(self: Buffer, view: View) Error!void {
+    pub fn validate(self: Buffer, view: *const Layout) Error!void {
         if (try span(view) > self.size) return error.InvalidOperation;
     }
 
@@ -82,15 +85,15 @@ pub const CopyRun = struct {
     dst_pitch: usize = 0,
     src_pitch: usize = 0,
 
-    fn init(out: View, in: View, cuda: bool) CopyRun {
+    fn init(out: *const Layout, in: *const Layout, cuda: bool) CopyRun {
         const width = in.dtype.width();
         if (out.isContiguous() and in.isContiguous()) return .{ .items = in.len(), .bytes = in.nbytes() };
         var run = CopyRun{ .items = 1, .bytes = width };
         if (!std.mem.eql(isize, out.dims(), in.dims())) return run;
-        var axis = in.ndim;
+        var axis = in.shape.rank;
         while (axis > 0) {
             axis -= 1;
-            const n: usize = @intCast(in.shape[axis]);
+            const n: usize = @intCast(in.shape.axes[axis]);
             if (n == 1) continue;
             const src = in.strides[axis];
             const dst = out.strides[axis];
@@ -150,8 +153,8 @@ pub const Device = struct {
 
     /// Copy in logical order. The caller provides independent buffers and a
     /// validated writable destination; contiguous trailing axes coalesce.
-    pub fn copy(self: Device, dst: Buffer, out: View, src: Buffer, in: View) Error!void {
-        if (!out.writable or out.hasInternalOverlap() or out.dtype != in.dtype or out.len() != in.len()) return error.InvalidOperation;
+    pub fn copy(self: Device, dst: Buffer, out: *const Layout, src: Buffer, in: *const Layout) Error!void {
+        if (!dst.writable or out.hasInternalOverlap() or out.dtype != in.dtype or out.len() != in.len()) return error.InvalidOperation;
         if (!self.location.eql(dst.location) and dst.location != .cpu) return error.DeviceMismatch;
         if (!self.location.eql(src.location) and src.location != .cpu) return error.DeviceMismatch;
         if (dst.location == .cpu and src.location == .cpu and self.location != .cpu) return error.DeviceMismatch;
@@ -180,21 +183,21 @@ pub const Device = struct {
 
 test "device copy respects negative strides and rejects incompatible buffers" {
     const cpu: Device = .{ .location = .cpu };
-    const input = View.init(&.{ 1, 2, 3, 4 }).slice(3, 4, -1);
+    const data = [_]i64{ 1, 2, 3, 4 };
+    const input = Layout.vector(.int64, 4).slice(3, 4, -1);
     var values: [4]i64 = undefined;
-    var output = View.init(&values);
-    output.writable = true;
-    const src = try Buffer.host(input);
-    var dst = try Buffer.host(output);
-    try cpu.copy(dst, output, src, input);
+    const output = Layout.vector(.int64, 4);
+    const src = try Buffer.host(.{ .layout = &input, .data = std.mem.sliceAsBytes(&data).ptr });
+    var dst = try Buffer.host(.{ .layout = &output, .data = std.mem.sliceAsBytes(&values).ptr, .writable = true });
+    try cpu.copy(dst, &output, src, &input);
     try std.testing.expectEqualSlices(i64, &.{ 4, 3, 2, 1 }, &values);
-    output.writable = false;
-    try std.testing.expectError(error.InvalidOperation, cpu.copy(dst, output, src, input));
-    output.writable = true;
+    dst.writable = false;
+    try std.testing.expectError(error.InvalidOperation, cpu.copy(dst, &output, src, &input));
+    dst.writable = true;
     dst.size -= 1;
-    try std.testing.expectError(error.InvalidOperation, cpu.copy(dst, output, src, input));
+    try std.testing.expectError(error.InvalidOperation, cpu.copy(dst, &output, src, &input));
     dst.location = .{ .cuda = 0 };
-    try std.testing.expectError(error.DeviceMismatch, cpu.copy(dst, output, src, input));
+    try std.testing.expectError(error.DeviceMismatch, cpu.copy(dst, &output, src, &input));
 }
 
 test "parse physical device locations" {

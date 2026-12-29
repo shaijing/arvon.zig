@@ -8,10 +8,10 @@ pub const device = @import("core/device.zig");
 pub const DeviceLocation = device.DeviceLocation;
 pub const Device = device.Device;
 pub const Shape = @import("core/shape.zig").Shape;
-pub const TensorMeta = @import("core/shape.zig").TensorMeta;
-pub const StridedLayout = @import("tensor_view.zig").StridedLayout;
-pub const TensorDesc = @import("tensor_view.zig").TensorDesc;
-pub const TensorView = @import("tensor_view.zig").TensorView;
+pub const AbstractValue = @import("dispatch/abstract.zig").AbstractValue;
+pub const Layout = @import("core/layout.zig").Layout;
+pub const View = @import("core/view.zig").View;
+pub const CpuView = View(.cpu);
 
 fn wideSum(values: []align(1) const i64) i128 {
     // Even a maximum-length slice of i64 values fits in an i128 accumulator.
@@ -21,7 +21,7 @@ fn wideSum(values: []align(1) const i64) i128 {
 }
 
 pub fn sum(values: []align(1) const i64) error{Overflow}!i64 {
-    return sumView(TensorView.init(values));
+    return sumView(.{ .data = std.mem.sliceAsBytes(values).ptr, .layout = &Layout.vector(.int64, values.len) });
 }
 
 pub fn sumSquares(values: []align(1) const i64) error{Overflow}!i64 {
@@ -82,7 +82,7 @@ pub fn compute(comptime op: Op, a: i64, b: i64) !i64 {
 pub const Reduction = enum { sum, squares, min, max, mean };
 pub const Result = union(enum) { signed: i64, unsigned: u64, float: f64, boolean: bool, complex: Complex(f64) };
 
-pub fn reduceTyped(comptime d: DType, view: TensorView, op: Reduction) error{Overflow}!Result {
+pub fn reduceTyped(comptime d: DType, view: CpuView, op: Reduction) error{Overflow}!Result {
     const T = d.Type();
     if (comptime d.isComplex()) {
         var total = Complex(f64){ .re = 0, .im = 0 };
@@ -155,14 +155,14 @@ pub fn reduceTyped(comptime d: DType, view: TensorView, op: Reduction) error{Ove
     return .{ .signed = try cast(i64, total) };
 }
 
-pub fn reduce(view: TensorView, op: Reduction) error{Overflow}!Result {
-    return switch (view.dtype) {
+pub fn reduce(view: CpuView, op: Reduction) error{Overflow}!Result {
+    return switch (view.layout.dtype) {
         inline else => |d| reduceTyped(d, view, op),
     };
 }
 
 pub fn mean(values: []align(1) const i64) f64 {
-    return meanView(TensorView.init(values));
+    return meanView(.{ .data = std.mem.sliceAsBytes(values).ptr, .layout = &Layout.vector(.int64, values.len) });
 }
 
 test "tensor arithmetic" {
@@ -174,18 +174,18 @@ test "tensor arithmetic" {
     try std.testing.expectEqual(1.5, mean(&.{ 1, 2 }));
 }
 
-fn wideSumView(view: TensorView) i128 {
+fn wideSumView(view: CpuView) i128 {
     if (view.contiguous()) |values| return wideSum(values);
     var total: i128 = 0;
     for (0..view.len()) |i| total += view.at(i);
     return total;
 }
 
-pub fn sumView(view: TensorView) error{Overflow}!i64 {
+pub fn sumView(view: CpuView) error{Overflow}!i64 {
     return std.math.cast(i64, wideSumView(view)) orelse error.Overflow;
 }
 
-pub fn squaresView(view: TensorView) error{Overflow}!i64 {
+pub fn squaresView(view: CpuView) error{Overflow}!i64 {
     if (view.contiguous()) |values| return sumSquares(values);
     var total: i64 = 0;
     for (0..view.len()) |i| {
@@ -195,7 +195,7 @@ pub fn squaresView(view: TensorView) error{Overflow}!i64 {
     return total;
 }
 
-pub fn meanView(view: TensorView) f64 {
+pub fn meanView(view: CpuView) f64 {
     const total: f64 = @floatFromInt(wideSumView(view));
     return total / @as(f64, @floatFromInt(view.len()));
 }
@@ -212,7 +212,9 @@ test {
     _ = dispatch.registry;
     _ = @import("ops/infer.zig");
     _ = dispatch.kernels;
-    _ = dispatch.meta;
+    _ = @import("dispatch/abstract.zig");
+    _ = @import("core/layout.zig");
+    _ = @import("core/view.zig");
     _ = dispatch.context;
     _ = dispatch.placement;
     _ = dispatch.promotion;

@@ -15,12 +15,13 @@ const Object = pyz.Object;
 const Type = [*c]py.PyTypeObject;
 const Count = pyz.Count;
 const Storage = @import("storage.zig").Storage;
-const TensorView = core.TensorView;
+const Layout = core.Layout;
+const Host = core.CpuView;
 
 const Header = extern struct {
     base: py.PyObject,
     storage: *Storage,
-    desc: core.TensorDesc,
+    layout: Layout,
     writable: bool,
     // Only a root owns storage. Views retain the root, never intermediate views.
     owner: Object,
@@ -28,24 +29,36 @@ const Header = extern struct {
     may_write: bool,
     node: ?*core.GradNode,
 
-    /// Device layouts travel with a separate opaque Buffer. A device address
-    /// is never exposed to CPU kernels through a host pointer.
-    pub fn view(self: *const Header) TensorView {
-        const origin = switch (self.storage.backing) {
-            .cpu => |*cpu| cpu.origin(),
-            else => (&[_]u8{}).ptr,
-        };
-        return self.desc.borrow(origin, self.writable);
+    /// Only borrow a CPU address after dispatch has established placement.
+    pub fn view(self: *const Header) Host {
+        return self.borrow(&self.layout);
+    }
+
+    fn borrow(self: *const Header, layout: *const Layout) Host {
+        std.debug.assert(self.storage.backing == .cpu);
+        return .{ .layout = layout, .data = self.storage.backing.cpu.origin(), .writable = self.writable };
+    }
+
+    pub fn resource(self: *const Header) !core.device.Buffer {
+        if (self.storage.backing.buffer()) |buf| {
+            var resource_buf = buf;
+            resource_buf.writable = self.writable;
+            return resource_buf;
+        }
+        return core.device.Buffer.host(self.view());
     }
 
     fn setContiguous(self: *Header, shape: []const isize) void {
-        var v = self.view();
-        v.setContiguous(shape);
-        self.desc = v.descriptor();
+        self.layout.setContiguous(shape);
+    }
+
+    fn makeReadOnly(self: *Header) void {
+        self.writable = false;
+        self.may_write = false;
     }
 };
 
-fn wrap(t: Type, storage: *Storage, view: TensorView) Object {
+fn wrap(t: Type, storage: *Storage, view: Layout) Object {
     const obj = py.PyType_GenericAlloc(t, 0);
     if (obj == null) {
         storage.destroy();
@@ -53,7 +66,7 @@ fn wrap(t: Type, storage: *Storage, view: TensorView) Object {
     }
     const h = header(obj);
     h.storage = storage;
-    h.desc = view.descriptor();
+    h.layout = view;
     h.owner = null;
     h.node = null;
     // Owned roots are always created with a fresh contiguous layout.
@@ -65,7 +78,7 @@ fn wrap(t: Type, storage: *Storage, view: TensorView) Object {
 fn allocate(t: Type, n: usize, dtype: DType) Object {
     if (n > std.math.maxInt(Count) / dtype.width()) return py.PyErr_NoMemory();
     const storage = Storage.allocate(n * dtype.width()) orelse return py.PyErr_NoMemory();
-    return wrap(t, storage, TensorView.fromBytes(storage.backing.cpu.owned, dtype));
+    return wrap(t, storage, Layout.vector(dtype, n));
 }
 
 pub fn allocateShape(t: Type, shape: []const isize, dtype: DType) Object {
@@ -78,28 +91,24 @@ pub fn location(obj: Object) core.DeviceLocation {
 }
 
 pub fn buffer(obj: Object) ?core.device.Buffer {
-    if (obj == null or !isTensor(obj)) return null;
-    return header(obj).storage.backing.buffer();
+    if (obj == null or !isTensor(obj) or header(obj).storage.backing == .cpu) return null;
+    return header(obj).resource() catch unreachable;
 }
 
 pub fn allocateAt(t: Type, shape: []const isize, dtype: DType, target: core.DeviceLocation) Object {
-    _ = TensorView.count(shape, dtype.width()) orelse return pyz.overflow("invalid or oversized tensor shape");
-    var v = TensorView{ .data = (&[_]u8{}).ptr, .dtype = dtype, .writable = true };
-    v.setContiguous(shape);
-    return allocatePlanned(t, &v, target);
+    const layout = Layout.init(dtype, shape) catch return pyz.overflow("invalid or oversized tensor shape");
+    return allocatePlanned(t, &layout, target);
 }
 
 /// Bind fresh storage to the exact contiguous layout used for selection.
 /// The caller has already checked that the shape and byte count fit.
-pub fn allocatePlanned(t: Type, view: *TensorView, target: core.DeviceLocation) Object {
-    std.debug.assert(view.writable and view.offset == 0 and view.isContiguous());
+pub fn allocatePlanned(t: Type, view: *const Layout, target: core.DeviceLocation) Object {
+    std.debug.assert(view.offset == 0 and view.isContiguous());
     const size = view.nbytes();
     const storage = if (target == .cpu)
         Storage.allocate(size) orelse return py.PyErr_NoMemory()
     else
         Storage.allocateDevice(target, size) catch |err| return binding.failure(err);
-    // A device address is never exposed through the host data field.
-    if (target == .cpu) view.data = storage.backing.cpu.origin();
     return wrap(t, storage, view.*);
 }
 
@@ -108,19 +117,19 @@ pub fn header(obj: Object) *Header {
 }
 
 fn length(obj: Object) callconv(.c) Count {
-    const view = header(obj).view();
-    if (view.ndim == 0) {
+    const view = header(obj).layout;
+    if (view.shape.rank == 0) {
         py.PyErr_SetString(py.PyExc_TypeError, "len() of a scalar tensor");
         return -1;
     }
-    return view.shape[0];
+    return view.shape.axes[0];
 }
 
 fn fromDLPack(cls: Object, source: Object) callconv(.c) Object {
-    if (source.*.ob_type == @as(Type, @ptrCast(cls))) return share(source, header(source).view());
+    if (source.*.ob_type == @as(Type, @ptrCast(cls))) return share(source, header(source).layout);
     const imported = dlpack.consume(source) orelse return null;
     const storage = Storage.adopt(imported) orelse return py.PyErr_NoMemory();
-    return wrap(@ptrCast(cls), storage, imported.view);
+    return wrap(@ptrCast(cls), storage, imported.layout);
 }
 
 fn dlpackDevice(obj: Object, _: Object) callconv(.c) Object {
@@ -128,12 +137,13 @@ fn dlpackDevice(obj: Object, _: Object) callconv(.c) Object {
 }
 
 fn toDLPack(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
-    const request = dlpack.Request.parse(args, kwargs, &header(obj).view(), location(obj)) orelse return null;
-    if (!request.copy) return request.pack(obj, header(obj).view(), buffer(obj));
-    const snapshot = copyTensor(obj, null);
-    if (snapshot == null) return null;
-    defer pyz.decref(snapshot);
-    return request.pack(snapshot, header(snapshot).view(), buffer(snapshot));
+    const h = header(obj);
+    const request = dlpack.Request.parse(args, kwargs, &h.layout, h.writable, location(obj)) orelse return null;
+    const owner = if (request.copy) copyTensor(obj, null) else retain(obj);
+    if (owner == null) return null;
+    defer pyz.decref(owner);
+    const source = header(owner);
+    return request.pack(owner, &source.layout, source.resource() catch |err| return binding.failure(err));
 }
 
 fn fromBuffer(cls: Object, args: Object, kwargs: Object) callconv(.c) Object {
@@ -153,16 +163,16 @@ fn borrowBuffer(cls: Object, source: Object, raw: ?DType, count: Count, offset: 
     if (source.*.ob_type == @as(Type, @ptrCast(cls))) {
         if (location(source) != .cpu) return pyz.fail(py.PyExc_BufferError, "from_buffer requires CPU memory");
         if (raw == null and count == -1 and offset == 0) return retain(source);
-        var view = header(source).view();
+        var view = header(source).layout;
         if (!view.isContiguous()) return pyz.fail(py.PyExc_BufferError, "expected a C-contiguous buffer");
         const dtype = raw orelse view.dtype;
         const n = Buffer.rangeLength(@intCast(view.nbytes()), dtype, count, offset) orelse return null;
         view.offset += offset;
-        view.ndim = 1;
-        view.shape[0] = n;
+        view.shape.rank = 1;
+        view.shape.axes[0] = n;
         view.strides[0] = @intCast(dtype.width());
         view.dtype = dtype;
-        if (header(source).node != null and dtype == header(source).desc.meta.dtype) {
+        if (header(source).node != null and dtype == header(source).layout.dtype) {
             var logical = view;
             logical.offset = offset;
             return trackedSlice(source, view, logical);
@@ -170,11 +180,11 @@ fn borrowBuffer(cls: Object, source: Object, raw: ?DType, count: Count, offset: 
         return shareRaw(source, view);
     }
     const borrowed = Storage.borrow(source, raw, count, offset) orelse return null;
-    return wrap(@ptrCast(cls), borrowed.storage, borrowed.view);
+    return wrap(@ptrCast(cls), borrowed.storage, borrowed.layout);
 }
 
 fn reinterpret(obj: Object, dtype: DType) Object {
-    const view = header(obj).view().reinterpret(dtype) orelse
+    const view = header(obj).layout.reinterpret(dtype) orelse
         return pyz.fail(py.PyExc_ValueError, "changing itemsize requires contiguous data and a whole number of elements");
     return share(obj, view);
 }
@@ -183,7 +193,7 @@ fn viewAs(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
     if (kwargs == null and py.PyTuple_Size(args) > 0) {
         const first = py.PyTuple_GetItem(args, 0);
         if (nd.sequence(first) or py.PyIndex_Check(first) != 0 or py.PyTuple_Size(args) > 1) {
-            var buf: TensorView.Axes = undefined;
+            var buf: core.Shape.Axes = undefined;
             return shapeChange(obj, nd.parse(args, &buf) orelse return null, false);
         }
     }
@@ -194,7 +204,7 @@ fn viewAs(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
 }
 
 fn shapeChange(obj: Object, dims: []isize, allow_copy: bool) Object {
-    const src = header(obj).view();
+    const src = header(obj).layout;
     if (!nd.infer(dims, src)) return pyz.fail(py.PyExc_ValueError, "invalid shape or element count");
     if (src.reshaped(dims)) |v| return share(obj, v);
     if (!allow_copy) return pyz.fail(py.PyExc_ValueError, "incompatible strides for view; use reshape()");
@@ -204,166 +214,140 @@ fn shapeChange(obj: Object, dims: []isize, allow_copy: bool) Object {
 }
 
 fn reshape(obj: Object, args: Object) callconv(.c) Object {
-    var buf: TensorView.Axes = undefined;
+    var buf: core.Shape.Axes = undefined;
     return shapeChange(obj, nd.parse(args, &buf) orelse return null, true);
 }
 
 fn expand(obj: Object, args: Object) callconv(.c) Object {
-    const v = header(obj).view();
-    var buf: TensorView.Axes = undefined;
+    const v = header(obj).layout;
+    var buf: core.Shape.Axes = undefined;
     const dims = nd.parse(args, &buf) orelse return null;
     for (dims, 0..) |*d, i| {
-        if (d.* == -1 and i + v.ndim >= dims.len) d.* = v.shape[i + v.ndim - dims.len];
+        if (d.* == -1 and i + v.shape.rank >= dims.len) d.* = v.shape.axes[i + v.shape.rank - dims.len];
     }
     const result = v.broadcastTo(dims) orelse return pyz.fail(py.PyExc_ValueError, "invalid expansion shape");
-    if (header(obj).node == null) return shareRaw(obj, result);
-    return trackedSlice(obj, result, logicalView(v).broadcastTo(dims).?);
-}
-
-fn swapAxes(v: *TensorView, a: usize, b: usize) void {
-    std.mem.swap(isize, &v.shape[a], &v.shape[b]);
-    std.mem.swap(isize, &v.strides[a], &v.strides[b]);
+    const expanded = if (header(obj).node == null) shareRaw(obj, result) else trackedSlice(obj, result, logicalView(v).broadcastTo(dims).?);
+    // An expanded axis stays read-only even when another axis is empty.
+    if (expanded != null and header(expanded).writable and result.hasBroadcastAxis()) header(expanded).makeReadOnly();
+    return expanded;
 }
 
 fn transpose(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
-    var v = header(obj).view();
+    const src = &header(obj).layout;
     const names = pyz.keywordNames(&.{ "dim0", "dim1" });
     var a: isize = 0;
     var b: isize = 0;
     if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "nn:transpose", &names, &a, &b) == 0) return null;
-    const i = nd.axis(a, v.ndim) orelse return null;
-    const j = nd.axis(b, v.ndim) orelse return null;
-    swapAxes(&v, i, j);
-    if (header(obj).node == null) return shareRaw(obj, v);
-    var logical = logicalView(header(obj).view());
-    swapAxes(&logical, i, j);
-    return trackedSlice(obj, v, logical);
+    const i = nd.axis(a, src.shape.rank) orelse return null;
+    const j = nd.axis(b, src.shape.rank) orelse return null;
+    const result = src.transpose(i, j);
+    if (header(obj).node == null) return shareRaw(obj, result);
+    return trackedSlice(obj, result, logicalView(src.*).transpose(i, j));
 }
 
 fn reversedAxes(obj: Object) Object {
-    var v = header(obj).view();
-    for (0..v.ndim / 2) |i| swapAxes(&v, i, v.ndim - 1 - i);
-    if (header(obj).node == null) return shareRaw(obj, v);
-    var logical = logicalView(header(obj).view());
-    for (0..v.ndim / 2) |i| swapAxes(&logical, i, v.ndim - 1 - i);
-    return trackedSlice(obj, v, logical);
+    const src = &header(obj).layout;
+    const result = src.reverseAxes();
+    if (header(obj).node == null) return shareRaw(obj, result);
+    return trackedSlice(obj, result, logicalView(src.*).reverseAxes());
 }
 
 fn permute(obj: Object, args: Object) callconv(.c) Object {
-    const src = header(obj).view();
-    var v = src;
-    var axes: TensorView.Axes = undefined;
+    const src = &header(obj).layout;
+    var axes: core.Shape.Axes = undefined;
     const order = nd.parse(args, &axes) orelse return null;
-    if (order.len != v.ndim) return pyz.fail(py.PyExc_ValueError, "expected one index per dimension");
-    var seen: [TensorView.max_rank]bool = @splat(false);
-    for (order, 0..) |d, i| {
-        const j = nd.axis(d, v.ndim) orelse return null;
-        if (seen[j]) return pyz.fail(py.PyExc_ValueError, "duplicate dimension");
-        seen[j] = true;
-        v.shape[i] = src.shape[j];
-        v.strides[i] = src.strides[j];
-        order[i] = @intCast(j);
-    }
-    if (header(obj).node == null) return shareRaw(obj, v);
-    const base = logicalView(src);
-    var logical = v;
-    logical.offset = 0;
-    for (order, 0..) |j, i| logical.strides[i] = base.strides[@intCast(j)];
-    return trackedSlice(obj, v, logical);
+    if (order.len != src.shape.rank) return pyz.fail(py.PyExc_ValueError, "expected one index per dimension");
+    var normalized: [core.Shape.max_rank]usize = undefined;
+    for (order, 0..) |axis, i| normalized[i] = nd.axis(axis, order.len) orelse return null;
+    const indices = normalized[0..order.len];
+    const result = src.permute(indices) orelse return pyz.fail(py.PyExc_ValueError, "duplicate dimension");
+    if (header(obj).node == null) return shareRaw(obj, result);
+    return trackedSlice(obj, result, logicalView(src.*).permute(indices).?);
 }
 
 fn flatten(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
-    const v = header(obj).view();
+    const v = header(obj).layout;
     var start: isize = 0;
     var end: isize = -1;
     const names = pyz.keywordNames(&.{ "start_dim", "end_dim" });
     if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "|nn:flatten", &names, &start, &end) == 0) return null;
-    const a = nd.axis(start, @max(1, v.ndim)) orelse return null;
-    const b = nd.axis(end, @max(1, v.ndim)) orelse return null;
+    const a = nd.axis(start, @max(1, v.shape.rank)) orelse return null;
+    const b = nd.axis(end, @max(1, v.shape.rank)) orelse return null;
     if (a > b) return pyz.fail(py.PyExc_ValueError, "start_dim exceeds end_dim");
-    var dims = v.shape;
-    if (v.ndim == 0) {
+    var dims = v.shape.axes;
+    if (v.shape.rank == 0) {
         dims[0] = 1;
         return shapeChange(obj, dims[0..1], true);
     }
-    for (a + 1..b + 1) |k| dims[a] *= v.shape[k];
-    for (b + 1..v.ndim) |k| dims[k - b + a] = v.shape[k];
-    return shapeChange(obj, dims[0 .. v.ndim - (b - a)], true);
+    for (a + 1..b + 1) |k| dims[a] *= v.shape.axes[k];
+    for (b + 1..v.shape.rank) |k| dims[k - b + a] = v.shape.axes[k];
+    return shapeChange(obj, dims[0 .. v.shape.rank - (b - a)], true);
 }
 
 fn squeeze(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
-    var v = header(obj).view();
+    const layout = &header(obj).layout;
     var arg: Object = &py._Py_NoneStruct;
     const names = pyz.keywordNames(&.{"dim"});
     if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "|O:squeeze", &names, &arg) == 0) return null;
-    if (arg == &py._Py_NoneStruct) {
-        var i = v.ndim;
-        while (i > 0) {
-            i -= 1;
-            if (v.shape[i] == 1) v = v.select(i, 0);
-        }
-    } else {
-        const k = nd.axis(nd.integer(arg) orelse return null, @max(v.ndim, 1)) orelse return null;
-        if (v.ndim > 0 and v.shape[k] == 1) v = v.select(k, 0);
-    }
-    return share(obj, v);
+    const axis = if (arg == &py._Py_NoneStruct) null else nd.axis(nd.integer(arg) orelse return null, @max(layout.shape.rank, 1)) orelse return null;
+    return share(obj, layout.squeeze(axis));
 }
 
 fn unsqueeze(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
-    const v = header(obj).view();
+    const v = header(obj).layout;
     var dim: isize = 0;
     const names = pyz.keywordNames(&.{"dim"});
     if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "n:unsqueeze", &names, &dim) == 0) return null;
-    const k = nd.axis(dim, v.ndim + 1) orelse return null;
-    return share(obj, v.insert(k) orelse return pyz.fail(py.PyExc_ValueError, "too many dimensions"));
+    const k = nd.axis(dim, v.shape.rank + 1) orelse return null;
+    return share(obj, v.unsqueeze(k) orelse return pyz.fail(py.PyExc_ValueError, "too many dimensions"));
 }
 
 fn contiguous(obj: Object, _: Object) callconv(.c) Object {
-    return if (header(obj).view().isContiguous()) retain(obj) else copyTensor(obj, null);
+    return if (header(obj).layout.isContiguous()) retain(obj) else copyTensor(obj, null);
 }
 
 fn isContiguous(obj: Object, _: Object) callconv(.c) Object {
-    return py.PyBool_FromLong(@intFromBool(header(obj).view().isContiguous()));
+    return py.PyBool_FromLong(@intFromBool(header(obj).layout.isContiguous()));
 }
 
 fn singleItem(obj: Object, _: Object) callconv(.c) Object {
-    const v = header(obj).view();
+    const v = header(obj).layout;
     if (v.len() != 1) return pyz.fail(py.PyExc_ValueError, "item() requires exactly one element");
     return readAt(obj, v, 0);
 }
 
 fn numel(obj: Object, _: Object) callconv(.c) Object {
-    return py.PyLong_FromSize_t(header(obj).view().len());
+    return py.PyLong_FromSize_t(header(obj).layout.len());
 }
 
 fn dimCount(obj: Object, _: Object) callconv(.c) Object {
-    return py.PyLong_FromSize_t(header(obj).desc.meta.shape.rank);
+    return py.PyLong_FromSize_t(header(obj).layout.shape.rank);
 }
 
 fn inspectAxes(comptime strides: bool) py.PyCFunctionWithKeywords {
     return struct {
         fn run(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
-            const v = header(obj).view();
+            const v = header(obj).layout;
             var arg: Object = &py._Py_NoneStruct;
             const names = pyz.keywordNames(&.{"dim"});
             if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "|O", &names, &arg) == 0) return null;
-            var values = v.shape;
+            var values = v.shape.axes;
             if (strides) {
                 const width: isize = @intCast(v.dtype.width());
-                for (v.strides[0..v.ndim], 0..) |s, i| {
+                for (v.strides[0..v.shape.rank], 0..) |s, i| {
                     if (@rem(s, width) != 0) return pyz.fail(py.PyExc_ValueError, "byte stride is not a whole number of elements");
                     values[i] = @divExact(s, width);
                 }
             }
-            if (arg == &py._Py_NoneStruct) return nd.tuple(values[0..v.ndim]);
-            const axis = nd.axis(nd.integer(arg) orelse return null, v.ndim) orelse return null;
+            if (arg == &py._Py_NoneStruct) return nd.tuple(values[0..v.shape.rank]);
+            const axis = nd.axis(nd.integer(arg) orelse return null, v.shape.rank) orelse return null;
             return py.PyLong_FromSsize_t(values[axis]);
         }
     }.run;
 }
 
 fn bf16Bits(obj: Object, _: Object) callconv(.c) Object {
-    if (header(obj).desc.meta.dtype != .bfloat16) return pyz.fail(py.PyExc_TypeError, "bf16_bits requires a bfloat16 Tensor");
+    if (header(obj).layout.dtype != .bfloat16) return pyz.fail(py.PyExc_TypeError, "bf16_bits requires a bfloat16 Tensor");
     return reinterpret(obj, .uint16);
 }
 
@@ -371,7 +355,7 @@ fn fromBf16Bits(cls: Object, source: Object) callconv(.c) Object {
     const raw = borrowBuffer(cls, source, null, -1, 0);
     if (raw == null) return null;
     defer pyz.decref(raw);
-    if (header(raw).desc.meta.dtype != .uint16) return pyz.fail(py.PyExc_TypeError, "expected native uint16 storage for bfloat16 bits");
+    if (header(raw).layout.dtype != .uint16) return pyz.fail(py.PyExc_TypeError, "expected native uint16 storage for bfloat16 bits");
     return reinterpret(raw, .bfloat16);
 }
 
@@ -396,18 +380,18 @@ fn dealloc(obj: Object) callconv(.c) void {
 // Direct contiguous access for freshly allocated outputs only.
 fn output(obj: Object, comptime T: type) []align(1) T {
     const h = header(obj);
-    std.debug.assert(h.owner == null and h.desc.meta.dtype.width() == @sizeOf(T));
+    std.debug.assert(h.owner == null and h.layout.dtype.width() == @sizeOf(T));
     const ptr: [*]align(1) T = @ptrCast(h.storage.backing.cpu.owned.ptr);
-    return ptr[0..h.view().len()];
+    return ptr[0..h.layout.len()];
 }
 
-pub fn convert(t: Type, view: TensorView, dtype: DType) Object {
-    if (view.dtype.isComplex() and !dtype.isComplex() and dtype != .boolean) {
+pub fn convert(t: Type, view: Host, dtype: DType) Object {
+    if (view.layout.dtype.isComplex() and !dtype.isComplex() and dtype != .boolean) {
         if (py.PyErr_WarnEx(py.PyExc_RuntimeWarning, "Casting complex values to real discards the imaginary part", 1) < 0) return null;
     }
     const result = allocateShape(t, view.dims(), dtype);
     if (result == null) return null;
-    if (view.dtype == dtype) {
+    if (view.layout.dtype == dtype) {
         const dest = header(result).storage.backing.cpu.owned;
         if (view.isContiguous()) {
             @memcpy(dest, view.first()[0..dest.len]);
@@ -435,7 +419,7 @@ pub fn copyTensor(obj: Object, _: Object) callconv(.c) Object {
 fn astype(obj: Object, arg: Object) callconv(.c) Object {
     const dtype = scalar.dtype(arg) orelse return null;
     if (location(obj) != .cpu) {
-        if (dtype == header(obj).desc.meta.dtype) return copyTensor(obj, null);
+        if (dtype == header(obj).layout.dtype) return copyTensor(obj, null);
         return pyz.fail(py.PyExc_TypeError, "device dtype conversion is unavailable; use cpu().astype(dtype)");
     }
     return recordCopy(obj, convert(obj.*.ob_type, header(obj).view(), dtype));
@@ -487,7 +471,7 @@ fn construct(t: Type, args: Object, kwargs: Object) callconv(.c) Object {
     var obj = if (source == null) allocate(t, 0, dtype orelse .int64) else if (location(source) != .cpu) blk: {
         const item = devices.transfer(source, target, true);
         if (item == null) return null;
-        if (dtype == null or dtype.? == header(item).desc.meta.dtype) break :blk item;
+        if (dtype == null or dtype.? == header(item).layout.dtype) break :blk item;
         defer pyz.decref(item);
         break :blk astype(item, arg);
     } else fromSource(t, source, dtype);
@@ -509,21 +493,23 @@ fn fromSource(t: Type, source: Object, requested: ?DType) Object {
     if (source.*.ob_type == t) {
         if (location(source) != .cpu) return pyz.fail(py.PyExc_TypeError, "expected CPU data");
         const view = header(source).view();
-        return convert(t, view, requested orelse view.dtype);
+        return convert(t, view, requested orelse view.layout.dtype);
     }
     if (py.PyObject_CheckBuffer(source) != 0) {
         var borrowed: Buffer = undefined;
         if (!borrowed.acquireStrided(source)) return null;
         defer borrowed.release();
-        const view = borrowed.layout() orelse return null;
-        return convert(t, view, requested orelse view.dtype);
+        var origin: usize = undefined;
+        const layout = borrowed.importLayout(&origin) orelse return null;
+        const view = Host{ .data = @ptrFromInt(origin), .layout = &layout };
+        return convert(t, view, requested orelse view.layout.dtype);
     }
     const scalar_dtype = if (py.PySequence_Check(source) == 0) scalar.infer(source) else null;
     if (scalar_dtype) |inferred| {
         const dtype = requested orelse inferred;
         const result = allocateShape(t, &.{}, dtype);
         if (result == null) return null;
-        if (!fillScalar(result, header(result).view(), source)) {
+        if (!fillScalar(result, header(result).layout, source)) {
             pyz.decref(result);
             return null;
         }
@@ -572,25 +558,25 @@ fn fromSource(t: Type, source: Object, requested: ?DType) Object {
 
 fn getItem(obj: Object, index: Count) callconv(.c) Object {
     if (index < 0 or index >= length(obj)) return pyz.fail(py.PyExc_IndexError, "Tensor index out of range");
-    const view = header(obj).view();
+    const view = header(obj).layout;
     if (header(obj).node != null) {
         const logical = logicalView(view);
         return trackedSlice(obj, view.select(0, index), logical.select(0, index));
     }
-    if (view.ndim > 1) return share(obj, view.select(0, index));
+    if (view.shape.rank > 1) return share(obj, view.select(0, index));
     return readAt(obj, view, @intCast(index));
 }
 
-fn readAt(obj: Object, view: TensorView, index: usize) Object {
-    if (location(obj) == .cpu) return boxAt(view, index);
+fn readAt(obj: Object, view: Layout, index: usize) Object {
+    if (location(obj) == .cpu) return boxAt(header(obj).borrow(&view), index);
     var bytes: [16]u8 = undefined;
     const out = bytes[0..view.dtype.width()];
-    devices.readItem(obj, view, index, out) catch |err| return binding.failure(err);
-    return boxAt(TensorView.fromBytes(out, view.dtype), 0);
+    devices.readItem(obj, &view, index, out) catch |err| return binding.failure(err);
+    return boxAt(.{ .data = out.ptr, .layout = &Layout.dense(view.dtype, &.{}) }, 0);
 }
 
-fn boxAt(view: TensorView, index: usize) Object {
-    return switch (view.dtype) {
+fn boxAt(view: Host, index: usize) Object {
+    return switch (view.layout.dtype) {
         inline else => |d| scalar.box(view.read(d.Type(), index)),
     };
 }
@@ -598,10 +584,10 @@ fn boxAt(view: TensorView, index: usize) Object {
 fn subscript(obj: Object, key: Object) callconv(.c) Object {
     const h = header(obj);
     const tracked = h.node != null;
-    var logical = if (tracked) logicalView(h.view()) else h.view();
-    const view = nd.selected(h.view(), key, if (tracked) &logical else null) orelse return null;
+    var logical = if (tracked) logicalView(h.layout) else h.layout;
+    const view = nd.selected(h.layout, key, if (tracked) &logical else null) orelse return null;
     if (tracked and h.node != null) return trackedSlice(obj, view, logical);
-    if (view.ndim > 0 or key == &py._Py_EllipsisObject) return share(obj, view);
+    if (view.shape.rank > 0 or key == &py._Py_EllipsisObject) return share(obj, view);
     return readAt(obj, view, 0);
 }
 
@@ -611,9 +597,9 @@ pub fn retain(obj: Object) Object {
 }
 
 fn readonly(obj: Object, _: Object) callconv(.c) Object {
-    var view = header(obj).view();
-    view.writable = false;
-    return share(obj, view);
+    const result = share(obj, header(obj).layout);
+    if (result != null) header(result).makeReadOnly();
+    return result;
 }
 
 fn getWritable(obj: Object, _: ?*anyopaque) callconv(.c) Object {
@@ -653,83 +639,76 @@ pub fn checkWritable(obj: Object) bool {
     return false;
 }
 
-fn write(obj: Object, comptime op: core.dispatch.Operator, dst: TensorView, src: TensorView) bool {
-    // Scalar conversion and iterable materialization can call back into Python.
+fn write(obj: Object, comptime op: core.dispatch.Operator, layout: Layout, src: Host) bool {
     if (!checkWritable(obj)) return false;
-    if (location(obj) != .cpu) return writeDevice(obj, dst, null, src);
-    const plan = core.dispatch.Plan(op).init(dst, src, .{ .mode = .inplace }) catch |err| {
-        _ = binding.failure(err);
-        return false;
-    };
-    const stage = plan.stage(dst) catch |err| {
-        _ = binding.failure(err);
-        return false;
-    };
+    if (location(obj) != .cpu) {
+        const source = core.device.Buffer.host(src) catch |err| return failedWrite(err);
+        return writeDevice(obj, &layout, source, src.layout);
+    }
+    const dst = header(obj).borrow(&layout);
+    const plan = core.dispatch.Plan(op).init(&layout, src.layout, .{ .mode = .inplace }) catch |err| return failedWrite(err);
+    const stage = plan.stage(dst, dst, src) catch |err| return failedWrite(err);
     if (stage) {
-        const snapshot = convert(obj.*.ob_type, plan.b.?, dst.dtype);
+        const snapshot = convert(obj.*.ob_type, plan.input(1, src), layout.dtype);
         if (snapshot == null) return false;
         defer pyz.decref(snapshot);
         if (!checkWritable(obj)) return false;
         core.mutation.copy(dst, header(snapshot).view());
         return true;
     }
-    plan.run(dst) catch |err| {
-        _ = binding.failure(err);
-        return false;
-    };
+    const selected = plan.select(&layout) catch |err| return failedWrite(err);
+    plan.execute(selected, dst, dst, src) catch |err| return failedWrite(err);
     return true;
 }
 
-fn fillScalar(obj: Object, dst: TensorView, value: Object) bool {
+fn failedWrite(err: anyerror) bool {
+    _ = binding.failure(err);
+    return false;
+}
+
+fn fillScalar(obj: Object, dst: Layout, value: Object) bool {
     var bytes: [16]u8 = undefined;
-    const src = binding.scalarView(&bytes, dst.dtype, value) orelse return false;
+    const scalar_layout = Layout.dense(dst.dtype, &.{});
+    const src = binding.scalarView(&bytes, &scalar_layout, value) orelse return false;
     return write(obj, .fill, dst, src);
 }
 
-fn writeDevice(obj: Object, dst: TensorView, src_buf: ?core.device.Buffer, src: TensorView) bool {
+fn writeDevice(obj: Object, dst: *const Layout, src_buf: core.device.Buffer, src: *const Layout) bool {
     if (!checkWritable(obj)) return false;
-    const broadcast = src.broadcastTo(dst.dims()) orelse {
-        _ = binding.failure(error.IncompatibleShape);
-        return false;
-    };
-    devices.assign(obj, dst, src_buf, broadcast) catch |err| {
-        _ = binding.failure(err);
-        return false;
-    };
+    const broadcast = src.broadcastTo(dst.dims()) orelse return failedWrite(error.IncompatibleShape);
+    devices.assign(obj, dst, src_buf, &broadcast) catch |err| return failedWrite(err);
     return true;
 }
 
-fn assign(obj: Object, dst: TensorView, value: Object, single: bool) bool {
+fn assign(obj: Object, dst: Layout, value: Object, single: bool) bool {
     if (!checkWritable(obj)) return false;
-    const source = operandView(value);
-    const resident = buffer(value);
-    if (resident != null and (!location(obj).eql(location(value)) or source.?.dtype != dst.dtype)) {
-        _ = pyz.fail(py.PyExc_ValueError, "device copy requires matching devices and dtypes");
-        return false;
-    }
-    if (source == null) {
-        if (py.PySequence_Check(value) == 0 and scalar.infer(value) != null)
-            return fillScalar(obj, dst, value);
+    const tensor = isTensor(value);
+    if (!tensor) {
+        if (py.PySequence_Check(value) == 0 and scalar.infer(value) != null) return fillScalar(obj, dst, value);
         if (single) {
             py.PyErr_SetString(py.PyExc_TypeError, "expected a scalar for element assignment");
             return false;
         }
     }
-    var tmp: Object = null;
-    defer if (tmp != null) pyz.decref(tmp);
-    var src = if (source) |v| v else blk: {
-        tmp = fromSource(obj.*.ob_type, value, dst.dtype);
-        if (tmp == null) return false;
-        break :blk header(tmp).view();
-    };
-    while (src.ndim > dst.ndim and src.shape[0] == 1) src = src.select(0, 0);
-    if (source != null and src.dtype != dst.dtype) {
-        tmp = convert(obj.*.ob_type, src, dst.dtype);
-        if (tmp == null) return false;
-        src = header(tmp).view();
+    const source = if (tensor) value else fromSource(obj.*.ob_type, value, dst.dtype);
+    if (source == null) return false;
+    defer if (!tensor) pyz.decref(source);
+    const h = header(source);
+    var layout = h.layout;
+    while (layout.shape.rank > dst.shape.rank and layout.shape.axes[0] == 1) layout = layout.select(0, 0);
+    if (buffer(source)) |resident| {
+        if (!location(obj).eql(resident.location) or layout.dtype != dst.dtype) {
+            _ = pyz.fail(py.PyExc_ValueError, "device copy requires matching devices and dtypes");
+            return false;
+        }
+        return writeDevice(obj, &dst, resident, &layout);
     }
-    if (location(obj) != .cpu) return writeDevice(obj, dst, resident, src);
-    return write(obj, .copy, dst, src);
+    const src = h.borrow(&layout);
+    if (layout.dtype == dst.dtype) return write(obj, .copy, dst, src);
+    const tmp = convert(obj.*.ob_type, src, dst.dtype);
+    if (tmp == null) return false;
+    defer pyz.decref(tmp);
+    return write(obj, .copy, dst, header(tmp).view());
 }
 
 fn setItem(obj: Object, key: Object, value: Object) callconv(.c) c_int {
@@ -737,26 +716,26 @@ fn setItem(obj: Object, key: Object, value: Object) callconv(.c) c_int {
         py.PyErr_SetString(py.PyExc_TypeError, "cannot delete elements of a fixed-size Tensor");
         return -1;
     }
-    const dst = nd.selected(header(obj).view(), key, null) orelse return -1;
-    const single = dst.ndim == 0;
+    const dst = nd.selected(header(obj).layout, key, null) orelse return -1;
+    const single = dst.shape.rank == 0;
     return if (assign(obj, dst, value, single)) 0 else -1;
 }
 
 fn fillInPlace(obj: Object, value: Object) callconv(.c) Object {
-    if (!checkWritable(obj) or !fillScalar(obj, header(obj).view(), value)) return null;
+    if (!checkWritable(obj) or !fillScalar(obj, header(obj).layout, value)) return null;
     return retain(obj);
 }
 
 fn zeroInPlace(obj: Object, _: Object) callconv(.c) Object {
     if (!checkWritable(obj)) return null;
-    const dst = header(obj).view();
+    const dst = header(obj).layout;
     const zero: [16]u8 = @splat(0);
-    if (!write(obj, .fill, dst, .{ .data = &zero, .dtype = dst.dtype })) return null;
+    if (!write(obj, .fill, dst, .{ .data = &zero, .layout = &Layout.dense(dst.dtype, &.{}) })) return null;
     return retain(obj);
 }
 
 pub fn copyInPlace(obj: Object, value: Object) callconv(.c) Object {
-    if (!assign(obj, header(obj).view(), value, false)) return null;
+    if (!assign(obj, header(obj).layout, value, false)) return null;
     return retain(obj);
 }
 
@@ -784,9 +763,9 @@ fn getGrad(obj: Object, _: ?*anyopaque) callconv(.c) Object {
     _ = node.retain();
     defer node.release();
     const grad = node.grad orelse return retain(&py._Py_NoneStruct);
-    var src = TensorView.fromBytes(std.mem.sliceAsBytes(grad), .float64);
-    src.setContiguous(h.desc.meta.dims());
-    return convert(obj.*.ob_type, src, h.desc.meta.dtype);
+    const layout = Layout.dense(.float64, h.layout.dims());
+    const src = Host{ .layout = &layout, .data = std.mem.sliceAsBytes(grad).ptr };
+    return convert(obj.*.ob_type, src, h.layout.dtype);
 }
 
 fn backward(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
@@ -794,7 +773,7 @@ fn backward(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
     var seed: Object = &py._Py_NoneStruct;
     if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "|O:backward", &names, &seed) == 0) return null;
     const node = header(obj).node orelse return pyz.fail(py.PyExc_RuntimeError, "tensor does not require gradients");
-    const v: ?TensorView = if (seed == &py._Py_NoneStruct) null else tensorView(seed) orelse return pyz.fail(py.PyExc_TypeError, "seed must be a Tensor");
+    const v: ?Host = if (seed == &py._Py_NoneStruct) null else cpuView(seed) orelse return pyz.fail(py.PyExc_TypeError, "seed must be a Tensor");
     node.backward(v) catch |err| return binding.failure(err);
     return retain(&py._Py_NoneStruct);
 }
@@ -805,14 +784,14 @@ fn zeroGrad(obj: Object, _: Object) callconv(.c) Object {
 }
 
 fn detach(obj: Object, _: Object) callconv(.c) Object {
-    return shareRaw(obj, header(obj).view());
+    return shareRaw(obj, header(obj).layout);
 }
 
 fn recordCopy(obj: Object, result: Object) Object {
     if (result == null) return null;
     const parent = header(obj).node orelse return result;
     const h = header(result);
-    if (!h.desc.meta.dtype.isFloat()) return result;
+    if (!h.layout.dtype.isFloat()) return result;
     h.node = core.GradNode.record(.copy, header(obj).view(), null, h.view(), .{ parent, null }, @splat(false), false) catch |err| {
         pyz.decref(result);
         return binding.failure(err);
@@ -820,12 +799,12 @@ fn recordCopy(obj: Object, result: Object) Object {
     return result;
 }
 
-fn trackedSlice(obj: Object, view: TensorView, logical: TensorView) Object {
+fn trackedSlice(obj: Object, view: Layout, logical: Layout) Object {
     const parent = header(obj).node.?.retain();
     defer parent.release();
     const result = shareRaw(obj, view);
     if (result == null) return null;
-    header(result).node = core.GradNode.reindex(parent, view, logical) catch |err| {
+    header(result).node = core.GradNode.reindex(parent, header(result).view(), &logical) catch |err| {
         pyz.decref(result);
         return binding.failure(err);
     };
@@ -833,29 +812,26 @@ fn trackedSlice(obj: Object, view: TensorView, logical: TensorView) Object {
 }
 
 // Preserve the exact axis transformation even when several axes have stride zero.
-fn logicalView(src: TensorView) TensorView {
-    var logical = src;
-    logical.offset = 0;
-    logical.setContiguous(src.dims());
-    return logical;
+fn logicalView(src: Layout) Layout {
+    return Layout.dense(src.dtype, src.dims());
 }
 
 // Only for views that preserve logical element order.
-fn share(obj: Object, view: TensorView) Object {
+fn share(obj: Object, view: Layout) Object {
     const result = shareRaw(obj, view);
-    if (header(obj).desc.meta.dtype != view.dtype) return result;
+    if (header(obj).layout.dtype != view.dtype) return result;
     return recordCopy(obj, result);
 }
 
-fn shareRaw(obj: Object, view: TensorView) Object {
+fn shareRaw(obj: Object, view: Layout) Object {
     const result = py.PyType_GenericAlloc(obj.*.ob_type, 0);
     if (result == null) return null;
     const src = header(obj);
     const dest = header(result);
     dest.storage = src.storage;
     dest.node = null;
-    dest.desc = view.descriptor();
-    dest.may_write = src.writable and view.writable and !view.hasInternalOverlap();
+    dest.layout = view;
+    dest.may_write = src.writable and !view.hasInternalOverlap();
     dest.writable = dest.may_write;
     dest.owner = if (src.owner != null) src.owner else obj;
     py.Py_IncRef(dest.owner);
@@ -863,15 +839,15 @@ fn shareRaw(obj: Object, view: TensorView) Object {
 }
 
 fn repr(obj: Object) callconv(.c) Object {
-    const dtype = header(obj).desc.meta.dtype;
-    const size = header(obj).view().len();
+    const dtype = header(obj).layout.dtype;
+    const size = header(obj).layout.len();
     if (location(obj) != .cpu) {
         const device = devices.get(obj, null);
         if (device == null) return null;
         defer pyz.decref(device);
         return py.PyUnicode_FromFormat("zigo.Tensor(<%zu %s values>, device=%R)", size, dtype.name().ptr, device);
     }
-    if (size > 16 or (size == 0 and header(obj).desc.meta.shape.rank > 1)) return py.PyUnicode_FromFormat("zigo.Tensor(<%zu %s values>)", size, dtype.name().ptr);
+    if (size > 16 or (size == 0 and header(obj).layout.shape.rank > 1)) return py.PyUnicode_FromFormat("zigo.Tensor(<%zu %s values>)", size, dtype.name().ptr);
     const items = toList(obj, null);
     if (items == null) return null;
     defer pyz.decref(items);
@@ -885,7 +861,7 @@ fn getBuffer(obj: Object, view: [*c]py.Py_buffer, flags: c_int) callconv(.c) c_i
         return -1;
     }
     const h = header(obj);
-    return Buffer.exportView(obj, &h.desc, h.storage.backing.cpu.origin(), h.writable, view, flags);
+    return Buffer.exportView(obj, &h.layout, h.storage.backing.cpu.origin(), h.writable, view, flags);
 }
 
 pub fn isTensorType(cls: Object) bool {
@@ -899,18 +875,13 @@ pub fn isTensor(obj: Object) bool {
 }
 
 /// CPU data access only. A resident object must use buffer() for access.
-pub fn tensorView(obj: Object) ?TensorView {
-    const v = operandView(obj) orelse return null;
-    return if (header(obj).storage.backing == .cpu) v else null;
-}
-
-/// Dispatch may inspect resident layouts without borrowing a host pointer.
-pub fn operandView(obj: Object) ?TensorView {
-    return if (obj != null and isTensor(obj)) header(obj).view() else null;
+pub fn cpuView(obj: Object) ?Host {
+    if (obj == null or !isTensor(obj) or header(obj).storage.backing != .cpu) return null;
+    return header(obj).view();
 }
 
 fn component(obj: Object, imaginary: bool) Object {
-    var view = header(obj).view();
+    var view = header(obj).layout;
     if (!view.dtype.isComplex()) {
         if (!imaginary) {
             py.Py_IncRef(obj);
@@ -928,8 +899,7 @@ fn component(obj: Object, imaginary: bool) Object {
                 }
                 pyz.decref(filled);
             }
-            header(zeros).may_write = false;
-            header(zeros).writable = false;
+            header(zeros).makeReadOnly();
         }
         return zeros;
     }
@@ -941,25 +911,25 @@ fn component(obj: Object, imaginary: bool) Object {
 fn setComponent(comptime imaginary: bool) py.setter {
     return struct {
         fn set(obj: Object, value: Object, _: ?*anyopaque) callconv(.c) c_int {
-            if (value == null or (imaginary and !header(obj).desc.meta.dtype.isComplex())) {
+            if (value == null or (imaginary and !header(obj).layout.dtype.isComplex())) {
                 py.PyErr_SetString(py.PyExc_TypeError, "cannot assign this tensor component");
                 return -1;
             }
             const target = component(obj, imaginary);
             if (target == null) return -1;
             defer pyz.decref(target);
-            return if (assign(target, header(target).view(), value, false)) 0 else -1;
+            return if (assign(target, header(target).layout, value, false)) 0 else -1;
         }
     }.set;
 }
 
 fn conjugate(obj: Object, _: Object) callconv(.c) Object {
-    const view = header(obj).view();
-    if (!view.dtype.isComplex()) return copyTensor(obj, null);
+    if (!header(obj).layout.dtype.isComplex()) return copyTensor(obj, null);
     if (location(obj) != .cpu) return binding.failure(error.UnsupportedBackend);
-    const result = allocateShape(obj.*.ob_type, view.dims(), view.dtype);
+    const view = header(obj).view();
+    const result = allocateShape(obj.*.ob_type, view.dims(), view.layout.dtype);
     if (result == null) return null;
-    switch (view.dtype) {
+    switch (view.layout.dtype) {
         inline .complex64, .complex128 => |d| {
             for (output(result, d.Type()), 0..) |*dest, i| {
                 const v = view.read(d.Type(), i);
@@ -979,19 +949,19 @@ fn property(comptime field: enum { T, shape, strides, offset, base, ndim, itemsi
                 .T => reversedAxes(obj),
                 .real => component(obj, false),
                 .imag => component(obj, true),
-                .shape => nd.tuple(h.desc.meta.dims()),
-                .strides => nd.tuple(h.desc.layout.strides[0..h.desc.meta.shape.rank]),
-                .offset => pyz.integer(h.desc.layout.offset),
+                .shape => nd.tuple(h.layout.dims()),
+                .strides => nd.tuple(h.layout.strides[0..h.layout.shape.rank]),
+                .offset => pyz.integer(h.layout.offset),
                 .base => blk: {
                     const base = if (h.owner != null) h.owner else h.storage.exporter();
                     const ref: Object = if (base != null) base else &py._Py_NoneStruct;
                     py.Py_IncRef(ref);
                     break :blk ref;
                 },
-                .ndim => pyz.integer(@intCast(h.desc.meta.shape.rank)),
-                .itemsize => pyz.integer(@intCast(h.desc.meta.dtype.width())),
-                .nbytes => pyz.integer(@intCast(h.view().nbytes())),
-                .dtype => py.PyUnicode_FromString(h.desc.meta.dtype.name().ptr),
+                .ndim => pyz.integer(@intCast(h.layout.shape.rank)),
+                .itemsize => pyz.integer(@intCast(h.layout.dtype.width())),
+                .nbytes => pyz.integer(@intCast(h.layout.nbytes())),
+                .dtype => py.PyUnicode_FromString(h.layout.dtype.name().ptr),
             };
         }
     }.get, .set = switch (field) {
@@ -1029,12 +999,12 @@ fn toList(obj: Object, _: Object) callconv(.c) Object {
     return nestedList(header(host).view());
 }
 
-fn nestedList(view: TensorView) Object {
-    if (view.ndim == 0) return boxAt(view, 0);
-    const result = py.PyList_New(view.shape[0]);
+fn nestedList(view: Host) Object {
+    if (view.layout.shape.rank == 0) return boxAt(view, 0);
+    const result = py.PyList_New(view.layout.shape.axes[0]);
     if (result == null) return null;
-    for (0..@intCast(view.shape[0])) |i| {
-        const value = if (view.ndim == 1) boxAt(view, i) else nestedList(view.select(0, @intCast(i)));
+    for (0..@intCast(view.layout.shape.axes[0])) |i| {
+        const value = if (view.layout.shape.rank == 1) boxAt(view, i) else nestedList(view.withLayout(&view.layout.select(0, @intCast(i))));
         if (value == null or py.PyList_SetItem(result, @intCast(i), value) != 0) {
             pyz.decref(result);
             return null;

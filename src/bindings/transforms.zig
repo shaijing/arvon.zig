@@ -62,7 +62,7 @@ pub fn transform(_: Obj, args: Obj) callconv(.c) Obj {
     var degree: pyz.Count = 0;
     var flag: c_int = 0;
     if (py.PyArg_ParseTuple(args, "OOOnp:_transform", &output, &inputs, &seeds, &degree, &flag) == 0) return null;
-    if (degree < 0 or T.tensorView(output) == null) return invalid();
+    if (degree < 0 or T.cpuView(output) == null) return invalid();
     const root = T.header(output).node orelse return invalid();
     const count = py.PyTuple_Size(inputs);
     if (count < 0) return null;
@@ -79,16 +79,16 @@ pub fn transform(_: Obj, args: Obj) callconv(.c) Obj {
     var size = std.math.mul(usize, order, root.size) catch return invalid();
     for (leaves, 0..) |*leaf, i| {
         const input = py.PyTuple_GetItem(inputs, @intCast(i));
-        if (T.tensorView(input) == null) return invalid();
+        if (T.cpuView(input) == null) return invalid();
         leaf.* = T.header(input).node orelse return invalid();
         if (leaf.*.op != null) return invalid();
         if (reverse) size = std.math.add(usize, size, leaf.*.size) catch return invalid();
     }
-    const views = alloc.alloc(core.TensorView, expected) catch return py.PyErr_NoMemory();
+    const views = alloc.alloc(core.CpuView, expected) catch return py.PyErr_NoMemory();
     defer alloc.free(views);
     for (views, 0..) |*view, i| {
-        view.* = T.tensorView(py.PyTuple_GetItem(seeds, @intCast(i))) orelse return invalid();
-        if (!view.dtype.isFloat()) return invalid();
+        view.* = T.cpuView(py.PyTuple_GetItem(seeds, @intCast(i))) orelse return invalid();
+        if (!view.layout.dtype.isFloat()) return invalid();
     }
     const data = alloc.alloc(f64, size) catch return py.PyErr_NoMemory();
     defer alloc.free(data);
@@ -103,8 +103,8 @@ pub fn transform(_: Obj, args: Obj) callconv(.c) Obj {
     for (0..if (reverse) n else order) |i| {
         const ref = if (reverse) py.PyTuple_GetItem(inputs, @intCast(i)) else output;
         const v = T.header(ref).view();
-        var src = core.TensorView.fromBytes(std.mem.sliceAsBytes(data[pos..][0..v.len()]), .float64);
-        src.setContiguous(v.dims());
+        const layout = core.Layout.dense(.float64, v.dims());
+        const src = core.CpuView{ .layout = &layout, .data = std.mem.sliceAsBytes(data[pos..][0..v.len()]).ptr };
         pos += v.len();
         // The leaf keeps its pre-autocast dtype independently of any
         // temporary views used by an interior matrix multiplication.

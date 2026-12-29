@@ -58,32 +58,12 @@ pub const Shape = extern struct {
     }
 };
 
-pub const TensorMeta = extern struct {
-    shape: Shape,
-    dtype: DType,
-
-    pub fn init(dtype: DType, values: []const isize) error{Overflow}!TensorMeta {
-        _ = Shape.count(values, dtype.width()) orelse return error.Overflow;
-        var shape = Shape{ .rank = values.len };
-        @memcpy(shape.axes[0..values.len], values);
-        return .{ .dtype = dtype, .shape = shape };
-    }
-
-    pub fn dims(self: *const TensorMeta) []const isize {
-        return self.shape.dims();
-    }
-
-    pub fn eql(self: *const TensorMeta, other: *const TensorMeta) bool {
-        return self.dtype == other.dtype and std.mem.eql(isize, self.dims(), other.dims());
-    }
-};
-
 test "broadcast aligns trailing dimensions, preserving zero and scalar rank" {
     const z = try Shape.broadcast(&.{ 0, 1, 3 }, &.{ 4, 3 });
     try std.testing.expectEqualSlices(isize, &.{ 0, 4, 3 }, z.dims());
     try std.testing.expectEqual(0, Shape.count(z.dims(), 8).?);
     try std.testing.expectEqual(1, Shape.count(&.{}, 8).?);
     try std.testing.expectError(error.IncompatibleShape, Shape.broadcast(&.{0}, &.{2}));
-    try std.testing.expectError(error.Overflow, TensorMeta.init(.float64, &.{std.math.maxInt(isize)}));
+    try std.testing.expectError(error.Overflow, Shape.init(&.{ std.math.maxInt(isize), 2 }));
     try std.testing.expectError(error.Overflow, Shape.init(&(@as([33]isize, @splat(1)))));
 }

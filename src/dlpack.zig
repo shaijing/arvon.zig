@@ -90,8 +90,8 @@ fn Export(comptime T: type) type {
     return struct {
         managed: T,
         owner: Object,
-        shape: [core.TensorView.max_rank]i64,
-        stride: [core.TensorView.max_rank]i64,
+        shape: [core.Shape.max_rank]i64,
+        stride: [core.Shape.max_rank]i64,
 
         fn destroy(ptr: *T) callconv(.c) void {
             const box: *@This() = @ptrCast(@alignCast(ptr.manager_ctx.?));
@@ -103,7 +103,7 @@ fn Export(comptime T: type) type {
             pyz.decref(owner);
         }
 
-        fn create(owner: Object, view: core.TensorView, copied: bool, buf: ?core.device.Buffer) Object {
+        fn create(owner: Object, view: *const core.Layout, copied: bool, buf: core.device.Buffer) Object {
             const box = allocator.create(@This()) catch return py.PyErr_NoMemory();
             py.Py_IncRef(owner);
             box.owner = owner;
@@ -114,9 +114,9 @@ fn Export(comptime T: type) type {
             box.managed.manager_ctx = box;
             box.managed.deleter = destroy;
             box.managed.dl_tensor = .{
-                .data = if (view.len() == 0) null else if (buf) |gpu| @ptrFromInt(@intFromPtr(gpu.handle) + @as(usize, @intCast(view.offset))) else @constCast(view.first()),
-                .device = if (buf) |gpu| .{ .kind = 2, .id = @intCast(gpu.location.cuda) } else .{ .kind = 1, .id = 0 },
-                .ndim = @intCast(view.ndim),
+                .data = if (view.len() == 0) null else @ptrFromInt(@intFromPtr(buf.handle) + @as(usize, @intCast(view.offset))),
+                .device = if (buf.location == .cuda) .{ .kind = 2, .id = @intCast(buf.location.cuda) } else .{ .kind = 1, .id = 0 },
+                .ndim = @intCast(view.shape.rank),
                 .dtype = DataType.encode(view.dtype),
                 .shape = &box.shape,
                 .strides = &box.stride,
@@ -124,7 +124,7 @@ fn Export(comptime T: type) type {
             };
             if (T == Versioned) {
                 box.managed.version = .{ .major = 1, .minor = 0 };
-                box.managed.flags = if (copied) is_copied else if (view.writable) 0 else read_only;
+                box.managed.flags = if (copied) is_copied else if (buf.writable) 0 else read_only;
             }
             const result = py.PyCapsule_New(&box.managed, if (T == Legacy) "dltensor" else "dltensor_versioned", discard);
             if (result == null) destroy(&box.managed);
@@ -161,7 +161,7 @@ pub const Request = struct {
     versioned: bool,
     copy: bool,
 
-    pub fn parse(args: Object, kwargs: Object, view: *const core.TensorView, loc: core.DeviceLocation) ?Request {
+    pub fn parse(args: Object, kwargs: Object, view: *const core.Layout, writable: bool, loc: core.DeviceLocation) ?Request {
         const names = pyz.keywordNames(&.{ "stream", "max_version", "dl_device", "copy" });
         const none = &py._Py_NoneStruct;
         var stream: Object = none;
@@ -185,21 +185,21 @@ pub const Request = struct {
         // Default to snapshots for read-only or reversed data. Some consumers
         // ignore READ_ONLY or cannot represent negative strides.
         var aligned = true;
-        for (view.strides[0..view.ndim]) |stride| {
+        for (view.strides[0..view.shape.rank]) |stride| {
             if (@rem(stride, @as(isize, @intCast(view.dtype.width()))) != 0) aligned = false;
         }
-        const want_copy = if (copy == none) !view.writable or view.hasNegativeStride() or !aligned else py.PyObject_IsTrue(copy) != 0;
+        const want_copy = if (copy == none) !writable or view.hasNegativeStride() or !aligned else py.PyObject_IsTrue(copy) != 0;
         if (!want_copy and !aligned) return failure(Request, "DLPack requires whole-element strides");
-        if (!versioned and !want_copy and !view.writable) return failure(Request, "read-only sharing requires DLPack 1.0");
+        if (!versioned and !want_copy and !writable) return failure(Request, "read-only sharing requires DLPack 1.0");
         return .{ .versioned = versioned, .copy = want_copy };
     }
 
-    pub fn pack(self: Request, obj: Object, view: core.TensorView, buf: ?core.device.Buffer) Object {
-        if (buf) |gpu| {
-            gpu.validate(view) catch return pyz.fail(py.PyExc_BufferError, "invalid CUDA DLPack view");
+    pub fn pack(self: Request, obj: Object, view: *const core.Layout, buf: core.device.Buffer) Object {
+        if (buf.location == .cuda) {
+            buf.validate(view) catch return pyz.fail(py.PyExc_BufferError, "invalid CUDA DLPack view");
             // This synchronous producer finishes all pending work before the
             // consumer accesses its storage on any requested stream.
-            const dev = core.Device{ .location = gpu.location };
+            const dev = core.Device{ .location = buf.location };
             dev.synchronize() catch return pyz.fail(py.PyExc_RuntimeError, "CUDA synchronization failed");
         }
         if (self.versioned) return Export(Versioned).create(obj, view, self.copy, buf);
@@ -244,8 +244,8 @@ fn requestCapsule(source: Object) Object {
 
 pub const Import = struct {
     managed: Managed,
-    view: core.TensorView,
-    buffer: ?core.device.Buffer,
+    layout: core.Layout,
+    buffer: core.device.Buffer,
 };
 
 pub fn consume(source: Object) ?Import {
@@ -262,33 +262,34 @@ pub fn consume(source: Object) ?Import {
     };
     const is_cuda = tensor.device.kind == 2 and tensor.device.id >= 0;
     if (!is_cuda and (tensor.device.kind != 1 or tensor.device.id != 0)) return failure(Import, "expected a CPU or CUDA tensor");
-    if (tensor.ndim < 0 or tensor.ndim > core.TensorView.max_rank or (tensor.ndim > 0 and tensor.shape == null))
+    if (tensor.ndim < 0 or tensor.ndim > core.Shape.max_rank or (tensor.ndim > 0 and tensor.shape == null))
         return failure(Import, "invalid DLPack rank or shape");
     const dtype = tensor.dtype.decode() orelse return failure(Import, "unsupported DLPack dtype");
     const rank: usize = @intCast(tensor.ndim);
-    var shape: core.TensorView.Axes = undefined;
-    var strides: core.TensorView.Axes = undefined;
+    var shape: core.Shape.Axes = undefined;
+    var strides: core.Shape.Axes = undefined;
     for (0..rank) |i| {
         shape[i] = std.math.cast(isize, tensor.shape[i]) orelse return failure(Import, "invalid DLPack dimension");
         if (tensor.strides != null) strides[i] = std.math.cast(isize, @as(i128, tensor.strides[i]) * dtype.width()) orelse return failure(Import, "invalid DLPack stride");
     }
     const first = if (tensor.data == null) 0 else @as(i128, @intFromPtr(tensor.data)) + tensor.byte_offset;
-    var view = core.TensorView.external(dtype, first, shape[0..rank], if (tensor.strides == null) &.{} else strides[0..rank]) orelse
+    var origin: usize = undefined;
+    const layout = core.Layout.external(dtype, first, shape[0..rank], if (tensor.strides == null) &.{} else strides[0..rank], &origin) orelse
         return failure(Import, "invalid DLPack layout");
-    var buffer: ?core.device.Buffer = null;
+    var buffer = core.device.Buffer{
+        .location = .cpu,
+        .handle = @ptrFromInt(origin),
+        .size = core.device.Buffer.span(&layout) catch return failure(Import, "invalid DLPack memory range"),
+        .writable = managed.writable(),
+    };
     if (is_cuda) {
         const dev = core.Device{ .location = .{ .cuda = @intCast(tensor.device.id) } };
         // Requesting legacy capsules with no stream is also supported.
         // Synchronize the producer before borrowing through the runtime.
         dev.synchronize() catch return failure(Import, "CUDA device or producer stream unavailable");
-        buffer = .{
-            .location = dev.location,
-            .handle = @ptrCast(@constCast(view.data)),
-            .size = core.device.Buffer.span(view) catch return failure(Import, "invalid CUDA memory range"),
-        };
-        view.data = (&[_]u8{}).ptr;
+        buffer.location = dev.location;
     }
     const used = if (managed == .legacy) "used_dltensor" else "used_dltensor_versioned";
     if (py.PyCapsule_SetName(capsule, used) != 0) return null;
-    return .{ .managed = managed, .view = view, .buffer = buffer };
+    return .{ .managed = managed, .layout = layout, .buffer = buffer };
 }

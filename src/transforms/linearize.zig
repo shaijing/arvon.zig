@@ -3,9 +3,9 @@
 //! Node storage and topological traversal are owned by dispatch/autograd.zig.
 const std = @import("std");
 const core = @import("../root.zig");
-const View = core.TensorView;
+const View = core.CpuView;
 const alloc = core.memory.allocator;
-const axes_count = View.max_rank;
+const axes_count = core.Shape.max_rank;
 const Operator = @import("../dispatch/operator.zig").Operator;
 const registry = @import("../dispatch/registry.zig");
 const batch = @import("batch.zig");
@@ -60,7 +60,7 @@ fn saveReduction(self: anytype, input: View, result: View, axes: [axes_count]boo
     for (collapsed, 0..) |*d, i| {
         if (axes[i]) d.* = 1;
     }
-    if ((View.count(collapsed, 1) orelse return error.InvalidGradient) != self.size)
+    if ((core.Shape.count(collapsed, 1) orelse return error.InvalidGradient) != self.size)
         return error.InvalidGradient;
     if (op == .sum) return;
     if (op == .mean) {

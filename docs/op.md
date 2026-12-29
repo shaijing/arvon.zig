@@ -20,7 +20,7 @@ Zig 在编译期用同一份原语目录检查各后端的注册关系，生成�
 | [infer.zig](../src/ops/infer.zig)、[promotion.zig](../src/dispatch/promotion.zig) | 使用无地址的抽象值做形状推导、弱类型提升、精度规划和写入模式检查 |
 | [dispatcher.zig](../src/dispatch/dispatcher.zig)、[context.zig](../src/dispatch/context.zig) | `bind` 解析位置与策略，`redispatch` 逐层处理，`Plan` 管理布局、写回与内核调用 |
 | [kernel_registry.zig](../src/dispatch/kernel_registry.zig)、[kernel_api.zig](../src/dispatch/kernel_api.zig) | 编译期检查各后端的覆盖，按优先级查询和执行，同一套候选用于 `explain` |
-| [tensor.zig](../src/tensor.zig)、[core/storage.zig](../src/core/storage.zig) | Tensor 持有描述符和根引用，Storage 区分 CPU、CUDA 和 Metal 资源 |
+| [tensor.zig](../src/tensor.zig)、[core/storage.zig](../src/core/storage.zig) | Tensor 持有布局和根引用，Storage 区分 CPU、CUDA 和 Metal 资源 |
 | [bindings/dispatch.zig](../src/bindings/dispatch.zig)、[autograd.zig](../src/dispatch/autograd.zig)、[autocast.zig](../src/dispatch/autocast.zig) | 绑定层生成方法与数字槽，核心层处理记录、残差、类型转换和资源清理 |
 | [tracing.py](../python/zigo/tracing.py)、[linearize.py](../python/zigo/linearize.py)、[transforms/](../src/transforms/) | 显式变换支持重复 batch、基础算子的嵌套求导及 Jet，原生图执行数值规则 |
 | [custom.zig](../src/dispatch/custom.zig)、[custom.py](../python/zigo/custom.py) | 解释器内动态注册、候选筛选、变换规则和句柄生命周期 |
@@ -78,32 +78,29 @@ pub const Matmul = struct {
 
 `Inputs` 和 `Outputs` 描述抽象求值的签名。实际调用的 `Args(op)` 按相同字段绑定具体操作数或 tracer。归约的轴、`keepdim` 等归入各自的 `Attrs`。每个输出独立描述类型和别名关系，多输出沿用 Zig 结构体。
 
-### 3.1 Tensor、TensorView 与 AbstractValue
+### 3.1 Tensor、Layout、View 与 AbstractValue
 
-同一个 Tensor 有两种用途。推导结果时，`abstractify(t)` 提取当前变换层可见的逻辑类型。执行内核时，`borrow(t)` 提供有生命周期限制的内存访问。两条路径共享 `TensorMeta`，从抽象值无法还原出地址、别名或写权限。
+张量在 [Header](../src/tensor.zig) 内保存一份 `Layout`。推导时，`layout.abstractify()` 提取形状和元素类型。执行时，`View(backend)` 把这份布局的只读指针与对应设备上的数据绑定。两条路径都能处理没有独立存储的切片。
 
 ```zig
-const Shape = extern struct { rank: usize, dims: [32]isize };
-const TensorMeta = extern struct { shape: Shape, dtype: DType };
-const AbstractValue = struct { meta: TensorMeta, weak_type: bool = false };
-
-const StridedLayout = extern struct { strides: [32]isize, offset: isize };
-const TensorDesc = extern struct { meta: TensorMeta, layout: StridedLayout };
-const TensorView = extern struct {
-    origin: [*]const u8,
-    desc: TensorDesc,
-    writable: bool,
+const values = [_]f32{ 1, 2, 3, 4, 5, 6 };
+const layout = try core.Layout.init(.float32, &.{ 2, 3 });
+const aval = layout.abstractify();
+const host = core.CpuView{
+    .layout = &layout,
+    .data = std.mem.sliceAsBytes(&values).ptr,
 };
+std.debug.assert(aval.shape.rank == 2 and host.read(f32, 4) == 5);
 ```
 
 | 类型 | 职责与约束 |
 |---|---|
-| `Shape`、`TensorMeta` | 保留现有最大秩 32。检查秩、非负维度和元素数溢出。区分标量 `()` 和空张量 `(0, n)`。只比较和散列有效维度 |
-| `AbstractValue`（简称 aval） | 在 `TensorMeta` 上附加类型提升用的弱类型信息。直接由 Tensor、Python 标量或当前层 tracer 产生。仅在确实需要 token、引用等不同种类的值时引入带标签联合 |
-| `StridedLayout`、`TensorDesc` | 描述逻辑索引到相对字节位置的映射。秩只取自 `meta.shape`。可单独计算切片、转置、广播和零拷贝变形的可行性 |
-| `Storage` | 按设备区分 `CpuStorage`、`CudaStorage`、`MetalStorage`。各自负责保活、释放和存储写权限上限。dtype 属于描述符，同一块内存可有不同的 dtype 解释 |
-| `Tensor` | 持有 Storage 或根对象引用、内嵌 `TensorDesc`、记录写权限上限和当前标记及可选梯度节点。每个对象只保存一份 shape 和 strides。[Header](../src/tensor.zig) 通过描述符借出临时布局 |
-| `TensorView` | 供同步 CPU 内核借用的地址、描述符和有效写权限。根张量和切片都能借出它。单独复制此结构不会延长存储寿命。异步任务必须另行持有资源直到完成 |
+| [`Shape`](../src/core/shape.zig) | 保存秩和有效维度。最多 32 维，检查负维度、广播和容量溢出。区分标量 `()` 和空张量 `(0, n)` |
+| [`AbstractValue`](../src/dispatch/abstract.zig) | 原语推导使用 `shape`、`dtype`、`weak_type`。弱类型用于区分 Python 标量和零维张量。抽象值不持有地址、步长或写权限 |
+| [`Layout`](../src/core/layout.zig) | 保存 `shape`、`dtype`、有符号字节步长 `strides` 和字节偏移 `offset`。切片、轴变换、广播、零拷贝变形和 dtype 重解释都可独立于存储计算 |
+| [`View(backend)`](../src/core/view.zig) | 同步执行期间借用 `*const Layout`、数据和有效写权限。`CpuView` 是 `View(.cpu)` 的别名。复制视图不会延长布局或存储的寿命 |
+| [`Storage`](../src/core/storage.zig) | 按设备负责资源保活、释放和存储写权限上限。同一块内存可由不同 dtype 的布局解释 |
+| [`Tensor`](../src/tensor.zig) | 持有 Storage 或根对象引用，保存本对象的布局、写权限上限、当前标记及可选梯度节点 |
 | `Tracer` | 表示某层变换中的值，携带层级与该层数据，并能给出 aval。例如 batch 保存下一层的值和映射轴，JVP 保存原值与切向量。普通 Tensor 无需预留这些字段 |
 
 这里沿用 [PyTorch TensorImpl 的存储与步长分工](https://github.com/pytorch/pytorch/blob/baee9fdf968b24ba0c29f1c3cdd4741af43af78e/c10/core/TensorImpl.h#L3016-L3053)，抽象求值参考 JAX 的 [ShapedArray](https://github.com/jax-ml/jax/blob/907b63dcc5171b2d2c88ea857a337794878d137a/jax/_src/core.py#L2434-L2450) 和 [BatchTracer](https://github.com/jax-ml/jax/blob/907b63dcc5171b2d2c88ea857a337794878d137a/jax/_src/interpreters/batching.py#L131-L164)。zigo 首版只覆盖具体形状的稠密步长张量。以后需要符号维度时为推导层增加维度表达式，执行层继续使用已解析的整数尺寸。
@@ -127,7 +124,7 @@ assert z.batch(lambda row: row.sum())(x).shape == (2,)
 - 三者具有相同 aval。`x.view(6)` 和 `c.view(6)` 可以共享各自的存储。`v.view(6)` 必须报步长不兼容，`v.reshape(6)` 可以复制。仅用 aval 能验证元素数，并推导成功时的输出形状。要求零拷贝的操作还需布局检查，追踪时保留这项约束。
 - `batch` 内部的 `row` 对应形状为 `(2, 3)` 的底层数据，函数体看到的 aval 形状为 `(3,)`。逐行求和得到标量，退出映射后恢复批次轴。变换层必须从当前 tracer 读取 aval，直接读取底层 Tensor 的 shape 会误消除映射轴。
 
-**生命周期与寻址**　保留 [TensorView](../src/tensor_view.zig) 的有符号字节步长。非空视图地址为 `origin + offset + Σ(index[i] * strides[i])`。导入负步长缓冲区时，原点取可达范围的最低地址。检查地址运算溢出，空张量跳过解引用。[外部存储](../src/core/storage.zig)可能只保证指定元素可访问，不能把逻辑字节数当成连续分配容量。导出的 Python buffer 始终引用被保活对象内的稳定元数据，内核热路径优先借用描述符，避免逐元素复制定长数组。
+**生命周期与寻址**　`Layout` 使用有符号字节步长。非空视图地址为 `origin + offset + Σ(index[i] * strides[i])`。导入负步长缓冲区时，原点取可达范围的最低地址。检查地址运算溢出，空张量跳过解引用。[外部存储](../src/core/storage.zig)可能只保证指定元素可访问，不能把逻辑字节数当成连续分配容量。导出的 Python buffer 始终引用被保活对象内的稳定元数据，内核通过指针借用布局。异步任务需要另外保活布局和存储，直到设备完成读取。
 
 **存储共享与梯度**　Python 视图通过根对象保活，反向图保存直接父节点和逻辑索引映射。比如 `x[:1].expand(4, 3)` 的步长为 `(0, 4)`，禁止重叠写入，反向传播需要沿广播轴累加四行贡献。`detach()` 共享内存并断开求导关系。保留 [reindex 和必要的数值快照](../src/dispatch/autograd.zig)，未来即使给共享 Storage 增加写入版本号，也无法靠它检测所有外部写入。
 
@@ -145,13 +142,13 @@ pub const Storage = union(enum) {
 
 | 实现 | 保活的资源 | 内核借用的视图 |
 |---|---|---|
-| `CpuStorage` | 64 字节对齐的自有内存，或外部地址原点和释放回调。自有块可进入现有 CPU 缓存池 | `TensorView`，含主机可访问的地址 |
-| `CudaStorage` | CUDA 设备引用、设备内存句柄及相应的释放策略 | `Buffer` 与布局，句柄指向显存。访问前检查设备上下文和流依赖 |
-| `MetalStorage` | Metal 设备引用、buffer 对象及其存储模式 | `Buffer` 与布局，以 Metal 对象和字节偏移绑定。需要主机访问时单独检查映射与同步条件 |
+| `CpuStorage` | 64 字节对齐的自有内存，或外部地址原点和释放回调。自有块可进入现有 CPU 缓存池 | `View(.cpu)`，含主机可访问的地址 |
+| `CudaStorage` | CUDA 设备引用、设备内存句柄及相应的释放策略 | `View(.cuda)`，包含设备缓冲区及布局指针 |
+| `MetalStorage` | Metal 设备引用、buffer 对象及其存储模式 | `View(.metal)`，以 Metal 对象和字节偏移绑定 |
 
-具体视图共用 `TensorDesc`，每次寻址只应用一次 `layout.offset`。地址原点由 `CpuStorage` 提供，Tensor 持有稳定的描述符。选定设备后按类型借出视图，CPU 内核无需逐元素判断设备。切片、转置、`expand` 和可行的 dtype 重解释只生成新描述符，继续共享原 Storage。
+各后端共用 `Layout`，每次寻址只应用一次 `layout.offset`。切片、转置、`expand` 和可行的 dtype 重解释只生成新布局，继续共享原 Storage。构造设备视图时先检查设备类型、可达字节范围和写权限。Zig 在编译期限制主机解引用方法只能用于 `View(.cpu)`。
 
-**与 Candle 的取舍**　Candle 的 [CpuStorage](https://github.com/huggingface/candle/blob/e3e84bdddd7166561f862054a54a82fa49bde1b8/candle-core/src/cpu_backend/mod.rs#L23-L40) 按元素类型保存向量，[BackendStorage](https://github.com/huggingface/candle/blob/e3e84bdddd7166561f862054a54a82fa49bde1b8/candle-core/src/backend.rs#L6-L33) 还定义了算子接口。zigo 将 dtype 留在 `TensorDesc`，让同一块内存支持 `view(dtype)` 和 BF16 位重解释。Storage 只提供设备查询、受控借用和释放等资源操作。分配和传输由设备实现负责，`add`、`matmul` 等计算统一在第 6.1 节的 Kernel Registry 注册。
+**与 Candle 的取舍**　Candle 的 [CpuStorage](https://github.com/huggingface/candle/blob/e3e84bdddd7166561f862054a54a82fa49bde1b8/candle-core/src/cpu_backend/mod.rs#L23-L40) 按元素类型保存向量，[BackendStorage](https://github.com/huggingface/candle/blob/e3e84bdddd7166561f862054a54a82fa49bde1b8/candle-core/src/backend.rs#L6-L33) 还定义了算子接口。zigo 将 dtype 留在 `Layout`，让同一块内存支持 `view(dtype)` 和 BF16 位重解释。Storage 只提供设备查询、受控借用和释放等资源操作。分配和传输由设备实现负责，`add`、`matmul` 等计算统一在第 6.1 节的 Kernel Registry 注册。
 
 **生命周期**　视图持有根对象，根对象负责释放底层资源。[Python 资源适配器](../src/storage.zig) 管理 Buffer 和 DLPack 生产方的释放回调。只有主机视图可以导出 Python buffer。[DLPack](../src/dlpack.zig) 支持 CPU 和 CUDA，CUDA 交接时同步设备，拒绝不合法的流标识。Metal 暂未接入 DLPack。
 
@@ -224,7 +221,8 @@ flowchart TD
     G -->|是| H[返回 shape 和 dtype]
     G -->|否| I[Autograd 检查、输出与别名验证]
     I --> J[确定设备、选择后端与内核]
-    J --> K[准备输出和工作区]
+    J -->|explain| M[返回候选和写回方案]
+    J -->|执行| K[转换输入、准备输出和工作区]
     K --> L[执行成功后记录梯度节点或提交写回]
 ```
 
@@ -235,19 +233,21 @@ flowchart TD
 | 阶段 | 输入 | 输出 | 生命周期 |
 |---|---|---|---|
 | `infer` | `AbstractValue`、属性和精度策略 | `TypePlan`、输出 aval、归约轴、广播和收缩关系 | 与实际地址、步长及数据值无关 |
-| `prepare` | 推导结果、实际视图、写入模式、上下文 | 布局约束检查、内核选择、步长、临时输出需求、工作区大小 | 单次调用 |
-| `execute` | 已验证的计划、输入输出和工作区 | 已计算的结果 | 同步内核返回后释放借用资源 |
+| `prepare` 与候选选择 | 推导结果、输入布局、写入模式、上下文 | 广播或转换后的布局、内核选择、临时输出需求和工作区大小 | 单次调用 |
+| `materialize` 与 `execute` | 已选定的计划、输入输出和工作区 | 必要的输入转换和数值结果 | 同步计算与梯度记录完成后释放临时资源 |
 
 `backend="meta"` 保留兼容入口，内部作为推导请求处理。Meta 不分配结果 Storage、不加载 CUDA、不触发调优、不读取 Tensor 数据。抽象求值可发现维度不匹配，无法发现取决于实际数值的除零。
 
-[Shape](../src/core/shape.zig) 检查形状，`Plan.stage` 检查目标和别名。以 matmul 为例，`infer` 检查 K、向量升维和批次广播，`prepare` 再读取矩阵步长、生成批次迭代参数。内核遍历批次用的低秩描述符只在计划内有效，不能代替原始输入的 aval。
+[Shape](../src/core/shape.zig) 检查形状，`Plan.stage` 检查目标和别名。以 matmul 为例，`infer` 检查 K、向量升维和批次广播，`prepare` 再读取矩阵步长、生成批次迭代参数。矩阵批次的步长与原始输入的逻辑形状各自独立。
+
+`Plan` 借用未变化的输入布局，并直接保存广播产生的布局。`left()` 和 `right()` 在访问时才取派生布局的地址，计划按值移动后仍能引用自身的字段。自动转换产生的布局和缓冲区由 `Bound` 保活，使用计划期间应保持 `Bound` 和输入布局的地址稳定。
 
 ### 4.2 写入、别名与异常
 
 - `functional` 默认产生新存储。Schema 区分 `fresh`、`must_alias(input)` 和 `may_alias(input)`。例如 `view` 必须共享，`reshape` 允许复制。执行计划确定实际共享关系，求导规则单独记录逻辑索引映射。
 - `out` 和 `inplace` 是调用模式。先检查支持能力、形状、dtype、可写性和内部重叠，再决定是否需要中间结果。
 - 有效写权限受限于 Storage、创建视图时继承的权限上限及对象当前写入标记。不同 Storage 也可能分别借用同一外部缓冲区。对相同地址空间中的实际可达范围保守检查重叠。
-- 逐元素计算只在内核允许且输入输出布局相同时直接覆盖。错位切片、矩阵乘法输入输出重叠、非连续输出以及可能失败的窄化转换按需暂存。
+- 逐元素计算只在内核允许且输入输出布局相同时直接覆盖。错位切片、矩阵乘法有效输入与输出重叠、非连续输出以及可能失败的窄化转换按需暂存。若自动精度转换已为两个输入安排独立缓冲区，原输入和输出共享内存也能安全计算。
 - 涉及可失败转换时，先完成校验和转换再提交，不能在失败后只更新一部分用户输出。已经开始写入的内核失败后禁止盲目重试。
 - 第一阶段保留当前求导期间禁止原地写入及 `out=` 的约束。未来若引入 functionalization，需要先定义视图别名、写入顺序和版本检查。
 
@@ -290,7 +290,7 @@ flowchart TD
 | 模块 | 职责 |
 |---|---|
 | Python 绑定 | 解析参数、读取当前上下文、借用输入和保活 Python 对象，向核心传入视图及可选节点句柄。按分配请求建立结果对象，接收返回的梯度节点，处理装箱与异常 |
-| Autocast | 决定哪些输入符合策略。首版只对两个 float32 输入的 matmul 开启低精度转换。`prepare` 根据 `TypePlan` 安排转换缓冲区，Meta 只计算类型 |
+| Autocast | 决定哪些输入符合策略。首版只对两个 float32 输入的 matmul 开启低精度转换。`prepare` 根据 `TypePlan` 推导转换后的布局，`materialize` 在候选选定后执行转换。Meta 和 `explain` 都无需分配转换缓冲区 |
 | Autograd | 管理父节点引用、写入禁令、所需残差与图记录。保存有效输入和原始输入类型之间的转换关系，反向传播将梯度返回原始输入类型。失败时释放临时资源 |
 | 内核 | 读取已验证视图和精度约束，执行数值计算。无须访问 Python 对象或求导图 |
 
@@ -381,10 +381,10 @@ const catalog = cpu.entries ++ cuda.entries ++ metal.entries;
 
 | 接口 | 数据与职责 |
 |---|---|
-| `Query(op)` | 只读的执行需求。包括推导后的输入和结果 dtype、实际布局、是否常驻设备以及共享工作区预算。matmul 额外提供 M、N、K 和批次关系 |
+| `Query(op)` | 通过 `*const Layout` 读取输入输出的类型和布局，同时提供常驻标记和工作区预算。matmul 额外提供 M、N、K 和批次数。查询不接触数据地址 |
 | `K.probe(query) → Decision` | 一次返回 `accept(Needs)` 或 `reject(Reason)`。拒绝原因包括 dtype、布局、存储位置、硬件能力、精度或资源不匹配。只读已知信息，无分配、设备初始化、调优和数据写入 |
 | `Choice` | 仅在当前算子和后端组内有效的候选索引与资源需求。`Needs.shared_bytes` 声明本次调用所需的共享工作区。现有 GEMM 自行管理的 scratch 不再由外层重复申请 |
-| `Prepared(op, backend)` | 经验证的调用参数。包括实际输入输出视图、算子计划和设备上下文。CPU 借用主机视图，CUDA 区分主机暂存和常驻设备参数 |
+| `Prepared(op, memory)` | 包含 `View(memory)` 和算子计划。`memory` 默认为候选后端。暂存式 cuBLAS 接收主机视图，常驻式 cuBLAS 接收 CUDA 视图 |
 | `K.run(args, workspace)` | 执行一次。错误直接向上传递。跨调用不得保存其中的视图或临时区地址 |
 
 以下为静态候选选择的最小实现。省略目录构造、诊断收集和工作区分配。`Choice` 在类型声明中引用 `op` 与 `backend`，使不同组的选择结果在 Zig 中具有不同类型，无需为每次调用保存这两个运行时字段。
@@ -412,11 +412,15 @@ fn Bucket(comptime op: Operator, comptime backend: Backend) type {
 
         pub fn run(
             choice: Choice,
-            args: *const Prepared(op, backend),
+            args: anytype,
             ws: *Workspace,
         ) KernelError!void {
             inline for (kernels, 0..) |K, i| {
-                if (choice.index == i) return K.run(args, ws);
+                if (choice.index == i) {
+                    if (comptime @TypeOf(args.*) != Prepared(op, memoryOf(K)))
+                        return error.DeviceMismatch;
+                    return K.run(args, ws);
+                }
             }
             unreachable;
         }
@@ -441,7 +445,7 @@ fn Bucket(comptime op: Operator, comptime backend: Backend) type {
 | `a @ b`，两者常驻同一 CUDA 设备 | CUDA | CUDA，直接借用设备内存 | 同一 CUDA 设备 |
 | `a @ b`，两者常驻兼容的 Metal 设备且有可用内核 | Metal | Metal | 同一 Metal 设备 |
 
-[placement.resolve](../src/dispatch/placement.zig) 处理位置。未指定后端时，从有存储的输入推导唯一设备，Python 弱标量随目标设备物化。检查 `out` 和显式请求的一致性。没有张量输入的创建算子使用显式设备或默认 CPU。不同设备编号、跨 CPU 和 GPU 混用需要显式传输或算子声明的传输策略。设备缓冲区使用独立的设备访问接口，避免将设备地址传给主机 `TensorView`。Meta 仅在语义需要时检查可用的位置描述。
+[placement.resolve](../src/dispatch/placement.zig) 处理位置。未指定后端时，从有存储的输入推导唯一设备，Python 弱标量随目标设备物化。检查 `out` 和显式请求的一致性。没有张量输入的创建算子使用显式设备或默认 CPU。不同设备编号、跨 CPU 和 GPU 混用需要显式传输或算子声明的传输策略。设备缓冲区使用独立的设备访问接口，避免将设备地址传给主机 `CpuView`。Meta 仅在语义需要时检查可用的位置描述。
 
 ### 6.3 Backend Fallback 与失败边界
 
@@ -470,7 +474,7 @@ fn Bucket(comptime op: Operator, comptime backend: Backend) type {
 
 - 静态表缓存算子与候选范围。硬件探测缓存可用能力。实测调优只缓存候选标识和分块参数。
 - 推导结果如需缓存，键包含原语、输入 aval（含弱类型标记）、属性及有效精度策略。内核选择另外考虑后端、设备、布局类别、转置或广播、线程上限及硬件能力。命中后重新校验实际步长、对齐、别名和资源限制。
-- 禁止把 Python 对象、输入地址、借用的 TensorView 或上次打包的数据保存在跨调用计划里。可复用工作区容量，每次重新填充数据。
+- 禁止把 Python 对象、输入地址、借用的 `View(backend)` 或上次打包的数据保存在跨调用计划里。可复用工作区容量，每次重新填充数据。
 - 保留 `ZIGO_GEMM_AUTOTUNE=0`。调优只比较语义等价的有效实现，每次调用执行一次，避免重放有副作用的算子。
 - `zigo.explain("matmul", a, b, out=a)` 输出后端、有效 dtype、累加类型、输出形状、候选拒绝原因、所选内核、临时输出标志、回退标志和共享工作区需求。它不启动内核或运行调优器。
 
@@ -512,11 +516,12 @@ assert a.tolist() == [[4., 6.], [10., 12.]]
 ```text
 src/
   core/
-    shape.zig           Shape、TensorMeta、广播和维度校验
+    shape.zig           Shape、广播和维度校验
+    layout.zig          Layout、步长、轴变换与 abstractify
+    view.zig            各后端借用的 View 与主机元素访问
     device.zig          DeviceLocation、Device 与设备资源接口
     storage.zig         Storage 标签联合与通用资源操作
     storage/{cpu,cuda,metal}.zig  各设备的资源、借用与释放
-  tensor_view.zig       StridedLayout、TensorDesc 与借用的主机视图
   tensor.zig            Python Tensor 身份、根对象引用与视图构造
   storage.zig           CPython 外部资源与核心 Storage 的适配
   dispatch/
@@ -526,7 +531,7 @@ src/
     kernel_api.zig      Query、Decision、Needs 与 Prepared 的公共定义
     kernel_registry.zig 后端 Kernel Registry、覆盖检查与候选匹配
     promotion.zig       Schema 驱动的 TypePlan 与转换规则
-    meta.zig            AbstractValue 与 abstractify
+    abstract.zig        AbstractValue、弱标量与逻辑类型比较
     dispatcher.zig      bind、redispatch 与执行规划
     context.zig         变换栈、DispatchKeySet 与分发游标
     placement.zig       设备一致性检查与后端解析

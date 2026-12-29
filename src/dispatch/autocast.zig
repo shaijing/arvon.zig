@@ -2,7 +2,7 @@
 //! conversions live for exactly one call, including any residual snapshot.
 const std = @import("std");
 const core = @import("../root.zig");
-const View = core.TensorView;
+const View = core.CpuView;
 const DType = core.DType;
 const Policy = @import("schema.zig").Autocast;
 
@@ -16,10 +16,19 @@ pub fn policy(rule: Policy, a: DType, b: ?DType, precision: ?DType) !?DType {
 }
 
 pub const Buffers = struct {
+    layouts: [2]core.Layout = undefined,
     owned: [2]?[]align(64) u8 = @splat(null),
-    pub fn convert(self: *Buffers, index: u1, src: View, dtype: DType) !View {
+    pub fn plan(self: *Buffers, index: u1, src: *const core.Layout, dtype: DType) *const core.Layout {
         if (src.dtype == dtype) return src;
-        if (src.dtype != .float32 or (dtype != .bfloat16 and dtype != .float16)) return error.InvalidCast;
+        self.layouts[index] = core.Layout.dense(dtype, src.dims());
+        return &self.layouts[index];
+    }
+
+    pub fn convert(self: *Buffers, index: u1, src: View, layout: *const core.Layout) !View {
+        if (src.layout.dtype == layout.dtype) return src;
+        const dtype = layout.dtype;
+        std.debug.assert(self.owned[index] == null and layout == &self.layouts[index]);
+        if (src.layout.dtype != .float32 or (dtype != .bfloat16 and dtype != .float16)) return error.InvalidCast;
         const bytes = try core.storage_cache.allocator.alignedAlloc(u8, .@"64", src.len() * 2);
         self.owned[index] = bytes;
         switch (dtype) {
@@ -29,9 +38,7 @@ pub const Buffers = struct {
             },
             else => unreachable,
         }
-        var view = View{ .dtype = dtype, .data = bytes.ptr };
-        view.setContiguous(src.dims());
-        return view;
+        return .{ .layout = layout, .data = bytes.ptr };
     }
     pub fn deinit(self: *Buffers) void {
         for (self.owned) |s| if (s) |bytes| core.storage_cache.allocator.free(bytes);
@@ -45,7 +52,10 @@ test "autocast only targets eligible pairs and reads strided data" {
     var buffers: Buffers = .{};
     defer core.storage_cache.emptyCache();
     defer buffers.deinit();
-    const v = View.fromBytes(std.mem.sliceAsBytes(&values), .float32).slice(2, 3, -1);
-    const dst = try buffers.convert(0, v, .float16);
+    const reversed = core.Layout.vector(.float32, 3).slice(2, 3, -1);
+    const v = View{ .layout = &reversed, .data = std.mem.sliceAsBytes(&values).ptr };
+    const layout = buffers.plan(0, v.layout, .float16);
+    try std.testing.expect(buffers.owned[0] == null);
+    const dst = try buffers.convert(0, v, layout);
     try std.testing.expectEqual(@as(f16, 3), dst.read(f16, 0));
 }

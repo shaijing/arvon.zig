@@ -3,10 +3,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("../../root.zig");
-const View = core.TensorView;
+const View = core.CpuView;
 const device = @import("../../core/device.zig");
 const matrix = @import("../device_matrix.zig");
-const Resident = @import("../../dispatch/kernel_api.zig").Resident;
+const CudaView = core.View(.cuda);
 const supported = builtin.os.tag == .linux and builtin.link_libc;
 const Handle = *anyopaque;
 const Status = c_int;
@@ -104,7 +104,7 @@ const Api = struct {
             // Pack exactly once before any batch broadcasting. This also
             // supports non-element-aligned and negative host strides.
             const bytes = workspace[0..src.nbytes()];
-            const width = src.dtype.width();
+            const width = src.layout.dtype.width();
             for (0..src.len()) |i| @memcpy(bytes[i * width ..][0..width], src.bytesAt(i)[0..width]);
             if (self.copy(target, bytes.ptr, bytes.len, .host_to_device) != 0) return error.CudaFailure;
         }
@@ -124,7 +124,7 @@ pub fn runStaged(dst: View, a: View, b: View, workspace: []u8) Error!void {
     var api = Api.open() orelse return error.CudaUnavailable;
     defer api.close();
     if (dst.len() == 0) return;
-    if (a.shape[a.ndim - 1] == 0) {
+    if (a.layout.shape.axes[a.layout.shape.rank - 1] == 0) {
         @memset(@constCast(dst.first()[0..dst.nbytes()]), 0);
         return;
     }
@@ -134,36 +134,36 @@ pub fn runStaged(dst: View, a: View, b: View, workspace: []u8) Error!void {
     defer _ = api.free(db);
     const dc = try api.allocate(dst.nbytes());
     defer _ = api.free(dc);
-    try launch(&api, dst, a, b, da, db, dc);
+    try launch(&api, dst.layout, a.layout, b.layout, da, db, dc);
     if (api.copy(@constCast(dst.first()), dc, dst.nbytes(), .device_to_host) != 0) return error.CudaFailure;
 }
 
-pub fn runResident(dst: View, a: View, b: View, buffers: Resident) (Error || device.Error)!void {
+pub fn runResident(dst: CudaView, a: CudaView, b: CudaView) (Error || device.Error)!void {
     if (!supported) return error.CudaUnavailable;
-    const dev = device.Device{ .location = buffers.dst.location };
+    const dev = device.Device{ .location = dst.data.location };
     const scope = try dev.enter();
     defer scope.exit();
     var api = Api.open() orelse return error.CudaUnavailable;
     defer api.close();
     if (dst.len() == 0) return;
-    const dc = @as([*]u8, @ptrCast(buffers.dst.handle)) + @as(usize, @intCast(dst.offset));
-    if (a.shape[a.ndim - 1] == 0) {
+    const dc = @as([*]u8, @ptrCast(dst.data.handle)) + @as(usize, @intCast(dst.layout.offset));
+    if (a.layout.shape.axes[a.layout.shape.rank - 1] == 0) {
         if (api.memset(dc, 0, dst.nbytes()) != 0) return error.CudaFailure;
         return dev.synchronize();
     }
-    var left = try matrix.Input.init(a, buffers.a);
+    var left = try matrix.Input.init(a.layout, a.data);
     defer left.deinit();
-    var right = try matrix.Input.init(b, buffers.b.?);
+    var right = try matrix.Input.init(b.layout, b.data);
     defer right.deinit();
     const da = @as([*]const u8, @ptrCast(left.buffer.handle)) + left.offset;
     const db = @as([*]const u8, @ptrCast(right.buffer.handle)) + right.offset;
     // A failed later batch can follow earlier, already enqueued launches.
-    const outcome = launch(&api, dst, a, b, da, db, dc);
+    const outcome = launch(&api, dst.layout, a.layout, b.layout, da, db, dc);
     try dev.synchronize();
     return outcome;
 }
 
-fn launch(api: *const Api, dst: View, a: View, b: View, da: [*]const u8, db: [*]const u8, dc: [*]u8) Error!void {
+fn launch(api: *const Api, dst: *const core.Layout, a: *const core.Layout, b: *const core.Layout, da: [*]const u8, db: [*]const u8, dc: [*]u8) Error!void {
     const dtype: DataType = switch (dst.dtype) {
         .float16 => .f16,
         .bfloat16 => .bf16,
@@ -216,17 +216,16 @@ test "optional CUDA rectangular GEMM matches row-major multiplication" {
         const left = [_]T{ 1, 2, 3, 4, 5, 6 };
         const right = [_]T{ 7, 8, 9 };
         var result: [2]T = undefined;
-        var a = View.fromBytes(std.mem.sliceAsBytes(&left), d);
-        var b = View.fromBytes(std.mem.sliceAsBytes(&right), d);
-        var dst = View.fromBytes(std.mem.sliceAsBytes(&result), d);
-        a.setContiguous(&.{ 2, 3 });
-        b.setContiguous(&.{ 3, 1 });
-        dst.setContiguous(&.{ 2, 1 });
-        dst.writable = true;
+        const lhs_layout = core.Layout.dense(d, &.{ 2, 3 });
+        const rhs_layout = core.Layout.dense(d, &.{ 3, 1 });
+        const out_layout = core.Layout.dense(d, &.{ 2, 1 });
+        const a = View{ .layout = &lhs_layout, .data = std.mem.sliceAsBytes(&left).ptr };
+        const b = View{ .layout = &rhs_layout, .data = std.mem.sliceAsBytes(&right).ptr };
+        const dst = View{ .layout = &out_layout, .data = std.mem.sliceAsBytes(&result).ptr, .writable = true };
         var scratch: [@sizeOf(T) * 6]u8 = undefined;
         try runStaged(dst, a, b, &scratch);
         try std.testing.expectEqualSlices(T, &.{ 50, 122 }, &result);
-        try runStaged(dst, a.slice(1, 2, -1), b, &scratch);
+        try runStaged(dst, a.withLayout(&lhs_layout.slice(1, 2, -1)), b, &scratch);
         try std.testing.expectEqualSlices(T, &.{ 122, 50 }, &result);
     }
 }

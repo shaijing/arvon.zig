@@ -17,7 +17,7 @@ pub const Buffer = struct {
         const v = &self.view;
         if (py.PyObject_GetBuffer(obj, v, py.PyBUF_FORMAT | py.PyBUF_STRIDES) != 0) return false;
         const dtype = if (v.format == null) null else DType.fromFormat(std.mem.span(v.format), v.itemsize);
-        if (v.ndim < 0 or v.ndim > core.TensorView.max_rank or (v.ndim > 0 and v.shape == null) or v.suboffsets != null or dtype == null or v.len < 0 or
+        if (v.ndim < 0 or v.ndim > core.Shape.max_rank or (v.ndim > 0 and v.shape == null) or v.suboffsets != null or dtype == null or v.len < 0 or
             @rem(v.len, v.itemsize) != 0 or (v.len > 0 and v.buf == null))
         {
             self.release();
@@ -52,12 +52,12 @@ pub const Buffer = struct {
         return self.acquireStrided(obj);
     }
 
-    pub fn layout(self: *const Buffer) ?core.TensorView {
+    pub fn importLayout(self: *const Buffer, origin: *usize) ?core.Layout {
         const v = &self.view;
         const rank: usize = @intCast(v.ndim);
         const shape: []const isize = if (rank == 0) &.{} else v.shape[0..rank];
         const strides: []const isize = if (rank == 0 or v.strides == null) &.{} else v.strides[0..rank];
-        if (core.TensorView.external(self.dtype, @intFromPtr(v.buf), shape, strides)) |result| {
+        if (core.Layout.external(self.dtype, @intFromPtr(v.buf), shape, strides, origin)) |result| {
             if (result.nbytes() == v.len) return result;
         }
         py.PyErr_SetString(py.PyExc_BufferError, "invalid buffer layout");
@@ -79,14 +79,14 @@ pub const Buffer = struct {
         return if (count == -1) @divTrunc(remaining, width) else count;
     }
 
-    pub fn range(self: *const Buffer, count: Count, offset: Count) ?core.TensorView {
+    pub fn range(self: *const Buffer, count: Count, offset: Count, origin: *usize) ?core.Layout {
         if (!self.isContiguous()) {
             py.PyErr_SetString(py.PyExc_BufferError, "a byte range requires contiguous data");
             return null;
         }
         const n = rangeLength(self.view.len, self.dtype, count, offset) orelse return null;
-        const size = @as(usize, @intCast(n)) * self.dtype.width();
-        var view = core.TensorView.fromBytes(self.bytes()[0..size], self.dtype);
+        origin.* = @intFromPtr(self.bytes().ptr);
+        var view = core.Layout.vector(self.dtype, @intCast(n));
         view.offset = offset;
         return view;
     }
@@ -103,15 +103,15 @@ pub const Buffer = struct {
     }
 
     /// The exporter owns the layout, including the shape and stride pointers.
-    pub fn exportView(obj: pyz.Object, desc: *core.TensorDesc, origin: [*]const u8, writable: bool, view: [*c]py.Py_buffer, flags: c_int) c_int {
-        const tensor = desc.borrow(origin, writable);
-        if (flags & py.PyBUF_FORMAT != 0 and tensor.dtype.format() == null) {
+    pub fn exportView(obj: pyz.Object, layout: *core.Layout, origin: [*]const u8, writable: bool, view: [*c]py.Py_buffer, flags: c_int) c_int {
+        const tensor = core.CpuView{ .layout = layout, .data = origin, .writable = writable };
+        if (flags & py.PyBUF_FORMAT != 0 and layout.dtype.format() == null) {
             py.PyErr_SetString(py.PyExc_BufferError, "no BF16 buffer format; use bf16_bits() or astype('float32')");
             return -1;
         }
         const wants_strides = flags & py.PyBUF_STRIDES == py.PyBUF_STRIDES;
         const c_order = tensor.isContiguous();
-        const f_order = tensor.contiguousOrder(true);
+        const f_order = layout.contiguousOrder(true);
         if ((!c_order and (!wants_strides or flags & py.PyBUF_C_CONTIGUOUS == py.PyBUF_C_CONTIGUOUS)) or
             (!f_order and flags & py.PyBUF_F_CONTIGUOUS == py.PyBUF_F_CONTIGUOUS) or
             (!c_order and !f_order and flags & py.PyBUF_ANY_CONTIGUOUS == py.PyBUF_ANY_CONTIGUOUS))
@@ -120,13 +120,13 @@ pub const Buffer = struct {
             return -1;
         }
         if (py.PyBuffer_FillInfo(view, obj, @constCast(tensor.first()), @intCast(tensor.nbytes()), @intFromBool(!tensor.writable), flags) != 0) return -1;
-        view.*.itemsize = @intCast(tensor.dtype.width());
-        if (flags & py.PyBUF_FORMAT != 0) view.*.format = @constCast(tensor.dtype.format().?.ptr);
+        view.*.itemsize = @intCast(layout.dtype.width());
+        if (flags & py.PyBUF_FORMAT != 0) view.*.format = @constCast(layout.dtype.format().?.ptr);
         if (flags & py.PyBUF_ND != 0) {
-            view.*.ndim = @intCast(tensor.ndim);
-            view.*.shape = if (tensor.ndim == 0) null else &desc.meta.shape.axes;
+            view.*.ndim = @intCast(layout.shape.rank);
+            view.*.shape = if (layout.shape.rank == 0) null else &layout.shape.axes;
         }
-        if (wants_strides and tensor.ndim != 0) view.*.strides = &desc.layout.strides;
+        if (wants_strides and layout.shape.rank != 0) view.*.strides = &layout.strides;
         return 0;
     }
 };

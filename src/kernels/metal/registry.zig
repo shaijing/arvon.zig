@@ -19,11 +19,11 @@ const MpsMatmul = struct {
     pub fn probe(q: *const api.Query(op)) api.Decision {
         if (!q.resident) return .{ .reject = .placement };
         if (q.a.dtype != .float32 or q.b.?.dtype != .float32 or q.dst.?.dtype != .float32) return .{ .reject = .dtype };
-        if (!q.dst.?.contiguous()) return .{ .reject = .layout };
+        if (!q.dst.?.isContiguous()) return .{ .reject = .layout };
         return .{ .accept = .{} };
     }
 
     pub fn run(args: *const api.Prepared(op, backend), _: *api.Workspace) api.KernelError!void {
-        return matmul.run(args.output.*, args.a.*, args.b.?.*, args.buffers.?);
+        return matmul.run(args.output, args.a, args.b.?);
     }
 };

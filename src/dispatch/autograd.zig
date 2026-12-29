@@ -2,13 +2,13 @@
 //! no borrowed tensor pointers survive the forward call.
 const std = @import("std");
 const core = @import("../root.zig");
-const View = core.TensorView;
+const View = core.CpuView;
 const registry = @import("registry.zig");
 const rules = @import("../transforms/linearize.zig");
 const transpose = @import("../transforms/transpose.zig");
 const Operator = @import("operator.zig").Operator;
 const alloc = core.memory.allocator;
-const axes_count = View.max_rank;
+const axes_count = core.Shape.max_rank;
 
 /// Owns the parent handles across allocations or callbacks. The graph keeps
 /// independent references only after a successful forward computation.
@@ -63,10 +63,10 @@ pub const Node = struct {
     work: ?[]f64 = null,
 
     pub fn leaf(view: View) !*Node {
-        if (!view.dtype.isFloat()) return error.UnsupportedGradient;
+        if (!view.layout.dtype.isFloat()) return error.UnsupportedGradient;
         const node = try alloc.create(Node);
         errdefer alloc.destroy(node);
-        node.* = .{ .shape = try alloc.dupe(isize, view.dims()), .dtype = view.dtype, .size = view.len() };
+        node.* = .{ .shape = try alloc.dupe(isize, view.dims()), .dtype = view.layout.dtype, .size = view.len() };
         return node;
     }
 
@@ -106,7 +106,7 @@ pub const Node = struct {
         // Keeping singleton reduction axes does not change the flat order.
         _ = keep;
         if (registry.get(op).rule == .unsupported) return error.UnsupportedGradient;
-        if (a.dtype.isComplex() or (b != null and b.?.dtype.isComplex())) return error.UnsupportedGradient;
+        if (a.layout.dtype.isComplex() or (b != null and b.?.layout.dtype.isComplex())) return error.UnsupportedGradient;
         const node = try leaf(result);
         errdefer node.release();
         node.op = op;
@@ -124,7 +124,7 @@ pub const Node = struct {
     // A slice of a broadcast tensor can select only some of several
     // elements sharing the same address. Use virtual dense coordinates,
     // with the original indexing operation applied by the binding.
-    pub fn reindex(parent: *Node, dst: View, logical: View) !*Node {
+    pub fn reindex(parent: *Node, dst: View, logical: *const core.Layout) !*Node {
         if (!std.mem.eql(isize, dst.dims(), logical.dims())) return error.InvalidGradient;
         const node = try leaf(dst);
         errdefer node.release();
@@ -193,7 +193,7 @@ pub const Node = struct {
             if (scaled) factor *= @floatFromInt(k + 1);
             for (inputs, 0..) |input, j| {
                 const seed = seeds[j * order + k];
-                if (!seed.dtype.isFloat() or !std.mem.eql(isize, input.shape, seed.dims())) return error.InvalidGradient;
+                if (!seed.layout.dtype.isFloat() or !std.mem.eql(isize, input.shape, seed.dims())) return error.InvalidGradient;
                 if (input.work) |w| {
                     for (0..input.size) |i| w[k * input.size + i] = (seed.readAs(f64, i) catch unreachable) / factor;
                 }
@@ -276,7 +276,7 @@ const Graph = struct {
     fn reverse(self: *Graph, seed: ?View) !void {
         const root = self.nodes.items[0];
         if (seed) |s| {
-            if (s.dtype.isComplex() or !std.mem.eql(isize, root.shape, s.dims())) return error.InvalidGradient;
+            if (s.layout.dtype.isComplex() or !std.mem.eql(isize, root.shape, s.dims())) return error.InvalidGradient;
             for (root.work.?, 0..) |*v, i| v.* = s.readAs(f64, i) catch unreachable;
         } else if (root.size == 1) {
             root.work.?[0] = 1;
@@ -285,8 +285,9 @@ const Graph = struct {
     }
 };
 
-fn example(values: []const f64, shape: []const isize) View {
-    return View.fromBytes(std.mem.sliceAsBytes(values), .float64).reshaped(shape).?;
+fn example(values: []const f64, comptime shape: []const isize) View {
+    const layout = comptime core.Layout.dense(.float64, shape);
+    return .{ .layout = &layout, .data = std.mem.sliceAsBytes(values).ptr };
 }
 
 test "shared operands and saved derivatives survive mutation and repeated backward" {
@@ -329,7 +330,8 @@ test "broadcast, reduction, view and vector-matrix gradients" {
     try reduced.backward(null);
     try std.testing.expectEqualSlices(f64, &.{ 2, 2 }, x.grad.?);
     x.zeroGrad();
-    const reversed = try Node.reindex(x, row.slice(1, 2, -1), row.slice(1, 2, -1));
+    const rev = row.layout.slice(1, 2, -1);
+    const reversed = try Node.reindex(x, row.withLayout(&rev), &rev);
     defer reversed.release();
     try reversed.backward(row);
     try std.testing.expectEqualSlices(f64, &.{ 2, 1 }, x.grad.?);
@@ -354,14 +356,14 @@ test "axis reduction distributes gradients across ties and singleton axes" {
 
 test "logical slices of expanded tensors preserve the selected rows" {
     const src = example(&.{ 1, 2 }, &.{ 1, 2 });
-    const expanded = src.broadcastTo(&.{ 3, 2 }).?;
+    const expanded = src.layout.broadcastTo(&.{ 3, 2 }).?;
     const x = try Node.leaf(src);
     defer x.release();
-    const rows = try Node.reindex(x, expanded, expanded);
+    const rows = try Node.reindex(x, src.withLayout(&expanded), &expanded);
     defer rows.release();
     var logical = expanded;
     logical.setContiguous(expanded.dims());
-    const part = try Node.reindex(rows, expanded.slice(1, 2, 1), logical.slice(1, 2, 1));
+    const part = try Node.reindex(rows, src.withLayout(&expanded.slice(1, 2, 1)), &logical.slice(1, 2, 1));
     defer part.release();
     try part.backward(example(&.{ 2, 3, 5, 7 }, &.{ 2, 2 }));
     try std.testing.expectEqualSlices(f64, &.{ 0, 0, 2, 3, 5, 7 }, rows.grad.?);

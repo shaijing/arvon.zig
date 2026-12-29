@@ -1,9 +1,10 @@
 //! Iterate a broadcast binary operation in physical output order. The three
 //! stride columns always refer to destination, left input and right input.
 const std = @import("std");
-const View = @import("../tensor_view.zig").TensorView;
+const core = @import("../root.zig");
+const View = core.CpuView;
 
-pub const Layout = enum { contiguous, scalar_broadcast, inner_contiguous, strided };
+pub const AccessPattern = enum { contiguous, scalar_broadcast, inner_contiguous, strided };
 pub const Axis = struct {
     len: usize,
     step: [3]isize,
@@ -31,28 +32,28 @@ pub const Span = struct {
 pub const TensorIterator = struct {
     data: [3][*]const u8,
     origin: [3]isize,
-    axes: [View.max_rank]Axis = undefined,
+    axes: [core.Shape.max_rank]Axis = undefined,
     rank: usize = 0,
     len: usize,
-    layout: Layout = .strided,
+    pattern: AccessPattern = .strided,
 
     /// The dispatcher has already broadcast operands, checked write access
     /// and isolated unsafe aliases. Order axes from smallest to largest
     /// absolute output stride to favor contiguous writes even for transposes.
     pub fn init(dst: *const View, a: *const View, b: *const View) TensorIterator {
-        std.debug.assert(dst.writable and !dst.hasInternalOverlap());
+        std.debug.assert(dst.writable and !dst.layout.hasInternalOverlap());
         std.debug.assert(std.mem.eql(isize, dst.dims(), a.dims()));
         std.debug.assert(std.mem.eql(isize, dst.dims(), b.dims()));
         var it: TensorIterator = .{
             .data = .{ dst.data, a.data, b.data },
-            .origin = .{ dst.offset, a.offset, b.offset },
+            .origin = .{ dst.layout.offset, a.layout.offset, b.layout.offset },
             .len = dst.len(),
         };
         if (it.len == 0) return it;
         var count: usize = 0;
         for (dst.dims(), 0..) |size, i| {
             if (size <= 1) continue;
-            var axis: Axis = .{ .len = @intCast(size), .step = .{ dst.strides[i], a.strides[i], b.strides[i] } };
+            var axis: Axis = .{ .len = @intCast(size), .step = .{ dst.layout.strides[i], a.layout.strides[i], b.layout.strides[i] } };
             if (axis.step[0] < 0) {
                 inline for (0..3) |j| {
                     it.origin[j] += (size - 1) * axis.step[j];
@@ -77,13 +78,13 @@ pub const TensorIterator = struct {
         }
         if (count == 0) {
             it.rank = 1;
-            it.axes[0] = .{ .len = 1, .step = .{ @intCast(dst.dtype.width()), 0, 0 } };
+            it.axes[0] = .{ .len = 1, .step = .{ @intCast(dst.layout.dtype.width()), 0, 0 } };
         }
         const step = it.axes[0].step;
-        if (step[0] == dst.dtype.width() and (step[1] == 0 or step[1] == a.dtype.width()) and
-            (step[2] == 0 or step[2] == b.dtype.width()))
+        if (step[0] == dst.layout.dtype.width() and (step[1] == 0 or step[1] == a.layout.dtype.width()) and
+            (step[2] == 0 or step[2] == b.layout.dtype.width()))
         {
-            it.layout = if (it.rank > 1) .inner_contiguous else if (step[1] == 0 or step[2] == 0) .scalar_broadcast else .contiguous;
+            it.pattern = if (it.rank > 1) .inner_contiguous else if (step[1] == 0 or step[2] == 0) .scalar_broadcast else .contiguous;
         }
         return it;
     }
@@ -107,7 +108,7 @@ pub const TensorIterator = struct {
 pub const Cursor = struct {
     it: *const TensorIterator,
     offset: [3]isize,
-    coords: [View.max_rank]usize = undefined,
+    coords: [core.Shape.max_rank]usize = undefined,
     remaining: usize,
 
     pub fn next(self: *Cursor) ?Span {
@@ -134,12 +135,15 @@ pub const Cursor = struct {
 
 test "coalesce a broadcast batch and split work inside a row" {
     var data: [24]i64 = @splat(0);
-    var dst = View.init(&data).reshaped(&.{ 2, 3, 4 }).?;
+    const layout = core.Layout.dense(.int64, &.{ 2, 3, 4 });
+    var dst = View{ .layout = &layout, .data = std.mem.sliceAsBytes(&data).ptr };
     dst.writable = true;
-    const a = dst.sliceAxis(1, 2, 3, -1);
-    const b = View.init(data[0..4]).broadcastTo(dst.dims()).?;
+    const reverse = layout.sliceAxis(1, 2, 3, -1);
+    const a = dst.withLayout(&reverse);
+    const columns = core.Layout.vector(.int64, 4).broadcastTo(dst.dims()).?;
+    const b = dst.withLayout(&columns);
     const dense = TensorIterator.init(&dst, &dst, &b);
-    try std.testing.expectEqual(Layout.inner_contiguous, dense.layout);
+    try std.testing.expectEqual(AccessPattern.inner_contiguous, dense.pattern);
     try std.testing.expectEqual(2, dense.rank);
     try std.testing.expectEqual(6, dense.axes[1].len);
     const it = TensorIterator.init(&dst, &a, &b);
@@ -158,11 +162,13 @@ test "coalesce a broadcast batch and split work inside a row" {
 
 test "normalize reversed output and recognize scalar broadcasts" {
     var data: [6]i64 = @splat(0);
-    var dst = View.init(&data).slice(5, 6, -1);
+    const layout = core.Layout.vector(.int64, 6).slice(5, 6, -1);
+    var dst = View{ .layout = &layout, .data = std.mem.sliceAsBytes(&data).ptr };
     dst.writable = true;
-    const scalar = View.init(data[0..1]).broadcastTo(dst.dims()).?;
+    const expanded = core.Layout.vector(.int64, 1).broadcastTo(dst.dims()).?;
+    const scalar = dst.withLayout(&expanded);
     const it = TensorIterator.init(&dst, &dst, &scalar);
-    try std.testing.expectEqual(Layout.scalar_broadcast, it.layout);
+    try std.testing.expectEqual(AccessPattern.scalar_broadcast, it.pattern);
     var cursor = it.range(0, 6);
     const first = cursor.next().?;
     try std.testing.expectEqual(dst.bytesAt(5), first.ptr[0]);

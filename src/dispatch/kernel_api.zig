@@ -5,7 +5,7 @@ const std = @import("std");
 const core = @import("../root.zig");
 const registry = @import("registry.zig");
 const device = @import("../core/device.zig");
-const View = core.TensorView;
+const Layout = core.Layout;
 pub const Operator = @import("operator.zig").Operator;
 pub const Backend = @import("operator.zig").Backend;
 pub const Coverage = enum { full, partial, missing };
@@ -50,51 +50,23 @@ pub fn Detail(comptime op: Operator) type {
     };
 }
 
-const Operand = struct {
-    dtype: core.DType,
-    shape: []const isize,
-    strides: []const isize,
-    offset: isize,
-
-    // Keep expensive layout checks lazy. Elementwise kernels accept every
-    // stride and do not need to walk all dimensions again during selection.
-    pub fn contiguous(self: Operand) bool {
-        return core.StridedLayout.contiguous(self.shape, self.strides, self.dtype.width(), false);
-    }
-
-    pub fn bytes(self: Operand) usize {
-        var size = self.dtype.width();
-        for (self.shape) |dim| size *= @as(usize, @intCast(dim));
-        return size;
-    }
-
-    inline fn from(v: *const View) Operand {
-        return .{
-            .dtype = v.dtype,
-            .shape = v.dims(),
-            .strides = v.strides[0..v.ndim],
-            .offset = v.offset,
-        };
-    }
-};
-
 const MatmulDims = struct { m: usize, n: usize, k: usize, batches: usize };
 
 pub fn Query(comptime op: Operator) type {
     return struct {
         pub const operator = op;
-        a: Operand,
-        b: ?Operand,
-        dst: ?Operand,
+        a: *const Layout,
+        b: ?*const Layout,
+        dst: ?*const Layout,
         resident: bool,
         matrix: if (op == .matmul) MatmulDims else void,
         workspace_limit: usize = std.math.maxInt(usize),
 
-        pub inline fn init(a: *const View, b: ?*const View, dst: ?*const View, detail: *const Detail(op), resident: bool) @This() {
+        pub inline fn init(a: *const Layout, b: ?*const Layout, dst: ?*const Layout, detail: *const Detail(op), resident: bool) @This() {
             return .{
-                .a = Operand.from(a),
-                .b = if (b) |v| Operand.from(v) else null,
-                .dst = if (dst) |v| Operand.from(v) else null,
+                .a = a,
+                .b = b,
+                .dst = dst,
                 .resident = resident,
                 .matrix = if (op == .matmul) .{ .m = detail.rows, .n = detail.cols, .k = detail.inner, .batches = detail.left.len() } else {},
             };
@@ -103,15 +75,15 @@ pub fn Query(comptime op: Operator) type {
 }
 
 // Only reductions can use the unrounded wide-scalar result path.
-const ReductionTarget = union(enum) { tensor: *const View, scalar: *core.Result };
-pub fn Prepared(comptime op: Operator, comptime backend: Backend) type {
+pub fn Prepared(comptime op: Operator, comptime memory: Backend) type {
+    const V = core.View(memory);
+    const ReductionTarget = union(enum) { tensor: V, scalar: *core.Result };
     return struct {
         pub const operator = op;
-        pub const target = backend;
-        a: *const View,
-        b: ?*const View,
+        pub const target = memory;
+        a: V,
+        b: ?V,
         detail: *const Detail(op),
-        output: if (registry.get(op).kind == .reduction) ReductionTarget else *const View,
-        buffers: if (backend == .cpu) void else ?Resident,
+        output: if (registry.get(op).kind == .reduction) ReductionTarget else V,
     };
 }

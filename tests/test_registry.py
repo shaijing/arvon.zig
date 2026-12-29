@@ -69,6 +69,22 @@ class FrontendTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             z.explain("missing", a)
 
+    def test_autocast_alias_uses_converted_inputs(self):
+        a = T([[1, 2], [3, 4]], "float32")
+        # The output overlaps the original inputs, but neither converted input.
+        out = a.view("bfloat16").view(8)[:4].view(2, 2)
+        before = a.tolist()
+        with z.autocast("bf16"):
+            z.reset_peak_memory_stats()
+            peak = z.memory_stats()["peak_allocated_bytes"]
+            info = z.explain("matmul", a, a, out=out)
+            self.assertEqual(z.memory_stats()["peak_allocated_bytes"], peak)
+            self.assertEqual(a.tolist(), before)
+            self.assertEqual(info["dtype"], out.dtype)
+            self.assertFalse(info["staged"])
+            self.assertIs(z.matmul(a, a, out=out), out)
+        self.assertEqual(out.tolist(), [[7, 10], [15, 22]])
+
     def test_rejected_candidate_does_not_allocate_result(self):
         a = T([[1], [2]], "float32")
         b = T([[1, 2]], "float64")
@@ -78,7 +94,15 @@ class FrontendTests(unittest.TestCase):
             z.matmul(a, b, backend="cuda")
         self.assertEqual(z.memory_stats()["peak_allocated_bytes"], peak)
 
-    def test_descriptor_survives_nested_views_and_gc(self):
+    def test_expanded_empty_layout_remains_readonly(self):
+        empty = T([]).view(1, 0)
+        self.assertTrue(empty.writable)
+        expanded = empty.expand(3, 0)
+        self.assertFalse(expanded.writable)
+        with self.assertRaises(ValueError):
+            expanded.writable = True
+
+    def test_layout_survives_nested_views_and_gc(self):
         data = array("i", [1, 2, 3, 4, 5, 6])
         root = T.from_buffer(data)
         tensor = root.view(2, 3)[:, ::-1].T

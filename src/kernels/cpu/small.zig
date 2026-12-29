@@ -15,12 +15,12 @@ pub fn eligible(comptime T: type, p: *const Plan) bool {
         p.row_step == p.inner *| @sizeOf(T) and p.right_step == p.cols *| @sizeOf(T);
 }
 
-pub fn run(comptime T: type, p: *const Plan, out: [*]align(1) T, batch: usize, row: usize, col: usize, m: usize, n: usize) void {
+pub fn run(comptime T: type, p: *const Plan, inputs: [2][*]const u8, out: [*]align(1) T, batch: usize, row: usize, col: usize, m: usize, n: usize) void {
     if (T != f32 and T != f64) unreachable;
     const lanes = comptime isa.vectorLength(T) orelse unreachable;
     std.debug.assert(eligible(T, p) and n % lanes == 0);
-    const left: [*]align(1) const T = @ptrCast(p.left.data + @as(usize, @intCast(p.left.position(batch))));
-    const right: [*]align(1) const T = @ptrCast(p.right.data + @as(usize, @intCast(p.right.position(batch))));
+    const left: [*]align(1) const T = @ptrCast(inputs[0] + @as(usize, @intCast(p.left.position(batch))));
+    const right: [*]align(1) const T = @ptrCast(inputs[1] + @as(usize, @intCast(p.right.position(batch))));
     const a = left + row * p.inner;
     const b = right + col;
     const dst = out + (batch * p.rows + row) * p.cols + col;
@@ -77,15 +77,14 @@ test "dense unaligned matrices support batch broadcasting and disjoint output st
         var b: [k * n]T = undefined;
         for (a, 0..) |*x, i| x.* = @as(T, @floatFromInt(i % 17)) - 8;
         for (&b, 0..) |*x, i| x.* = @as(T, @floatFromInt(i % 11)) - 5;
-        var left = core.TensorView.fromBytes(raw[1..], dtype);
-        left.setContiguous(&.{ 2, m, k });
-        var right = core.TensorView.fromBytes(std.mem.sliceAsBytes(&b), dtype);
-        right.setContiguous(&.{ k, n });
+        const left = core.Layout.dense(dtype, &.{ 2, m, k });
+        const right = core.Layout.dense(dtype, &.{ k, n });
+        const inputs = [2][*]const u8{ raw[1..].ptr, std.mem.sliceAsBytes(&b).ptr };
         var p = try Plan.init(left, right);
         try std.testing.expect(eligible(T, &p));
         var out: [2 * m * n]T = @splat(std.math.nan(T));
-        run(T, &p, &out, 0, 0, 0, m, n);
-        run(T, &p, &out, 1, 2, lanes, m - 2, n - lanes);
+        run(T, &p, inputs, &out, 0, 0, 0, m, n);
+        run(T, &p, inputs, &out, 1, 2, lanes, m - 2, n - lanes);
         for (out, 0..) |value, i| {
             if (i >= m * n and (i / n < m + 2 or i % n < lanes)) {
                 try std.testing.expect(std.math.isNan(value));

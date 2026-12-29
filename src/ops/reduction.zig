@@ -2,11 +2,11 @@
 const std = @import("std");
 const core = @import("../root.zig");
 const Shape = @import("../core/shape.zig").Shape;
-const View = core.TensorView;
+const Layout = core.Layout;
 pub const outputType = @import("../dispatch/promotion.zig").reductionType;
 
 pub fn infer(src: []const isize, op: core.Reduction, axes: Plan.Axes, keep: bool) !Shape {
-    var shape = View.zeros;
+    var shape = Shape.zeros;
     if (src.len > shape.len) return error.Overflow;
     var rank: usize = 0;
     for (src, 0..) |d, i| {
@@ -21,36 +21,36 @@ pub fn infer(src: []const isize, op: core.Reduction, axes: Plan.Axes, keep: bool
 }
 
 pub const Plan = struct {
-    pub const Axes = [View.max_rank]bool;
+    pub const Axes = [Shape.max_rank]bool;
     op: core.Reduction,
     dtype: core.DType,
-    outer: View,
-    inner: View,
+    outer: Layout,
+    inner: Layout,
 
-    pub fn init(src: View, op: core.Reduction, axes: Axes, keep: bool) !Plan {
+    pub fn init(src: Layout, op: core.Reduction, axes: Axes, keep: bool) !Plan {
         const shape = try infer(src.dims(), op, axes, keep);
         const dtype = outputType(src.dtype, op);
-        _ = View.count(shape.dims(), dtype.width()) orelse return error.Overflow;
+        _ = Shape.count(shape.dims(), dtype.width()) orelse return error.Overflow;
         return initPrepared(src, op, axes, keep, dtype);
     }
 
-    pub fn initPrepared(src: View, op: core.Reduction, axes: Axes, keep: bool, dtype: core.DType) Plan {
+    pub fn initPrepared(src: Layout, op: core.Reduction, axes: Axes, keep: bool, dtype: core.DType) Plan {
         // The outer view locates the start of each slice. The inner view
         // retains only reduced axes, in their original order.
         var outer = src;
         var inner = src;
-        outer.ndim = 0;
-        inner.ndim = 0;
+        outer.shape.rank = 0;
+        inner.shape.rank = 0;
         for (src.dims(), 0..) |d, i| {
             if (axes[i]) {
-                inner.shape[inner.ndim] = d;
-                inner.strides[inner.ndim] = src.strides[i];
-                inner.ndim += 1;
+                inner.shape.axes[inner.shape.rank] = d;
+                inner.strides[inner.shape.rank] = src.strides[i];
+                inner.shape.rank += 1;
                 if (!keep) continue;
             }
-            outer.shape[outer.ndim] = if (axes[i]) 1 else d;
-            outer.strides[outer.ndim] = src.strides[i];
-            outer.ndim += 1;
+            outer.shape.axes[outer.shape.rank] = if (axes[i]) 1 else d;
+            outer.strides[outer.shape.rank] = src.strides[i];
+            outer.shape.rank += 1;
         }
         return .{ .op = op, .dtype = dtype, .inner = inner, .outer = outer };
     }
@@ -62,34 +62,33 @@ pub const Plan = struct {
 
 test "independent axes retain negative strides, rank and promoted dtype" {
     const values = [_]i16{ 1, 2, 3, 4, 5, 6 };
-    var src = View.fromBytes(std.mem.sliceAsBytes(&values), .int16);
-    src.setContiguous(&.{ 2, 3 });
-    src = src.sliceAxis(0, 1, 2, -1);
+    const src_layout = Layout.dense(.int16, &.{ 2, 3 }).sliceAxis(0, 1, 2, -1);
+    const src = core.CpuView{ .layout = &src_layout, .data = std.mem.sliceAsBytes(&values).ptr };
     var axes: Plan.Axes = @splat(false);
     axes[1] = true;
-    const plan = try Plan.init(src, .sum, axes, true);
+    const plan = try Plan.init(src_layout, .sum, axes, true);
     try std.testing.expectEqual(core.DType.int64, plan.dtype);
     try std.testing.expectEqualSlices(isize, &.{ 2, 1 }, plan.dims());
     var buf: [2]i64 = undefined;
-    var dst = View.init(&buf);
-    dst.writable = true;
-    dst.setContiguous(plan.dims());
-    try @import("../dispatch/kernel_registry.zig").run(.sum, .cpu, src, null, dst, &plan, null);
+    const dst_layout = Layout.dense(.int64, plan.dims());
+    const dst = core.CpuView{ .layout = &dst_layout, .data = std.mem.sliceAsBytes(&buf).ptr, .writable = true };
+    try @import("../dispatch/kernel_registry.zig").run(.sum, .cpu, src, null, dst, &plan);
     try std.testing.expectEqualSlices(i64, &.{ 15, 6 }, &buf);
 }
 
 test "empty and overflowing reductions report errors before returning a result" {
     const kernels = @import("../dispatch/kernel_registry.zig");
-    const empty = View.init(&.{});
-    try std.testing.expectError(error.EmptyReduction, Plan.init(empty, .max, @splat(true), false));
-    const empty_sum = try Plan.init(empty, .sum, @splat(true), false);
+    const empty_layout = Layout.vector(.int64, 0);
+    const empty = core.CpuView{ .layout = &empty_layout, .data = (&[_]u8{}).ptr };
+    try std.testing.expectError(error.EmptyReduction, Plan.init(empty_layout, .max, @splat(true), false));
+    const empty_sum = try Plan.init(empty_layout, .sum, @splat(true), false);
     try std.testing.expectEqual(0, (try kernels.scalar(.sum, .cpu, empty, &empty_sum)).signed);
     const values = [_]i64{ std.math.maxInt(i64), 1 };
-    const src = View.init(&values);
-    const plan = try Plan.init(src, .sum, @splat(true), false);
+    const src_layout = Layout.vector(.int64, 2);
+    const src = core.CpuView{ .layout = &src_layout, .data = std.mem.sliceAsBytes(&values).ptr };
+    const plan = try Plan.init(src_layout, .sum, @splat(true), false);
     var buf: [1]i64 = undefined;
-    var dst = View.init(&buf);
-    dst.writable = true;
-    dst.setContiguous(plan.dims());
-    try std.testing.expectError(error.Overflow, kernels.run(.sum, .cpu, src, null, dst, &plan, null));
+    const dst_layout = Layout.dense(.int64, plan.dims());
+    const dst = core.CpuView{ .layout = &dst_layout, .data = std.mem.sliceAsBytes(&buf).ptr, .writable = true };
+    try std.testing.expectError(error.Overflow, kernels.run(.sum, .cpu, src, null, dst, &plan));
 }

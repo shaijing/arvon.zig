@@ -3,12 +3,10 @@
 //! device backends. Only materialized operands own a temporary allocation.
 const core = @import("../root.zig");
 const device = @import("../core/device.zig");
-const View = core.TensorView;
+const Layout = core.Layout;
 
-pub fn dense(src: View) View {
-    var result = View{ .data = (&[_]u8{}).ptr, .dtype = src.dtype };
-    result.setContiguous(src.dims());
-    return result;
+pub fn dense(src: *const Layout) Layout {
+    return Layout.dense(src.dtype, src.dims());
 }
 
 pub const Input = struct {
@@ -16,7 +14,7 @@ pub const Input = struct {
     offset: usize,
     owned: ?core.Storage = null,
 
-    pub fn init(src: View, buf: device.Buffer) device.Error!Input {
+    pub fn init(src: *const Layout, buf: device.Buffer) device.Error!Input {
         const offset: usize = @intCast(src.offset);
         const origin = if (buf.location == .cuda) @intFromPtr(buf.handle) else 0;
         if (src.isContiguous() and (origin + offset) % src.dtype.width() == 0)
@@ -25,9 +23,8 @@ pub const Input = struct {
         var tmp = try dev.allocate(src.nbytes());
         errdefer tmp.deinit(core.memory.allocator);
         const target = tmp.buffer().?;
-        var packed_view = dense(src);
-        packed_view.writable = true;
-        try dev.copy(target, packed_view, buf, src);
+        const packed_view = dense(src);
+        try dev.copy(target, &packed_view, buf, src);
         return .{ .buffer = target, .offset = 0, .owned = tmp };
     }
 

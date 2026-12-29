@@ -21,9 +21,10 @@ pub fn Shared(comptime Input: type, comptime K: type) type {
         panels: usize,
         batch_step: usize,
         plan: *const Plan,
+        right: [*]const u8,
         prefetch: bool,
 
-        pub fn prepare(submission: *parallel.Submission, plan: *const Plan, schedule: Schedule, mc: usize, prefetch: bool) ?@This() {
+        pub fn prepare(submission: *parallel.Submission, plan: *const Plan, right: [*]const u8, schedule: Schedule, mc: usize, prefetch: bool) ?@This() {
             if (schedule.workers == 1) return null;
             const batches = plan.left.len();
             const same = broadcast(plan);
@@ -47,6 +48,7 @@ pub fn Shared(comptime Input: type, comptime K: type) type {
                 .panels = panels,
                 .batch_step = if (same) 0 else panels,
                 .plan = plan,
+                .right = right,
                 .prefetch = prefetch,
             };
             submission.dynamic(units, @min(units, schedule.workers), &shared, prepareRange) catch unreachable;
@@ -60,7 +62,7 @@ pub fn Shared(comptime Input: type, comptime K: type) type {
                 const batch = i / self.panels;
                 const col = (i % self.panels) * K.nr;
                 const offset = p.right.position(batch) + @as(isize, @intCast(col)) * p.col_step;
-                K.pack(Input, self.data.ptr + i * self.pitch, p.right.data, offset, p.right_step, p.col_step, p.inner, @min(p.cols - col, K.nr), self.prefetch);
+                K.pack(Input, self.data.ptr + i * self.pitch, self.right, offset, p.right_step, p.col_step, p.inner, @min(p.cols - col, K.nr), self.prefetch);
             }
         }
 

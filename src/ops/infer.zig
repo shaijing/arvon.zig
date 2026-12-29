@@ -4,7 +4,7 @@ const core = @import("../root.zig");
 const Shape = core.Shape;
 const ids = @import("../dispatch/operator.zig");
 const promotion = @import("../dispatch/promotion.zig");
-const Value = @import("../dispatch/meta.zig").AbstractValue;
+const Value = @import("../dispatch/abstract.zig").AbstractValue;
 const binary = @import("binary.zig");
 const matmul = @import("matmul.zig");
 const reduction = @import("reduction.zig");
@@ -24,21 +24,21 @@ pub inline fn infer(comptime op: ids.Operator, a: Value, b: ?Value, attrs: Reduc
         .out => if (!schema.supports_out) return error.InvalidOperation,
     }
     const types = try promotion.resolve(op, a, b, policy.precision);
-    const lhs = a.meta.dims();
+    const lhs = a.dims();
     const shape = switch (schema.kind) {
-        .binary => try binary.infer(&a.meta.shape, &b.?.meta.shape, policy.mode == .inplace),
-        .unary => a.meta.shape,
+        .binary => try binary.infer(&a.shape, &b.?.shape, policy.mode == .inplace),
+        .unary => a.shape,
         .reduction => try reduction.infer(lhs, @field(core.Reduction, @tagName(op)), attrs.axes, attrs.keep),
-        .matmul => try matmul.infer(lhs, b.?.meta.dims()),
+        .matmul => try matmul.infer(lhs, b.?.dims()),
         .mutation => blk: {
-            const rhs = b.?.meta.dims();
+            const rhs = b.?.dims();
             if (op == .fill and Shape.count(rhs, 1) != 1) return error.InvalidOperation;
             if (!Shape.canBroadcastTo(rhs, lhs)) return error.IncompatibleShape;
-            break :blk a.meta.shape;
+            break :blk a.shape;
         },
     };
     _ = Shape.count(shape.dims(), types.result.width()) orelse return error.Overflow;
-    return .{ .result = .{ .meta = .{ .shape = shape, .dtype = types.result } }, .types = types };
+    return .{ .result = .{ .shape = shape, .dtype = types.result }, .types = types };
 }
 
 test "typed primitive inference without storage" {
@@ -46,7 +46,7 @@ test "typed primitive inference without storage" {
     const a = try Value.init(.float32, &.{ 2, 1, 4, 0 });
     const b = try Value.init(.float32, &.{ 3, 0, 6 });
     const out = try P.infer(.{ .lhs = a, .rhs = b }, .{}, .{ .precision = .bfloat16 });
-    try std.testing.expectEqualSlices(isize, &.{ 2, 3, 4, 6 }, out.result.meta.dims());
-    try std.testing.expectEqual(core.DType.bfloat16, out.result.meta.dtype);
+    try std.testing.expectEqualSlices(isize, &.{ 2, 3, 4, 6 }, out.result.dims());
+    try std.testing.expectEqual(core.DType.bfloat16, out.result.dtype);
     try std.testing.expectError(error.IncompatibleShape, P.infer(.{ .lhs = a, .rhs = a }, .{}, .{}));
 }

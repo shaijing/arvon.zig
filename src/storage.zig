@@ -49,7 +49,7 @@ pub const Storage = struct {
         return self;
     }
 
-    const Borrowed = struct { storage: *Storage, view: core.TensorView };
+    const Borrowed = struct { storage: *Storage, layout: core.Layout };
 
     pub fn borrow(obj: pyz.Object, raw: ?core.DType, count: pyz.Count, offset: pyz.Count) ?Borrowed {
         const self = allocator.create(Storage) catch {
@@ -62,13 +62,14 @@ pub const Storage = struct {
             allocator.destroy(self);
             return null;
         }
-        const view = (if (raw == null and count == -1 and offset == 0) buffer.layout() else buffer.range(count, offset)) orelse {
+        var origin: usize = undefined;
+        const layout = (if (raw == null and count == -1 and offset == 0) buffer.importLayout(&origin) else buffer.range(count, offset, &origin)) orelse {
             buffer.release();
             allocator.destroy(self);
             return null;
         };
-        self.backing = core.Storage.borrow(view.data, .{ .context = &self.source, .writable = buffer.writable, .deleter = Source.release });
-        return .{ .storage = self, .view = view };
+        self.backing = core.Storage.borrow(@ptrFromInt(origin), .{ .context = &self.source, .writable = buffer.writable, .deleter = Source.release });
+        return .{ .storage = self, .layout = layout };
     }
 
     pub fn adopt(imported: dlpack.Import) ?*Storage {
@@ -78,7 +79,7 @@ pub const Storage = struct {
         };
         self.source = .{ .dlpack = imported.managed };
         const resource: core.Storage.Resource = .{ .context = &self.source, .writable = imported.managed.writable(), .deleter = Source.release };
-        self.backing = if (imported.buffer) |buf| core.Storage.borrowDevice(buf, resource) else core.Storage.borrow(imported.view.data, resource);
+        self.backing = if (imported.buffer.location == .cpu) core.Storage.borrow(@ptrCast(imported.buffer.handle), resource) else core.Storage.borrowDevice(imported.buffer, resource);
         return self;
     }
 

@@ -1,7 +1,7 @@
 const std = @import("std");
 const core = @import("../../root.zig");
 const Operator = @import("../../dispatch/operator.zig").Operator;
-const View = core.TensorView;
+const View = core.CpuView;
 const cm = std.math.complex;
 
 fn evaluate(comptime op: Operator, comptime D: core.DType, x: D.Type()) !((@import("../../ops/unary.zig").promote(op, D) catch D).Type()) {
@@ -39,7 +39,7 @@ fn evaluate(comptime op: Operator, comptime D: core.DType, x: D.Type()) !((@impo
 }
 
 pub fn run(comptime op: Operator, dst: View, src: View) !void {
-    switch (src.dtype) {
+    switch (src.layout.dtype) {
         inline else => |d| {
             for (0..src.len()) |i| {
                 const value = try evaluate(op, d, src.read(d.Type(), i));

@@ -4,7 +4,7 @@ const core = @import("../root.zig");
 const DType = core.DType;
 const Operator = @import("operator.zig").Operator;
 const primitives = @import("../ops/primitives.zig");
-const AbstractValue = @import("meta.zig").AbstractValue;
+const AbstractValue = @import("abstract.zig").AbstractValue;
 const autocast = @import("autocast.zig");
 
 pub const TypePlan = struct {
@@ -59,9 +59,9 @@ pub fn matmul(a: DType, b: DType) !DType {
 pub fn resolve(comptime op: Operator, a: AbstractValue, b: ?AbstractValue, precision: ?DType) !TypePlan {
     const schema = comptime primitives.definition(op);
     if ((schema.arity() == 2) != (b != null)) return error.InvalidOperation;
-    const right = if (b) |r| r.meta.dtype else null;
-    const cast = try autocast.policy(schema.autocast, a.meta.dtype, right, precision);
-    var lhs = cast orelse a.meta.dtype;
+    const right = if (b) |r| r.dtype else null;
+    const cast = try autocast.policy(schema.autocast, a.dtype, right, precision);
+    var lhs = cast orelse a.dtype;
     var rhs: ?DType = if (cast) |d| d else right;
     const weak: ?u1 = if (a.weak_type) 0 else if (b != null and b.?.weak_type) 1 else null;
     if (weak != null and (schema.kind != .binary or (a.weak_type and b.?.weak_type))) return error.InvalidOperation;

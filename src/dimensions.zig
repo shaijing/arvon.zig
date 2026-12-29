@@ -2,7 +2,8 @@
 const std = @import("std");
 const py = @import("py");
 const pyz = @import("python.zig");
-const View = @import("zigo").TensorView;
+const Shape = @import("zigo").Shape;
+const Layout = @import("zigo").Layout;
 const Object = pyz.Object;
 
 pub fn tuple(values: []const isize) Object {
@@ -38,7 +39,7 @@ pub fn sequence(obj: Object) bool {
     return t == &py.PyList_Type or t == &py.PyTuple_Type or t == &py.PyRange_Type;
 }
 
-pub fn parse(args: Object, buf: *View.Axes) ?[]isize {
+pub fn parse(args: Object, buf: *Shape.Axes) ?[]isize {
     var seq = args;
     if (py.PyTuple_Size(args) == 1) {
         const arg = py.PyTuple_GetItem(args, 0);
@@ -46,7 +47,7 @@ pub fn parse(args: Object, buf: *View.Axes) ?[]isize {
     }
     const n = py.PyObject_Size(seq);
     if (n < 0) return null;
-    if (n > View.max_rank) {
+    if (n > Shape.max_rank) {
         py.PyErr_SetString(py.PyExc_ValueError, "at most 32 dimensions are supported");
         return null;
     }
@@ -59,7 +60,7 @@ pub fn parse(args: Object, buf: *View.Axes) ?[]isize {
     return buf[0..@intCast(n)];
 }
 
-pub fn infer(shape: []isize, view: View) bool {
+pub fn infer(shape: []isize, view: Layout) bool {
     var unknown: ?usize = null;
     for (shape, 0..) |d, i| {
         if (d == -1) {
@@ -68,16 +69,16 @@ pub fn infer(shape: []isize, view: View) bool {
             shape[i] = 1;
         }
     }
-    const n = View.count(shape, view.dtype.width()) orelse return false;
+    const n = Shape.count(shape, view.dtype.width()) orelse return false;
     if (unknown) |k| {
         if (n == 0 or view.len() % n != 0) return false;
         shape[k] = @intCast(view.len() / n);
     }
-    return (View.count(shape, view.dtype.width()) orelse return false) == view.len();
+    return (Shape.count(shape, view.dtype.width()) orelse return false) == view.len();
 }
 
 pub const Nested = struct {
-    shape: View.Axes = View.zeros,
+    shape: Shape.Axes = Shape.zeros,
     rank: usize = 0,
     leaves: ?usize = null,
 
@@ -87,7 +88,7 @@ pub const Nested = struct {
             self.leaves = depth;
             return py.PyList_Append(flat, obj) == 0;
         }
-        if (depth == View.max_rank or (self.leaves != null and depth >= self.leaves.?)) return ragged();
+        if (depth == Shape.max_rank or (self.leaves != null and depth >= self.leaves.?)) return ragged();
         const n = py.PyObject_Size(obj);
         if (n < 0) return false;
         if (depth == self.rank) {
@@ -114,7 +115,7 @@ fn keyAt(key: Object, i: isize) Object {
 }
 
 // Mirror each normalized index on a logical layout when recording gradients.
-pub fn selected(src: View, key: Object, logical: ?*View) ?View {
+pub fn selected(src: Layout, key: Object, logical: ?*Layout) ?Layout {
     const n = if (key.*.ob_type == &py.PyTuple_Type) py.PyTuple_Size(key) else 1;
     var consumed: usize = 0;
     var ellipsis = false;
@@ -128,7 +129,7 @@ pub fn selected(src: View, key: Object, logical: ?*View) ?View {
             ellipsis = true;
         } else if (k != &py._Py_NoneStruct) consumed += 1;
     }
-    if (consumed > src.ndim) {
+    if (consumed > src.shape.rank) {
         py.PyErr_SetString(py.PyExc_IndexError, "too many indices for Tensor");
         return null;
     }
@@ -137,28 +138,28 @@ pub fn selected(src: View, key: Object, logical: ?*View) ?View {
     for (0..@intCast(n)) |i| {
         const k = keyAt(key, @intCast(i));
         if (k == &py._Py_EllipsisObject) {
-            dim += src.ndim - consumed;
+            dim += src.shape.rank - consumed;
         } else if (k == &py._Py_NoneStruct) {
-            v = v.insert(dim) orelse {
+            v = v.unsqueeze(dim) orelse {
                 py.PyErr_SetString(py.PyExc_IndexError, "too many dimensions");
                 return null;
             };
-            if (logical) |l| l.* = l.insert(dim).?;
+            if (logical) |l| l.* = l.unsqueeze(dim).?;
             dim += 1;
         } else if (k.*.ob_type == &py.PySlice_Type) {
             var start: isize = undefined;
             var stop: isize = undefined;
             var step: isize = undefined;
             if (py.PySlice_Unpack(k, &start, &stop, &step) != 0) return null;
-            const size = py.PySlice_AdjustIndices(v.shape[dim], &start, &stop, step);
+            const size = py.PySlice_AdjustIndices(v.shape.axes[dim], &start, &stop, step);
             v = v.sliceAxis(dim, start, size, step);
             if (logical) |l| l.* = l.sliceAxis(dim, start, size, step);
             dim += 1;
         } else {
             var pos = py.PyNumber_AsSsize_t(k, py.PyExc_IndexError);
             if (pos == -1 and py.PyErr_Occurred() != null) return null;
-            if (pos < 0) pos += v.shape[dim];
-            if (pos < 0 or pos >= v.shape[dim]) {
+            if (pos < 0) pos += v.shape.axes[dim];
+            if (pos < 0 or pos >= v.shape.axes[dim]) {
                 py.PyErr_SetString(py.PyExc_IndexError, "Tensor index out of range");
                 return null;
             }

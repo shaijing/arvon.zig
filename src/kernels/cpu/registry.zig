@@ -31,7 +31,7 @@ fn Cpu(comptime id: api.Operator) type {
         pub fn probe(q: *const api.Query(op)) api.Decision {
             if (q.resident) return .{ .reject = .placement };
             if (kind == .matmul or kind == .reduction) {
-                if (q.dst) |d| if (!d.contiguous()) return .{ .reject = .layout };
+                if (q.dst) |d| if (!d.isContiguous()) return .{ .reject = .layout };
             }
             return .{ .accept = .{} };
         }
@@ -39,14 +39,14 @@ fn Cpu(comptime id: api.Operator) type {
         pub fn run(args: *const api.Prepared(op, backend), _: *api.Workspace) api.KernelError!void {
             const dst = args.output;
             switch (kind) {
-                .binary => try binary.run(@field(core.Op, @tagName(id)), dst.dtype, dst.*, args.a.*, args.b.?.*),
-                .unary => try unary.run(op, dst.*, args.a.*),
-                .matmul => try matmul.run(args.detail, dst.*),
+                .binary => try binary.run(@field(core.Op, @tagName(id)), dst.layout.dtype, dst, args.a, args.b.?),
+                .unary => try unary.run(op, dst, args.a),
+                .matmul => try matmul.run(args.detail, .{ args.a.data, args.b.?.data }, dst),
                 .reduction => switch (dst) {
-                    .tensor => |result| try reduction.run(args.detail.inner, args.detail.outer, args.detail.op, result.*, outputType),
-                    .scalar => |result| result.* = try core.reduce(args.a.*, args.detail.op),
+                    .tensor => |result| try reduction.run(args.a.data, &args.detail.inner, &args.detail.outer, args.detail.op, result, outputType),
+                    .scalar => |result| result.* = try core.reduce(args.a, args.detail.op),
                 },
-                .mutation => if (op == .fill) core.mutation.fill(dst.*, args.b.?.*) else core.mutation.copy(dst.*, args.b.?.*),
+                .mutation => if (op == .fill) core.mutation.fill(dst, args.b.?) else core.mutation.copy(dst, args.b.?),
             }
         }
     };

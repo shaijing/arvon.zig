@@ -1,7 +1,7 @@
 //! One frontend definition per stable id. The registry never imports a backend.
 const std = @import("std");
 const Operator = @import("operator.zig").Operator;
-const meta = @import("meta.zig");
+const AbstractValue = @import("abstract.zig").AbstractValue;
 const inference = @import("../ops/infer.zig");
 pub const Primitive = @import("schema.zig").Primitive;
 pub const operators = std.meta.tags(Operator);
@@ -40,9 +40,9 @@ pub fn definition(comptime op: Operator) type {
     return struct {
         pub const id = op;
         pub const schema = get(op);
-        pub const Inputs = if (schema.arity() == 2) struct { lhs: meta.AbstractValue, rhs: meta.AbstractValue } else struct { input: meta.AbstractValue };
+        pub const Inputs = if (schema.arity() == 2) struct { lhs: AbstractValue, rhs: AbstractValue } else struct { input: AbstractValue };
         pub const Attrs = if (schema.kind == .reduction) inference.ReductionAttrs else struct {};
-        pub const Outputs = struct { result: meta.AbstractValue };
+        pub const Outputs = struct { result: AbstractValue };
 
         pub inline fn infer(inputs: Inputs, attrs: Attrs, policy: inference.Policy) !inference.Result {
             const a = if (comptime schema.arity() == 2) inputs.lhs else inputs.input;
