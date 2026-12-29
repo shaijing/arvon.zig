@@ -32,7 +32,9 @@ for name, info in zigo.cuda_libraries("nvrtc", "cufft", "cudnn").items():
 
 ### 使用 NVIDIA wheel 或独立目录
 
-默认使用系统动态链接器。若要指定目录，请在新进程中先配置，再调用 `cuda_available()`、查询用户态库或创建 CUDA 张量。
+在 Linux x86_64 或 aarch64 上，运行 `uv sync --extra cuda` 安装全部已绑定的 CUDA 13 用户态库。
+只用矩阵乘法可选 `--extra cublas`，还需要 cuDNN 可选 `--extra cudnn`。若同时使用 NumPy，追加 `--extra numpy`。
+安装后可用 `.venv/bin/python` 运行以下示例。默认使用系统动态链接器，安装可选依赖后仍需在新进程中先配置 wheel 目录，再调用 `cuda_available()`、查询用户态库或创建 CUDA 张量。
 
 ```python
 import sysconfig
@@ -46,7 +48,7 @@ zigo.configure_cuda_libraries(
     nvidia_root=str(site / "nvidia"),
     directories=[str(site / "cutensor" / "lib")],
 )
-print(zigo.cuda_libraries("runtime", "cublas", "cutensor"))
+print(zigo.cuda_libraries("runtime", "cublas"))
 ```
 
 - `system` 使用系统搜索路径，按组件尝试 CUDA 13 和 12 的候选 SONAME，再尝试无版本号的文件名。
