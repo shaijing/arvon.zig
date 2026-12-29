@@ -23,22 +23,22 @@ class ExtensionTests(unittest.TestCase):
         self.assertEqual(zigo.Tensor.__name__, "Tensor")
         self.assertEqual(zigo.Tensor.__module__, "zigo")
         self.assertEqual(repr(zigo.Tensor([1, 2])[::-1]), "zigo.Tensor([2, 1])")
-        self.assertIs(zigo.sum_i64, zigo._native.sum_i64)
+        self.assertIs(zigo.sum, zigo._native.sum)
         self.assertIs(zigo.sum_squares, zigo._native.sum_squares)
 
     def test_reductions(self):
         for data in [[], [-3, 4], list(range(-1000, 1000))]:
             values = array("q", data)
-            self.assertEqual(zigo.sum_i64(values), sum(data))
+            self.assertEqual(zigo.sum(values), sum(data))
             self.assertEqual(zigo.sum_squares(values), sum(x*x for x in data))
             values.append(0)  # Resizing requires that the export was released.
         raw = bytearray(17)
         view = memoryview(raw)[1:].cast("q")
         view[0], view[1] = 3, -2
-        self.assertEqual(zigo.sum_i64(view.toreadonly()), 1)
+        self.assertEqual(zigo.sum(view.toreadonly()), 1)
 
     def test_buffer_errors(self):
-        for fn in [zigo.sum_i64, zigo.sum_squares]:
+        for fn in [zigo.sum, zigo.sum_squares]:
             with self.assertRaises(TypeError):
                 fn([])
             self.assertEqual(fn(memoryview(array("q", range(4)))[::2]), fn(array("q", [0, 2])))
@@ -46,9 +46,9 @@ class ExtensionTests(unittest.TestCase):
 
     def test_reduction_overflow(self):
         maximum = 2**63 - 1
-        self.assertEqual(zigo.sum_i64(array("q", [maximum, 1, -1])), maximum)
-        for fn, data in [(zigo.sum_i64, [maximum, 1]),
-                         (zigo.sum_i64, [-2**63, -1]),
+        self.assertEqual(zigo.sum(array("q", [maximum, 1, -1])), maximum)
+        for fn, data in [(zigo.sum, [maximum, 1]),
+                         (zigo.sum, [-2**63, -1]),
                          (zigo.sum_squares, [maximum]),
                          (zigo.sum_squares, [2**31, 2**31])]:
             values = array("q", data)
@@ -174,10 +174,8 @@ class DTypeTests(unittest.TestCase):
         self.assertEqual((a + a.astype("uint64")).dtype, "float64")
         with self.assertRaises(ZeroDivisionError):
             b / 0.0
-        with self.assertRaises(TypeError):
-            zigo.sum_i64(a)
-        with self.assertRaises(TypeError):
-            zigo.sum_i64(array("d", [1.5]))
+        self.assertEqual(zigo.sum(a), 3)
+        self.assertEqual(zigo.sum(array("d", [1.5])), 1.5)
 
     def test_checked_integers(self):
         for bits in [8, 16, 32, 64]:
@@ -345,7 +343,7 @@ class TensorTests(unittest.TestCase):
         self.assertEqual(view.strides, (8,))
         self.assertEqual(view.tolist(), [-1, 0, 1])
         self.assertEqual(zigo.sum_squares(view), 2)
-        self.assertEqual(zigo.sum_i64(view.obj), 0)
+        self.assertEqual(zigo.sum(view.obj), 0)
         view[0] = 9
         self.assertEqual(view.obj[0], 9)
 
@@ -719,7 +717,7 @@ class TensorViewTests(unittest.TestCase):
         self.assertEqual((20 // b).tolist(), [20, 6, 4, 2, 2])
         self.assertEqual((a.sum(), a.sum_squares()), (25, 165))
         self.assertEqual((a.min(), a.max(), a.mean()), (1, 9, 5.0))
-        self.assertEqual((zigo.sum_i64(a), zigo.sum_squares(a)), (25, 165))
+        self.assertEqual((zigo.sum(a), zigo.sum_squares(a)), (25, 165))
         with self.assertRaises(OverflowError):
             zigo.Tensor([2**63 - 1, 0, 1])[::2].sum()
 
@@ -1074,7 +1072,7 @@ class NumPyTests(unittest.TestCase):
         self.assertEqual(exported[0], -1)
         self.assertEqual(copied[0], 1)
         self.assertEqual(borrowed.sum(), 8)
-        self.assertEqual(zigo.sum_i64(source), 8)
+        self.assertEqual(zigo.sum(source), 8)
         self.assertEqual(zigo.sum_squares(source), 30)
         self.assertEqual((borrowed * 2).tolist(), [-2, 4, 6, 8])
         self.assertEqual(borrowed[::-1].tolist(), [4, 3, 2, -1])

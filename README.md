@@ -36,7 +36,8 @@ zig build test
 `range`、生成器和其他数值可迭代对象。无参数构造得到空张量。
 
 ```python
-from zigo import Tensor, sum_i64
+import zigo
+from zigo import Tensor
 
 a = Tensor([1, 2, 3])
 b = Tensor(range(3))
@@ -45,7 +46,7 @@ assert (10 - 2 * a).tolist() == [8, 6, 4]
 assert (a // 2).tolist() == [0, 1, 1]
 assert a[-1] == 3 and list(a[::-1]) == [3, 2, 1]
 assert (a.min(), a.max(), a.mean()) == (1, 3, 2.0)
-assert a.sum() == sum_i64(a) == 6
+assert a.sum() == zigo.sum(a) == 6
 assert a.sum_squares() == 14
 view = memoryview(a)
 assert not view.readonly and view.format == "q"
@@ -443,7 +444,8 @@ NumPy 是可选依赖。开发时运行 `uv sync --extra numpy`，从源码安�
 
 ```python
 import numpy as np
-from zigo import Tensor, sum_i64
+import zigo
+from zigo import Tensor
 
 source = np.arange(5, dtype=np.int64)
 a = Tensor.from_buffer(source)       # 借用原内存
@@ -457,7 +459,7 @@ assert not np.asarray(a.readonly(), copy=False).flags.writeable
 source[0] = 10
 assert a[0] == view[0] == 10
 assert snapshot[0] == 0
-assert a.sum() == sum_i64(source) == 20
+assert a.sum() == zigo.sum(source) == 20
 view[1] = 42
 assert source[1] == a[1] == 42
 ```
@@ -480,11 +482,11 @@ from array import array
 import zigo
 
 values = array("q", [-3, 4])
-assert zigo.sum_i64(values) == 1
+assert zigo.sum(values) == 1
 assert zigo.sum_squares(values) == 25
 ```
 
-`sum_i64` 仅接受 `int64`。`sum_squares` 和张量方法 `a.sum()`、`a.sum_squares()`
+`zigo.sum`、`zigo.sum_squares` 和张量方法 `a.sum()`、`a.sum_squares()`
 支持所有已列出的类型。两个模块函数都接受带步长的 `zigo.Tensor` 视图，
 外部缓冲区可使用多维步长，需为原生字节序。空张量的求和与平方和为 0。
 

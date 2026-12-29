@@ -28,7 +28,7 @@ def sum_generator(values):
 
 
 def convert_and_sum(values):
-    return zigo.sum_i64(array("q", values))
+    return zigo.sum(array("q", values))
 
 
 def build_and_sum(values):
@@ -59,7 +59,8 @@ def compare(label, values, functions, repeat):
     for fn, times in samples.items():
         ns = median(times)
         speedup = median(samples[functions[0]]) / ns
-        print(f"{fn.__name__:<18} {ns:12.1f} {ns / len(values):10.2f} {speedup:9.2f}x")
+        name = "zigo.sum" if fn is zigo.sum else fn.__qualname__
+        print(f"{name:<18} {ns:12.1f} {ns / len(values):10.2f} {speedup:9.2f}x")
 
 
 def main():
@@ -75,11 +76,11 @@ def main():
     for size in args.sizes:
         data = [i % 2001 - 1000 for i in range(size)]
         values = array("q", data)
-        compare("sum(array)", values, [sum, py_sum, zigo.sum_i64], args.repeat)
+        compare("sum(array)", values, [sum, py_sum, zigo.sum], args.repeat)
         compare("squares(array)", values, [py_squares, sum_generator, zigo.sum_squares], args.repeat)
         compare("sum(list) including conversion", data, [sum, convert_and_sum, build_and_sum], args.repeat)
         native = zigo.Tensor(data)
-        compare("sum(prebuilt Tensor)", native, [zigo.sum_i64, zigo.Tensor.sum], args.repeat)
+        compare("sum(prebuilt Tensor)", native, [zigo.sum, zigo.Tensor.sum], args.repeat)
 
 
 if __name__ == "__main__":

@@ -19,14 +19,13 @@ from ._native import (
     sqrt,
     sub,
     sum,
-    sum_i64,
     sum_squares,
 )
 
 __all__ = [
     "Tensor", "abs", "add", "autocast", "cuda_available", "div", "exp",
     "floor_divide", "log", "matmul", "max", "mean", "min", "mul", "neg",
-    "sqrt", "sub", "sum", "sum_i64", "sum_squares",
+    "sqrt", "sub", "sum", "sum_squares",
 ]
 
 _autocast_dtype = ContextVar("zigo_autocast_dtype", default=None)
