@@ -32,7 +32,7 @@ zig build test
 
 ## Zig 原生张量
 
-`zigo.Tensor` 是一维、定长、只读的数值张量。它接受列表、元组、
+`zigo.Tensor` 是一维、定长、默认可写的数值张量。它接受列表、元组、
 `range`、生成器和其他数值可迭代对象。无参数构造得到空张量。
 
 ```python
@@ -48,7 +48,7 @@ assert (a.min(), a.max(), a.mean()) == (1, 3, 2.0)
 assert a.sum() == sum_i64(a) == 6
 assert a.sum_squares() == 14
 view = memoryview(a)
-assert view.readonly and view.format == "q"
+assert not view.readonly and view.format == "q"
 ```
 
 `Tensor(data)` 复制输入，兼容的连续缓冲区可以直接整块复制。元素由
@@ -60,6 +60,45 @@ assert view.readonly and view.format == "q"
 - 张量长度不等抛出 ValueError，整数越界抛出 OverflowError，除零抛出 ZeroDivisionError。
 - 空张量求和、平方和得到 0，求最小值、最大值或平均值抛出 ValueError。
   `mean()` 返回 Python 浮点数或复数。
+
+## 修改张量与写权限
+
+`Tensor(data)`、`copy()`、`astype()` 和普通算术结果拥有独立的可写内存。
+索引和切片赋值直接写回原存储。切片的右侧可以是标量、等长序列或张量，
+长度为 1 的序列或张量会广播到整个目标。张量长度固定，不能删除元素。
+
+```python
+from zigo import Tensor
+
+a = Tensor([1, 2, 3, 4])
+b = a[::-2]
+b.fill_(10)
+assert a.tolist() == [1, 10, 3, 10]
+a[1:] = a[:-1]
+assert a.tolist() == [1, 1, 10, 3]
+a[::2] += 2
+assert a.tolist() == [3, 1, 12, 3]
+
+r = a.readonly()
+assert not r.writable and memoryview(r).readonly
+a[0] = 42
+assert r[0] == 42
+a.setflags(write=False)
+assert not a.writeable
+a.writable = True
+```
+
+- `writable` 和 `writeable` 是同一权限的两种拼写。可用 `a.setflags(write=False)`
+  或 `a.writable = False` 禁用当前视图的写入。创建时可写的视图可以恢复写权限。
+- 切片、`view(dtype)` 和复数分量继承创建时的权限。后来锁定父张量不会撤销
+  已有视图或已导出缓冲区的写权限。通过 `readonly()` 创建的视图不能解除只读。
+  需要独立快照时用 `a.copy()`。
+- `+=`、`-=`、`*=`、`/=`、`//=` 及对应的 `add_()`、`sub_()`、`mul_()`、
+  `div_()`、`floor_div_()` 支持标量和等长张量。原地运算保留目标的类型和存储，
+  下划线方法返回自身。`fill_()` 填入标量，`zero_()` 清零，`copy_()` 写入新值。
+- 原地算术拒绝将浮点结果写回整数、复数结果写回实数等不兼容转换。
+  例如整数张量可用 `//=`，使用 `/=` 会抛出 TypeError。整数溢出、除零或赋值
+  转换失败时不写入部分结果。重叠赋值按更新前的值计算，必要时使用临时副本。
 
 ## 数据类型
 
@@ -126,7 +165,7 @@ assert (a + a.astype("float16")).dtype == "float32"
 或 16 位整数张量混算提升为 float32，与 32/64 位整数或 float64 张量混算提升为 float64。
 
 Python 的标准缓冲区格式没有 BF16 编码，直接调用 `memoryview(a)` 会抛出
-BufferError。使用 `bf16_bits()` 可获得共享内存的只读 uint16 视图，保留所有
+BufferError。使用 `bf16_bits()` 可获得共享内存的 uint16 视图，保留所有
 原始位，包括 NaN 载荷。反向使用 `Tensor.from_bf16_bits(raw)`，可传入 uint16
 的 zigo 张量或一维连续、原生字节序的 uint16 缓冲区。这两个接口只改变解释方式。
 需要按数值转换时使用 `astype()`。
@@ -140,7 +179,7 @@ a = Tensor.from_bf16_bits(raw)
 assert a.tolist() == [1.0, 2.0]
 raw[0] = 0x4040
 assert a[0] == 3.0
-assert memoryview(a.bf16_bits()).readonly
+assert not memoryview(a.bf16_bits()).readonly
 ```
 
 与 NumPy 交换原始位时使用 `np.asarray(a.bf16_bits(), copy=False)`。
@@ -155,7 +194,9 @@ assert memoryview(a.bf16_bits()).readonly
 `Tensor.from_buffer(source, dtype=None, count=-1, offset=0)` 显式指定
 `dtype` 时，按本机字节序解释 C 连续的原始字节，忽略源类型和形状。
 `offset` 以字节为单位，`count` 以目标元素为单位，默认读取剩余的全部字节。
-省略 `dtype` 时从源缓冲区推断类型。
+省略 `dtype` 时从源缓冲区推断类型。标准数值缓冲区继承导出者的写权限。
+`bytes`、只读 `memoryview`、只读 NumPy 数组以及无法确认格式的原始缓冲区
+都按只读处理。
 
 ```python
 from array import array
@@ -186,15 +227,18 @@ t[0] = 4
 assert a.tolist() == [4.0, 3.0]
 out = torch.from_dlpack(a)
 assert out.dtype == torch.bfloat16
-out[0] = 0
-assert a[0] == 4.0
+if a.writable:
+    out[0] = 0
+    assert a[0] == t[0].item() == 0.0
 ```
 
-zigo 张量只读，DLPack 导出默认创建独立副本，避免可写的消费者修改源内存。
-对遵守 DLPack 1.0 只读标记的消费者，可以显式请求零拷贝。
-例如 `np.from_dlpack(a.view("uint16"), copy=False)` 会共享 BF16 原始位。
-旧版胶囊无法表达只读，显式请求共享时会抛出 `BufferError`。
-PyTorch 2.10 可通过共享地址写入数据，请使用默认导出方式。
+导入 DLPack 1.0 张量时遵守只读标记。旧版胶囊缺少写权限信息，按只读处理。
+多个元素指向同一地址的零步长张量也按只读处理。
+
+可写且步长非负的张量默认共享内存，`copy=True` 强制创建独立副本。
+只读张量和负步长视图默认导出副本。显式指定 `copy=False` 时，消费者必须
+支持相应的步长和权限。只读共享要求 DLPack 1.0，旧版请求抛出 `BufferError`。
+PyTorch 2.10 不强制执行只读标记，向 PyTorch 导出只读或反向视图时请保留默认复制行为。
 
 ### 半精度和复数
 
@@ -215,7 +259,7 @@ assert (z * z.conj()).real.tolist() == [5.0, 25.0]
 
 `float16` 每个元素占 2 字节，四则运算使用 `float32` 计算后舍入到半精度。
 `complex64` 的实部和虚部各为 `float32`，`complex128` 的两个分量各为 `float64`。
-复数张量的 `.real`、`.imag` 是共享存储的只读视图。`.conj()` 和 `.conjugate()`
+复数张量的 `.real`、`.imag` 是共享存储的视图，可分别修改实部和虚部。实数张量的 `.imag` 是只读的零张量。`.conj()` 和 `.conjugate()`
 返回独立张量。将复数张量用 `astype` 转为实数会丢弃虚部并发出 RuntimeWarning。
 若只需要实部，可直接使用 `.real`。
 
@@ -266,15 +310,18 @@ from zigo import Tensor, sum_i64
 source = np.arange(5, dtype=np.int64)
 a = Tensor.from_buffer(source)       # 借用原内存
 snapshot = Tensor(source)            # 独立副本
-view = np.asarray(a, copy=False)    # 导出只读 NumPy 视图
+view = np.asarray(a, copy=False)    # 导出可写 NumPy 视图
 assert np.shares_memory(source, view)
 assert np.shares_memory(source, np.asarray(a[::-2], copy=False))
-assert not view.flags.writeable
+assert view.flags.writeable
+assert not np.asarray(a.readonly(), copy=False).flags.writeable
 
 source[0] = 10
 assert a[0] == view[0] == 10
 assert snapshot[0] == 0
 assert a.sum() == sum_i64(source) == 20
+view[1] = 42
+assert source[1] == a[1] == 42
 ```
 
 未指定 `dtype` 时，`Tensor.from_buffer()` 对外部输入只接受一维、C 连续、原生字节序且类型受支持的缓冲区，
@@ -283,7 +330,7 @@ assert a.sum() == sum_i64(source) == 20
 `np.ascontiguousarray(data)`，这一步可能复制数据。
 
 借用期间，张量会持有源缓冲区，删除源变量不会使视图失效。源数组仍可修改，
-读取时请避免并发写入，不要用 `resize(refcheck=False)` 强制重新分配源内存。
+共享内存时请避免并发读写，不要用 `resize(refcheck=False)` 强制重新分配源内存。
 对具有标准缓冲区格式的类型，`np.asarray(a, copy=False)` 同样适用于拥有独立内存的 `Tensor`。带步长的切片也可零拷贝导出给支持步长的消费者。
 
 运行包含 NumPy 的测试可用 `uv run --extra numpy python tests/test_zigo.py`。
@@ -338,10 +385,11 @@ uv build
 - `src/bfloat16.zig` 实现 BF16 位布局与舍入转换。
 - `src/complex.zig` 定义复数内存布局和算术运算。
 - `src/dtype.zig` 定义类型、格式、类型提升及数值转换规则。
-- `src/buffer.zig` 负责缓冲区的获取与释放、格式和类型映射、步长处理及只读视图导出。
+- `src/buffer.zig` 负责缓冲区的获取与释放、格式和类型映射、步长处理及读写权限传递。
 - `src/scalar.zig` 处理 Python 标量与 Zig 数值之间的转换。
 - `src/storage.zig` 管理自有内存和借用缓冲区的生命周期。
 - `src/dlpack.zig` 处理 CPU 张量与 DLPack 胶囊之间的导入和导出。
 - `src/tensor_view.zig` 负责一维布局、切片组合和元素寻址。
-- `src/tensor.zig` 定义原生张量类型、序列接口、运算符和只读缓冲区。
+- `src/tensor.zig` 定义原生张量类型、序列接口、运算符和视图权限。
+- `src/mutation.zig` 实现填充、复制和原地算术。
 - `src/root.zig` 实现数值运算和统计计算。

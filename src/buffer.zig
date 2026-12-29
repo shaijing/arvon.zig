@@ -11,6 +11,7 @@ const Count = pyz.Count;
 pub const Buffer = struct {
     view: py.Py_buffer,
     dtype: DType,
+    writable: bool,
 
     pub fn acquireStrided(self: *Buffer, obj: pyz.Object) bool {
         const v = &self.view;
@@ -23,13 +24,23 @@ pub const Buffer = struct {
             py.PyErr_SetString(py.PyExc_TypeError, "expected a 1-D native-endian numeric buffer");
             return false;
         }
+        self.writable = v.readonly == 0;
         self.dtype = dtype.?;
         return true;
     }
 
     pub fn acquire(self: *Buffer, obj: pyz.Object, raw: ?DType) bool {
         if (raw) |dtype| {
-            if (py.PyObject_GetBuffer(obj, &self.view, py.PyBUF_SIMPLE) != 0) return false;
+            // Do not expose writable object references as raw numeric data.
+            if (py.PyObject_GetBuffer(obj, &self.view, py.PyBUF_FORMAT | py.PyBUF_C_CONTIGUOUS) != 0) {
+                if (py.PyErr_ExceptionMatches(py.PyExc_BufferError) == 0) return false;
+                py.PyErr_Clear();
+                if (py.PyObject_GetBuffer(obj, &self.view, py.PyBUF_SIMPLE) != 0) return false;
+                self.writable = false;
+            } else {
+                self.writable = self.view.readonly == 0 and self.view.format != null and
+                    DType.fromFormat(std.mem.span(self.view.format), self.view.itemsize) != null;
+            }
             if (self.view.len < 0 or (self.view.len > 0 and self.view.buf == null)) {
                 self.release();
                 py.PyErr_SetString(py.PyExc_BufferError, "invalid raw buffer");
@@ -61,16 +72,20 @@ pub const Buffer = struct {
     }
 
     /// The caller has validated count >= -1 and offset >= 0.
-    pub fn range(self: *const Buffer, count: Count, offset: Count) ?core.TensorView {
-        const dtype = self.dtype;
+    pub fn rangeLength(nbytes: Count, dtype: DType, count: Count, offset: Count) ?Count {
         const width: Count = @intCast(dtype.width());
-        const remaining = self.view.len - offset;
+        const remaining = nbytes - offset;
         if (remaining < 0 or count > @divTrunc(remaining, width) or (count == -1 and @rem(remaining, width) != 0)) {
             _ = pyz.fail(py.PyExc_ValueError, "buffer range does not fit a whole number of requested elements");
             return null;
         }
-        const size: usize = @intCast(if (count == -1) remaining else count * width);
-        var view = core.TensorView.fromBytes(self.bytes()[0..size], dtype);
+        return if (count == -1) @divTrunc(remaining, width) else count;
+    }
+
+    pub fn range(self: *const Buffer, count: Count, offset: Count) ?core.TensorView {
+        const n = rangeLength(self.view.len, self.dtype, count, offset) orelse return null;
+        const size = @as(usize, @intCast(n)) * self.dtype.width();
+        var view = core.TensorView.fromBytes(self.bytes()[0..size], self.dtype);
         view.offset = offset;
         return view;
     }
@@ -87,7 +102,7 @@ pub const Buffer = struct {
     }
 
     /// The exporter owns the layout, including the shape and stride pointers.
-    pub fn exportReadOnly(obj: pyz.Object, layout: *core.TensorView, view: [*c]py.Py_buffer, flags: c_int) c_int {
+    pub fn exportView(obj: pyz.Object, layout: *core.TensorView, view: [*c]py.Py_buffer, flags: c_int) c_int {
         if (flags & py.PyBUF_FORMAT != 0 and layout.dtype.format() == null) {
             py.PyErr_SetString(py.PyExc_BufferError, "no BF16 buffer format; use bf16_bits() or astype('float32')");
             return -1;
@@ -98,7 +113,7 @@ pub const Buffer = struct {
             py.PyErr_SetString(py.PyExc_BufferError, "a contiguous buffer requires a copy of this view");
             return -1;
         }
-        if (py.PyBuffer_FillInfo(view, obj, @constCast(layout.first()), @intCast(layout.nbytes()), 1, flags) != 0) return -1;
+        if (py.PyBuffer_FillInfo(view, obj, @constCast(layout.first()), @intCast(layout.nbytes()), @intFromBool(!layout.writable), flags) != 0) return -1;
         view.*.itemsize = @intCast(layout.dtype.width());
         if (flags & py.PyBUF_FORMAT != 0) view.*.format = @constCast(layout.dtype.format().?.ptr);
         if (flags & py.PyBUF_ND != 0) view.*.shape = &layout.shape;

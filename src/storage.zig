@@ -45,6 +45,14 @@ pub const Storage = union(enum) {
         return storage;
     }
 
+    pub fn writable(self: *const Storage) bool {
+        return switch (self.*) {
+            .owned => true,
+            .borrowed => |*buffer| buffer.writable,
+            .dlpack => |managed| managed.writable(),
+        };
+    }
+
     pub fn exporter(self: *const Storage) pyz.Object {
         return switch (self.*) {
             .owned, .dlpack => null,

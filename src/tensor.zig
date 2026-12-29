@@ -6,6 +6,7 @@ const Buffer = @import("buffer.zig").Buffer;
 const core = @import("zigo");
 const DType = core.DType;
 const dlpack = @import("dlpack.zig");
+const mutation = @import("mutation.zig");
 const scalar = @import("scalar.zig");
 const Object = pyz.Object;
 const Type = [*c]py.PyTypeObject;
@@ -19,6 +20,8 @@ const Header = extern struct {
     view: TensorView,
     // Only a root owns storage. Views retain the root, never intermediate views.
     owner: Object,
+    // A view created read-only cannot gain write access through a flag change.
+    may_write: bool,
 };
 
 fn wrap(t: Type, storage: *Storage, view: TensorView) Object {
@@ -31,6 +34,8 @@ fn wrap(t: Type, storage: *Storage, view: TensorView) Object {
     h.storage = storage;
     h.view = view;
     h.owner = null;
+    h.may_write = storage.writable() and !view.hasInternalOverlap();
+    h.view.writable = h.may_write;
     return obj;
 }
 
@@ -56,7 +61,7 @@ fn fromDLPack(cls: Object, source: Object) callconv(.c) Object {
 }
 
 fn toDLPack(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
-    const request = dlpack.Request.parse(args, kwargs) orelse return null;
+    const request = dlpack.Request.parse(args, kwargs, &header(obj).view) orelse return null;
     if (!request.copy) return request.pack(obj, header(obj).view);
     const snapshot = copyTensor(obj, null);
     if (snapshot == null) return null;
@@ -77,9 +82,18 @@ fn fromBuffer(cls: Object, args: Object, kwargs: Object) callconv(.c) Object {
 
 fn borrowBuffer(cls: Object, source: Object, raw: ?DType, count: Count, offset: Count) Object {
     if (count < -1 or offset < 0) return pyz.fail(py.PyExc_ValueError, "count must be >= -1 and offset must be nonnegative");
-    if (source.*.ob_type == @as(Type, @ptrCast(cls)) and raw == null and count == -1 and offset == 0) {
-        py.Py_IncRef(source);
-        return source;
+    // BF16 cannot supply a PEP 3118 format. Reuse the existing view directly.
+    if (source.*.ob_type == @as(Type, @ptrCast(cls))) {
+        if (raw == null and count == -1 and offset == 0) return retain(source);
+        var view = header(source).view;
+        if (!view.isContiguous()) return pyz.fail(py.PyExc_BufferError, "expected a C-contiguous buffer");
+        const dtype = raw orelse view.dtype;
+        const n = Buffer.rangeLength(@intCast(view.nbytes()), dtype, count, offset) orelse return null;
+        view.offset += offset;
+        view.shape[0] = n;
+        view.strides[0] = @intCast(dtype.width());
+        view.dtype = dtype;
+        return share(source, view);
     }
     const storage = Storage.borrow(source, raw) orelse return null;
     const view = storage.borrowed.range(count, offset) orelse {
@@ -132,7 +146,7 @@ fn dealloc(obj: Object) callconv(.c) void {
     pyz.decref(@ptrCast(t));
 }
 
-// Only freshly allocated outputs can be written.
+// Direct contiguous access for freshly allocated outputs only.
 fn output(obj: Object, comptime T: type) []align(1) T {
     const h = header(obj);
     std.debug.assert(h.owner == null and h.view.dtype.width() == @sizeOf(T));
@@ -214,7 +228,10 @@ fn construct(t: Type, args: Object, kwargs: Object) callconv(.c) Object {
     const arg = if (count == 2) py.PyTuple_GetItem(args, 1) else kw;
     const requested: ?DType = if (arg == null or arg == &py._Py_NoneStruct) null else scalar.dtype(arg) orelse return null;
     if (count == 0) return allocate(t, 0, requested orelse .int64);
-    const source = py.PyTuple_GetItem(args, 0);
+    return fromSource(t, py.PyTuple_GetItem(args, 0), requested);
+}
+
+fn fromSource(t: Type, source: Object, requested: ?DType) Object {
     if (source.*.ob_type == t) {
         const view = header(source).view;
         return convert(t, view, requested orelse view.dtype);
@@ -268,24 +285,203 @@ fn construct(t: Type, args: Object, kwargs: Object) callconv(.c) Object {
 
 fn getItem(obj: Object, index: Count) callconv(.c) Object {
     if (index < 0 or index >= length(obj)) return pyz.fail(py.PyExc_IndexError, "Tensor index out of range");
-    const view = header(obj).view;
+    return boxAt(header(obj).view, @intCast(index));
+}
+
+fn boxAt(view: TensorView, index: usize) Object {
     return switch (view.dtype) {
-        inline else => |d| scalar.box(view.read(d.Type(), @intCast(index))),
+        inline else => |d| scalar.box(view.read(d.Type(), index)),
     };
 }
 
-fn subscript(obj: Object, key: Object) callconv(.c) Object {
+fn selected(obj: Object, key: Object) ?TensorView {
     if (key.*.ob_type != &py.PySlice_Type) {
         const index = py.PyNumber_AsSsize_t(key, py.PyExc_IndexError);
         if (index == -1 and py.PyErr_Occurred() != null) return null;
-        return getItem(obj, if (index < 0) index + length(obj) else index);
+        const pos = if (index < 0) index + length(obj) else index;
+        if (pos < 0 or pos >= length(obj)) {
+            py.PyErr_SetString(py.PyExc_IndexError, "Tensor index out of range");
+            return null;
+        }
+        return header(obj).view.slice(pos, 1, 1);
     }
     var start: Count = undefined;
     var stop: Count = undefined;
     var step: Count = undefined;
     if (py.PySlice_Unpack(key, &start, &stop, &step) != 0) return null;
     const n = py.PySlice_AdjustIndices(length(obj), &start, &stop, step);
-    return share(obj, header(obj).view.slice(start, n, step));
+    return header(obj).view.slice(start, n, step);
+}
+
+fn subscript(obj: Object, key: Object) callconv(.c) Object {
+    const view = selected(obj, key) orelse return null;
+    if (key.*.ob_type == &py.PySlice_Type) return share(obj, view);
+    return boxAt(view, 0);
+}
+
+fn retain(obj: Object) Object {
+    py.Py_IncRef(obj);
+    return obj;
+}
+
+fn readonly(obj: Object, _: Object) callconv(.c) Object {
+    var view = header(obj).view;
+    view.writable = false;
+    return share(obj, view);
+}
+
+fn getWritable(obj: Object, _: ?*anyopaque) callconv(.c) Object {
+    return py.PyBool_FromLong(@intFromBool(header(obj).view.writable));
+}
+
+fn setWritable(obj: Object, value: Object, _: ?*anyopaque) callconv(.c) c_int {
+    if (value == null or value.*.ob_type != &py.PyBool_Type) {
+        py.PyErr_SetString(py.PyExc_TypeError, "writable must be a bool");
+        return -1;
+    }
+    const h = header(obj);
+    const enabled = py.PyObject_IsTrue(value) != 0;
+    if (enabled and !h.may_write) {
+        py.PyErr_SetString(py.PyExc_ValueError, "cannot enable writes on a read-only view");
+        return -1;
+    }
+    h.view.writable = enabled;
+    return 0;
+}
+
+fn setFlags(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
+    const names = pyz.keywordNames(&.{"write"});
+    var write: Object = &py._Py_NoneStruct;
+    if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "|O:setflags", &names, &write) == 0) return null;
+    if (write != &py._Py_NoneStruct and setWritable(obj, write, null) != 0) return null;
+    return retain(&py._Py_NoneStruct);
+}
+
+fn checkWritable(obj: Object) bool {
+    if (header(obj).view.writable) return true;
+    py.PyErr_SetString(py.PyExc_ValueError, "Tensor is read-only");
+    return false;
+}
+
+fn fillScalar(obj: Object, dst: TensorView, value: Object) bool {
+    switch (dst.dtype) {
+        inline else => |d| {
+            const converted = scalar.unbox(d.Type(), value) orelse return false;
+            // Conversion can call back into Python and change permissions.
+            if (!checkWritable(obj)) return false;
+            mutation.fill(dst, converted);
+        },
+    }
+    return true;
+}
+
+fn assign(obj: Object, dst: TensorView, value: Object, single: bool) bool {
+    if (!checkWritable(obj)) return false;
+    const source = tensorView(value);
+    if (source == null) {
+        if (py.PySequence_Check(value) == 0 and scalar.infer(value) != null)
+            return fillScalar(obj, dst, value);
+        if (single) {
+            py.PyErr_SetString(py.PyExc_TypeError, "expected a scalar for element assignment");
+            return false;
+        }
+    }
+    var tmp: Object = null;
+    defer if (tmp != null) pyz.decref(tmp);
+    var src = if (source) |v| v else blk: {
+        tmp = fromSource(obj.*.ob_type, value, dst.dtype);
+        if (tmp == null) return false;
+        break :blk header(tmp).view;
+    };
+    if (src.len() != 1 and src.len() != dst.len()) {
+        py.PyErr_SetString(py.PyExc_ValueError, "assignment length does not match destination");
+        return false;
+    }
+    const move = dst.len() == src.len() and dst.isContiguous() and src.isContiguous();
+    if (source != null and (src.dtype != dst.dtype or
+        (!move and !mutation.sameLayout(dst, src) and dst.overlaps(src))))
+    {
+        tmp = convert(obj.*.ob_type, src, dst.dtype);
+        if (tmp == null) return false;
+        src = header(tmp).view;
+    }
+    if (!checkWritable(obj)) return false;
+    mutation.copy(dst, src);
+    return true;
+}
+
+fn setItem(obj: Object, key: Object, value: Object) callconv(.c) c_int {
+    if (value == null) {
+        py.PyErr_SetString(py.PyExc_TypeError, "cannot delete elements of a fixed-size Tensor");
+        return -1;
+    }
+    const single = key.*.ob_type != &py.PySlice_Type;
+    const dst = selected(obj, key) orelse return -1;
+    return if (assign(obj, dst, value, single)) 0 else -1;
+}
+
+fn fillInPlace(obj: Object, value: Object) callconv(.c) Object {
+    if (!checkWritable(obj) or !fillScalar(obj, header(obj).view, value)) return null;
+    return retain(obj);
+}
+
+fn zeroInPlace(obj: Object, _: Object) callconv(.c) Object {
+    if (!checkWritable(obj)) return null;
+    const dst = header(obj).view;
+    for (0..dst.len()) |i| @memset(dst.mutableBytesAt(i), 0);
+    return retain(obj);
+}
+
+fn copyInPlace(obj: Object, value: Object) callconv(.c) Object {
+    if (!assign(obj, header(obj).view, value, false)) return null;
+    return retain(obj);
+}
+
+fn mathError(err: anyerror) Object {
+    return switch (err) {
+        error.Overflow => pyz.overflow("Tensor result outside dtype range"),
+        error.DivisionByZero => pyz.fail(py.PyExc_ZeroDivisionError, "division by zero"),
+        error.InvalidOperation => pyz.fail(py.PyExc_TypeError, "unsupported operation for dtype"),
+        else => unreachable,
+    };
+}
+
+fn inplace(comptime op: core.Op) py.binaryfunc {
+    return struct {
+        fn apply(obj: Object, other: Object) callconv(.c) Object {
+            if (!checkWritable(obj)) return null;
+            const dst = header(obj).view;
+            const src = tensorView(other);
+            if (src) |v| {
+                if (v.len() != dst.len()) return pyz.fail(py.PyExc_ValueError, "Tensor lengths must match");
+            }
+            const dtype = resultType(op, dst, src, other) orelse
+                return pyz.fail(py.PyExc_TypeError, "expected a scalar or Tensor");
+            if ((dtype.isComplex() and !dst.dtype.isComplex()) or
+                (dtype.isFloat() and !dst.dtype.isFloat() and !dst.dtype.isComplex()) or
+                (dst.dtype == .boolean and dtype != .boolean))
+                return pyz.fail(py.PyExc_TypeError, "in-place result is incompatible with destination dtype");
+            if ((dtype.isComplex() and op == .floor_div) or (dtype == .boolean and op == .sub))
+                return mathError(error.InvalidOperation);
+            // Promotion and overlapping operands need an independent result.
+            const stage = if (src) |v| v.dtype != dst.dtype or
+                (!mutation.sameLayout(dst, v) and dst.overlaps(v)) else false;
+            if (dtype != dst.dtype or stage) {
+                const result = binary(op).?(obj, other);
+                if (result == null) return null;
+                defer pyz.decref(result);
+                return copyInPlace(obj, result);
+            }
+            switch (dtype) {
+                inline else => |d| {
+                    const value = if (src == null) scalar.unbox(d.Type(), other) orelse return null else undefined;
+                    if (!checkWritable(obj)) return null;
+                    mutation.apply(d.Type(), op, dst, src, value) catch |err| return mathError(err);
+                },
+            }
+            return retain(obj);
+        }
+    }.apply;
 }
 
 fn share(obj: Object, view: TensorView) Object {
@@ -295,6 +491,8 @@ fn share(obj: Object, view: TensorView) Object {
     const dest = header(result);
     dest.storage = src.storage;
     dest.view = view;
+    dest.may_write = src.view.writable and view.writable and !view.hasInternalOverlap();
+    dest.view.writable = dest.may_write;
     dest.owner = if (src.owner != null) src.owner else obj;
     py.Py_IncRef(dest.owner);
     return result;
@@ -311,7 +509,7 @@ fn repr(obj: Object) callconv(.c) Object {
 }
 
 fn getBuffer(obj: Object, view: [*c]py.Py_buffer, flags: c_int) callconv(.c) c_int {
-    return Buffer.exportReadOnly(obj, &header(obj).view, view, flags);
+    return Buffer.exportView(obj, &header(obj).view, view, flags);
 }
 
 fn isTensor(obj: Object) bool {
@@ -344,11 +542,7 @@ fn calculate(comptime T: type, op: core.Op, result: Object, a: ?TensorView, b: ?
         const x = if (a) |v| v.readAs(T, i) catch unreachable else value;
         const y = if (b) |v| v.readAs(T, i) catch unreachable else value;
         dest.* = core.arithmetic(T, op, x, y) catch |err| {
-            switch (err) {
-                error.Overflow => _ = pyz.overflow("Tensor result outside dtype range"),
-                error.DivisionByZero => _ = pyz.fail(py.PyExc_ZeroDivisionError, "division by zero"),
-                error.InvalidOperation => _ = pyz.fail(py.PyExc_TypeError, "unsupported operation for dtype"),
-            }
+            _ = mathError(err);
             return false;
         };
     }
@@ -410,12 +604,31 @@ fn component(obj: Object, imaginary: bool) Object {
             return obj;
         }
         const zeros = allocate(obj.*.ob_type, view.len(), view.dtype);
-        if (zeros != null) @memset(header(zeros).storage.owned, 0);
+        if (zeros != null) {
+            @memset(header(zeros).storage.owned, 0);
+            header(zeros).may_write = false;
+            header(zeros).view.writable = false;
+        }
         return zeros;
     }
     view.dtype = if (view.dtype == .complex64) .float32 else .float64;
     if (imaginary and view.len() != 0) view.offset += @intCast(view.dtype.width());
     return share(obj, view);
+}
+
+fn setComponent(comptime imaginary: bool) py.setter {
+    return struct {
+        fn set(obj: Object, value: Object, _: ?*anyopaque) callconv(.c) c_int {
+            if (value == null or (imaginary and !header(obj).view.dtype.isComplex())) {
+                py.PyErr_SetString(py.PyExc_TypeError, "cannot assign this tensor component");
+                return -1;
+            }
+            const target = component(obj, imaginary);
+            if (target == null) return -1;
+            defer pyz.decref(target);
+            return if (assign(target, header(target).view, value, false)) 0 else -1;
+        }
+    }.set;
 }
 
 fn conjugate(obj: Object, _: Object) callconv(.c) Object {
@@ -457,15 +670,26 @@ fn property(comptime field: enum { shape, strides, offset, base, ndim, itemsize,
                 .dtype => py.PyUnicode_FromString(h.view.dtype.name().ptr),
             };
         }
-    }.get };
+    }.get, .set = switch (field) {
+        .real => setComponent(false),
+        .imag => setComponent(true),
+        else => null,
+    } };
 }
 
 var properties = [_]py.PyGetSetDef{
-    property(.real),   property(.imag),
-    property(.shape),  property(.strides),
-    property(.offset), property(.base),
-    property(.ndim),   property(.itemsize),
-    property(.nbytes), property(.dtype),
+    .{ .name = "writable", .get = getWritable, .set = setWritable },
+    .{ .name = "writeable", .get = getWritable, .set = setWritable },
+    property(.real),
+    property(.imag),
+    property(.shape),
+    property(.strides),
+    property(.offset),
+    property(.base),
+    property(.ndim),
+    property(.itemsize),
+    property(.nbytes),
+    property(.dtype),
     .{},
 };
 
@@ -474,9 +698,14 @@ fn toList(obj: Object, _: Object) callconv(.c) Object {
 }
 
 var methods = [_]py.PyMethodDef{
+    pyz.noArgs("readonly", readonly, "Create a shared read-only view."),
+    pyz.keywords("setflags", setFlags, 0, "Change write permission on this view."),
+    pyz.unaryMethod("fill_", fillInPlace, "Fill with a scalar and return self."),
+    pyz.noArgs("zero_", zeroInPlace, "Set every element to zero and return self."),
+    pyz.unaryMethod("copy_", copyInPlace, "Copy values into this tensor and return self."),
     .{ .ml_name = "from_dlpack", .ml_meth = fromDLPack, .ml_flags = py.METH_CLASS | py.METH_O, .ml_doc = "Consume a one-dimensional CPU DLPack object or capsule." },
     pyz.noArgs("__dlpack_device__", dlpack.device, "Return the DLPack CPU device."),
-    pyz.keywords("__dlpack__", toDLPack, 0, "Export a snapshot or request read-only DLPack 1.0 sharing with copy=False."),
+    pyz.keywords("__dlpack__", toDLPack, 0, "Share writable CPU storage or request a snapshot with copy=True."),
     pyz.keywords("from_buffer", fromBuffer, py.METH_CLASS, "Borrow a contiguous buffer, optionally interpreting raw bytes as dtype with count and byte offset."),
     pyz.keywords("view", viewAs, 0, "Reinterpret the same bytes as a new dtype."),
     .{
@@ -486,6 +715,11 @@ var methods = [_]py.PyMethodDef{
         .ml_doc = "Interpret native uint16 storage as bfloat16 without copying.",
     },
     pyz.noArgs("bf16_bits", bf16Bits, "View bfloat16 storage as raw uint16 bits without copying."),
+    pyz.unaryMethod("add_", inplace(.add), "Apply add in place and return self."),
+    pyz.unaryMethod("sub_", inplace(.sub), "Apply subtract in place and return self."),
+    pyz.unaryMethod("mul_", inplace(.mul), "Apply multiply in place and return self."),
+    pyz.unaryMethod("div_", inplace(.div), "Apply true_divide in place and return self."),
+    pyz.unaryMethod("floor_div_", inplace(.floor_div), "Apply floor_divide in place and return self."),
     pyz.noArgs("sum", reduce(.sum), "Return the checked sum."),
     pyz.noArgs("sum_squares", reduce(.squares), "Return the checked sum of squares."),
     pyz.noArgs("mean", reduce(.mean), "Return the arithmetic mean."),
@@ -512,13 +746,19 @@ pub fn register(module: Object) bool {
         slot(py.Py_tp_getset, &properties),
         slot(py.Py_tp_repr, &repr),
         slot(py.Py_mp_subscript, &subscript),
+        slot(py.Py_mp_ass_subscript, &setItem),
         slot(py.Py_sq_length, &length),
         slot(py.Py_sq_item, &getItem),
         slot(py.Py_bf_getbuffer, &getBuffer),
+        slot(py.Py_nb_inplace_add, inplace(.add).?),
         slot(py.Py_nb_add, binary(.add).?),
+        slot(py.Py_nb_inplace_subtract, inplace(.sub).?),
         slot(py.Py_nb_subtract, binary(.sub).?),
+        slot(py.Py_nb_inplace_multiply, inplace(.mul).?),
         slot(py.Py_nb_multiply, binary(.mul).?),
+        slot(py.Py_nb_inplace_true_divide, inplace(.div).?),
         slot(py.Py_nb_true_divide, binary(.div).?),
+        slot(py.Py_nb_inplace_floor_divide, inplace(.floor_div).?),
         slot(py.Py_nb_floor_divide, binary(.floor_div).?),
         .{},
     };

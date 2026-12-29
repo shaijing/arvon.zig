@@ -9,6 +9,27 @@ pub const TensorView = extern struct {
     shape: [1]isize,
     strides: [1]isize,
     offset: isize,
+    writable: bool = false,
+
+    pub fn hasInternalOverlap(self: TensorView) bool {
+        return self.len() > 1 and @abs(self.strides[0]) < self.dtype.width();
+    }
+
+    // Compare addresses, not Storage identities: distinct exporters can alias.
+    pub fn overlaps(self: TensorView, other: TensorView) bool {
+        if (self.len() == 0 or other.len() == 0) return false;
+        const a = @intFromPtr(self.first());
+        const b = @intFromPtr(self.bytesAt(self.len() - 1));
+        const c = @intFromPtr(other.first());
+        const d = @intFromPtr(other.bytesAt(other.len() - 1));
+        return @min(a, b) <= @max(c, d) + (other.dtype.width() - 1) and
+            @min(c, d) <= @max(a, b) + (self.dtype.width() - 1);
+    }
+
+    pub fn mutableBytesAt(self: TensorView, i: usize) []u8 {
+        std.debug.assert(self.writable and !self.hasInternalOverlap());
+        return @constCast(self.bytesAt(i)[0..self.dtype.width()]);
+    }
 
     pub fn init(values: []align(1) const i64) TensorView {
         return fromBytes(std.mem.sliceAsBytes(values), .int64);
@@ -110,4 +131,18 @@ test "compose reversed and stepped views" {
     try std.testing.expectEqual(3, nested.at(1));
     try std.testing.expectEqual(5, reversed.slice(0, 1, std.math.maxInt(isize)).at(0));
     try std.testing.expectEqual(0, reversed.slice(-1, 0, -1).len());
+}
+
+test "overlap checks consider strides, independent origins and empty views" {
+    const data = [_]i64{ 1, 2, 3, 4 };
+    const a = TensorView.init(&data);
+    const tail = TensorView.init(data[2..]);
+    try std.testing.expect(!a.slice(0, 2, 1).overlaps(tail));
+    try std.testing.expect(a.slice(3, 3, -1).overlaps(tail));
+    try std.testing.expect(!a.overlaps(a.slice(0, 0, 1)));
+    try std.testing.expect(!a.slice(3, 4, -1).hasInternalOverlap());
+    var broadcast = a;
+    broadcast.strides[0] = 0;
+    try std.testing.expect(broadcast.hasInternalOverlap());
+    try std.testing.expect(!broadcast.slice(0, 1, 1).hasInternalOverlap());
 }

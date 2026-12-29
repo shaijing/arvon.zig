@@ -281,7 +281,7 @@ class BFloat16Tests(unittest.TestCase):
         self.assertEqual(a.copy().bf16_bits().tolist(), list(raw))
         self.assertEqual(a[::-1].bf16_bits().tolist(), list(reversed(raw)))
         view = memoryview(a.bf16_bits())
-        self.assertTrue(view.readonly)
+        self.assertFalse(view.readonly)
         raw[0] = 0x4000
         self.assertEqual(a[0], 2)
         with self.assertRaises(BufferError):
@@ -337,20 +337,20 @@ class TensorTests(unittest.TestCase):
                 a[i]
         with self.assertRaises(ValueError):
             a[::0]
-        with self.assertRaises(TypeError):
-            a[0] = 0
+        a[0] = 42
+        self.assertEqual(a[0], 42)
 
     def test_buffer_lifetime(self):
         view = memoryview(zigo.Tensor([-1, 0, 1]))
-        self.assertTrue(view.readonly)
+        self.assertFalse(view.readonly)
         self.assertEqual(view.format, "q")
         self.assertEqual(view.shape, (3,))
         self.assertEqual(view.strides, (8,))
         self.assertEqual(view.tolist(), [-1, 0, 1])
         self.assertEqual(zigo.sum_squares(view), 2)
         self.assertEqual(zigo.sum_i64(view.obj), 0)
-        with self.assertRaises(TypeError):
-            view[0] = 9
+        view[0] = 9
+        self.assertEqual(view.obj[0], 9)
 
     def test_ops(self):
         a, b = zigo.Tensor([3, -5]), zigo.Tensor([2, 2])
@@ -390,6 +390,161 @@ class TensorTests(unittest.TestCase):
         for method in [empty.min, empty.max, empty.mean]:
             with self.assertRaises(ValueError):
                 method()
+
+
+class MutationTests(unittest.TestCase):
+    def test_permissions(self):
+        a = zigo.Tensor([1, 2, 3])
+        b = a[::-1]
+        r = a.readonly()
+        self.assertTrue(a.writable and b.writeable)
+        self.assertIs(r.base, a)
+        a.setflags(write=False)
+        self.assertTrue(b.writable)
+        b[1] = 9
+        self.assertEqual(r[1], 9)
+        locked = a[:]
+        a.writable = True
+        for view in [locked, r, r[1:], r.view("uint8"), zigo.Tensor.from_buffer(b"12")]:
+            self.assertFalse(view.writable)
+            self.assertTrue(memoryview(view).readonly)
+            with self.assertRaises(ValueError):
+                view.writeable = True
+            with self.assertRaises(ValueError):
+                view[0] = 1
+            with self.assertRaises(ValueError):
+                view += 1
+            for method, args in [(view.zero_, ()), (view.fill_, (3,)), (view.copy_, (b,))]:
+                with self.assertRaises(ValueError):
+                    method(*args)
+            self.assertTrue(view.copy().writable)
+        self.assertEqual(a.tolist(), [1, 9, 3])
+        with self.assertRaises(TypeError):
+            a.writable = 1
+
+    def test_slices_and_broadcast(self):
+        a = zigo.Tensor(range(8))
+        a[-1] = -1
+        a[6::-2] = range(4)
+        a[1:6:2] = 8
+        self.assertEqual(a.tolist(), [3, 8, 2, 8, 1, 8, 0, -1])
+        a[::-2] = [4]
+        a[::2] = zigo.Tensor([5])
+        self.assertEqual(a.tolist(), [5, 4] * 4)
+        a[:0] = []
+        a[::2] += 3
+        self.assertEqual(a.tolist(), [8, 4] * 4)
+        with self.assertRaises(TypeError):
+            del a[1:]
+        with self.assertRaises(ValueError):
+            a[:] = [1, 2]
+        with self.assertRaises(IndexError):
+            a[-9] = 0
+        with self.assertRaises(ValueError):
+            a[::0] = 0
+        self.assertEqual(a.tolist(), [8, 4] * 4)
+
+    def test_aliasing(self):
+        a = zigo.Tensor(range(6))
+        a[1:] = a[:-1]
+        self.assertEqual(a.tolist(), [0, 0, 1, 2, 3, 4])
+        a[:] = a[::-1]
+        self.assertEqual(a.tolist(), [4, 3, 2, 1, 0, 0])
+        a.add_(a[::-1])
+        self.assertEqual(a.tolist(), [4, 3, 3, 3, 3, 4])
+        raw = array("q", range(6))
+        left = zigo.Tensor.from_buffer(raw)
+        right = zigo.Tensor.from_buffer(raw)
+        left[::-1] = right
+        self.assertEqual(list(raw), [5, 4, 3, 2, 1, 0])
+        left[1:] += right[:-1]
+        self.assertEqual(list(raw), [5, 9, 7, 5, 3, 1])
+        left[:] = left[1:2]
+        self.assertEqual(list(raw), [9] * 6)
+
+    def test_dtypes_and_identity(self):
+        for dtype in [*DTYPES, "bfloat16"]:
+            with self.subTest(dtype=dtype):
+                a = zigo.Tensor([0, 1, 0], dtype)
+                b = a[::-1]
+                self.assertIs(b.fill_(1), b)
+                self.assertIs(b.zero_(), b)
+                self.assertIs(b.copy_([1, 0, 1]), b)
+                self.assertIs(b.add_(b), b)
+                self.assertIs(b.mul_(b), b)
+                self.assertEqual(a.tolist(), [1, 0, 1] if dtype == "bool" else [4, 0, 4])
+                self.assertEqual(a.dtype, dtype)
+        a = zigo.Tensor([1.5, 3], "float32")
+        alias = a
+        a += 2
+        a *= 2
+        a -= 1
+        a /= 2
+        a //= 2
+        self.assertIs(a, alias)
+        self.assertEqual(a.tolist(), [1, 2])
+        self.assertIs(a.div_(2).sub_(0).floor_div_(0.5), a)
+        self.assertEqual(a.tolist(), [1, 2])
+        a += zigo.Tensor([0.5, 1.5], "float64")
+        self.assertEqual(a.dtype, "float32")
+        self.assertEqual(a.tolist(), [1.5, 3.5])
+
+    def test_errors_are_atomic(self):
+        a = zigo.Tensor([2, 127], "int8")
+        for op, value, error in [
+            (operator.iadd, 1, OverflowError),
+            (operator.imul, 2, OverflowError),
+            (operator.ifloordiv, zigo.Tensor([2, 0], "int8"), ZeroDivisionError),
+            (operator.itruediv, 2, TypeError),
+            (operator.iadd, 1.5, TypeError),
+            (operator.iadd, zigo.Tensor([2, 1], "int16"), OverflowError),
+            (operator.iadd, zigo.Tensor([2]), ValueError),
+        ]:
+            with self.assertRaises(error):
+                op(a, value)
+            self.assertEqual(a.tolist(), [2, 127])
+        for value in [[0, 128], zigo.Tensor([0, 128]), 256]:
+            with self.assertRaises(OverflowError):
+                a[:] = value
+            self.assertEqual(a.tolist(), [2, 127])
+        b = zigo.Tensor([1.0, 2.0])
+        with self.assertRaises(ZeroDivisionError):
+            b /= zigo.Tensor([3.0, 0.0])
+        self.assertEqual(b.tolist(), [1.0, 2.0])
+
+    def test_unaligned_and_reinterpreted(self):
+        raw = bytearray(9)
+        a = zigo.Tensor.from_buffer(raw, "float32", offset=1)
+        a[:] = [1.5, 2]
+        a *= 2
+        self.assertEqual(a.tolist(), [3, 4])
+        self.assertEqual(raw[1:], array("f", [3, 4]).tobytes())
+        b = zigo.Tensor([1, 2], "bf16")
+        b.view("uint16")[0] = 0x4040
+        self.assertEqual(b[0], 3)
+        zigo.Tensor.from_buffer(b, "uint16")[1] = 0x4080
+        self.assertEqual(b[1], 4)
+        z = zigo.Tensor([1+2j, 3+4j], "complex64")
+        z.real[::-1].copy_([5, 6])
+        z.imag.mul_(2)
+        self.assertEqual(z.tolist(), [6+4j, 5+8j])
+        self.assertFalse(z.readonly().imag.writable)
+        z.real += 1
+        z.imag = z.real[::-1]
+        self.assertEqual(z.tolist(), [7+6j, 6+7j])
+        self.assertFalse(a.imag.writable)
+
+    def test_permission_change_in_callback(self):
+        a = zigo.Tensor([1, 2])
+
+        class Lock:
+            def __index__(self):
+                a.writable = False
+                return 5
+
+        with self.assertRaises(ValueError):
+            a.fill_(Lock())
+        self.assertEqual(a.tolist(), [1, 2])
 
 
 class TensorViewTests(unittest.TestCase):
@@ -512,7 +667,7 @@ class InteropTests(unittest.TestCase):
         self.assertEqual(a.__dlpack_device__(), (1, 0))
         unused = a.__dlpack__(max_version=(1, 0), copy=False)
         del unused
-        snapshot = zigo.Tensor.from_dlpack(a.__dlpack__())
+        snapshot = zigo.Tensor.from_dlpack(a.__dlpack__(copy=True))
         capsule = a.__dlpack__(max_version=(1, 0), copy=False)
         b = zigo.Tensor.from_dlpack(capsule)[::-1]
         with self.assertRaises(BufferError):
@@ -533,7 +688,7 @@ class InteropTests(unittest.TestCase):
                 return zigo.Tensor([1, 2]).__dlpack__()
 
         self.assertEqual(zigo.Tensor.from_dlpack(Legacy()).tolist(), [1, 2])
-        a = zigo.Tensor([])
+        a = zigo.Tensor([]).readonly()
         self.assertEqual(zigo.Tensor.from_dlpack(a.__dlpack__()).tolist(), [])
         for kwargs in [{"copy": False}, {"stream": 1}, {"dl_device": (2, 0)}]:
             with self.assertRaises(BufferError):
@@ -552,7 +707,14 @@ class InteropTests(unittest.TestCase):
         self.assertEqual(a.tolist(), [4, 3])
         out = torch.from_dlpack(a)
         self.assertEqual(out.dtype, torch.bfloat16)
-        out[0] = 9
+        if a.writable:
+            self.assertEqual(out.data_ptr(), t.data_ptr())
+            out[0] = 9
+            self.assertEqual(a[0], 9)
+            a[0] = 4
+            self.assertEqual(t[0].item(), 4)
+        snapshot = torch.from_dlpack(a.readonly())
+        snapshot[0] = 9
         self.assertEqual(a[0], 4)
         del t
         gc.collect()
@@ -597,6 +759,35 @@ class BorrowTests(unittest.TestCase):
 
 @unittest.skipIf(np is None, "install zigo[numpy] for NumPy interoperability tests")
 class NumPyTests(unittest.TestCase):
+    def test_write_through(self):
+        raw = np.arange(5, dtype=np.int64)
+        a = zigo.Tensor.from_buffer(raw)
+        a[::-2] = np.array([11, 12, 13])
+        self.assertEqual(raw.tolist(), [13, 1, 12, 3, 11])
+        b = np.asarray(a[::-1], copy=False)
+        b[0] = 99
+        self.assertEqual(a[-1], 99)
+        self.assertFalse(np.asarray(a.readonly(), copy=False).flags.writeable)
+        raw.flags.writeable = False
+        for t in (zigo.Tensor.from_buffer(raw), zigo.Tensor.from_dlpack(raw)):
+            self.assertFalse(t.writable)
+            with self.assertRaises(ValueError):
+                t.fill_(0)
+            self.assertFalse(np.asarray(t).flags.writeable)
+        self.assertFalse(zigo.Tensor.from_buffer(np.empty(2, dtype=object), "uint8").writable)
+
+    def test_dlpack_write_flags(self):
+        a = zigo.Tensor([1, 2])
+        shared = zigo.Tensor.from_dlpack(a.__dlpack__(max_version=(1, 0)))
+        shared[0] = 8
+        self.assertEqual(a[0], 8)
+        frozen = a.readonly()
+        capsule = frozen.__dlpack__(max_version=(1, 0), copy=False)
+        self.assertFalse(zigo.Tensor.from_dlpack(capsule).writable)
+        self.assertFalse(np.from_dlpack(frozen, copy=False).flags.writeable)
+        broadcast = np.lib.stride_tricks.as_strided(np.arange(1), shape=(4,), strides=(0,))
+        self.assertFalse(zigo.Tensor.from_dlpack(broadcast).writable)
+
     def test_dlpack_sharing(self):
         for dtype in DTYPES:
             with self.subTest(dtype=dtype):
@@ -605,7 +796,7 @@ class NumPyTests(unittest.TestCase):
                 self.assertEqual(a.dtype, dtype)
                 b = np.from_dlpack(a, copy=False)
                 self.assertTrue(np.shares_memory(raw, b))
-                self.assertFalse(b.flags.writeable)
+                self.assertTrue(a.writable)
                 self.assertEqual(b.strides, raw[::-2].strides)
                 raw[5] = 0
                 del a
@@ -631,7 +822,7 @@ class NumPyTests(unittest.TestCase):
         a = zigo.Tensor.from_bf16_bits(raw)
         view = np.asarray(a[::-1].bf16_bits(), copy=False)
         self.assertTrue(np.shares_memory(view, raw))
-        self.assertFalse(view.flags.writeable)
+        self.assertTrue(view.flags.writeable)
         self.assertEqual(view.strides, (-2,))
         self.assertEqual(a.astype("float32").tolist(), [1, 2, 3])
         raw[2] = 0x4080
@@ -646,7 +837,7 @@ class NumPyTests(unittest.TestCase):
             v = np.asarray(a[::-1].imag, copy=False)
             self.assertTrue(np.shares_memory(source, v))
             self.assertTrue(np.shares_memory(source, np.asarray(a.real, copy=False)))
-            self.assertFalse(v.flags.writeable)
+            self.assertTrue(v.flags.writeable)
             source[2] = 1-7j
             self.assertEqual(v[0], -7)
             np.testing.assert_allclose(np.asarray(a / (2+4j)), source / (2+4j))
@@ -708,7 +899,7 @@ class NumPyTests(unittest.TestCase):
         self.assertTrue(np.shares_memory(source, exported))
         self.assertFalse(np.shares_memory(source, np.asarray(copied, copy=False)))
         self.assertEqual(source.ctypes.data, exported.ctypes.data)
-        self.assertFalse(exported.flags.writeable)
+        self.assertTrue(exported.flags.writeable)
         source[0] = -1
         self.assertEqual(borrowed[0], -1)
         self.assertEqual(exported[0], -1)
@@ -727,7 +918,7 @@ class NumPyTests(unittest.TestCase):
         self.assertTrue(np.shares_memory(result, source))
         self.assertEqual(result.strides, (-16,))
         self.assertEqual(result.ctypes.data, source.ctypes.data + b.offset)
-        self.assertFalse(result.flags.writeable)
+        self.assertTrue(result.flags.writeable)
         self.assertFalse(np.shares_memory(result, np.asarray(b.copy())))
         del a, b
         source[8] = -8

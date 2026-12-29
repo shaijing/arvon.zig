@@ -67,6 +67,13 @@ pub const Managed = union(enum) {
         return null;
     }
 
+    pub fn writable(self: Managed) bool {
+        return switch (self) {
+            .legacy => false,
+            .versioned => |ptr| ptr.flags & read_only == 0,
+        };
+    }
+
     pub fn release(self: Managed) void {
         switch (self) {
             inline else => |ptr| if (ptr.deleter) |destroy| destroy(ptr),
@@ -115,7 +122,7 @@ fn Export(comptime T: type) type {
             };
             if (T == Versioned) {
                 box.managed.version = .{ .major = 1, .minor = 0 };
-                box.managed.flags = if (copied) is_copied else read_only;
+                box.managed.flags = if (copied) is_copied else if (view.writable) 0 else read_only;
             }
             const result = py.PyCapsule_New(&box.managed, if (T == Legacy) "dltensor" else "dltensor_versioned", discard);
             if (result == null) destroy(&box.managed);
@@ -143,7 +150,7 @@ pub const Request = struct {
     versioned: bool,
     copy: bool,
 
-    pub fn parse(args: Object, kwargs: Object) ?Request {
+    pub fn parse(args: Object, kwargs: Object, view: *const core.TensorView) ?Request {
         const names = pyz.keywordNames(&.{ "stream", "max_version", "dl_device", "copy" });
         const none = &py._Py_NoneStruct;
         var stream: Object = none;
@@ -159,14 +166,16 @@ pub const Request = struct {
             return null;
         }
         const versioned = version != none and (pair(version) orelse return null)[0] >= 1;
-        const want_copy = copy == none or py.PyObject_IsTrue(copy) != 0;
-        if (!versioned and !want_copy) return failure(Request, "read-only sharing requires DLPack 1.0");
+        // Default to snapshots for read-only or reversed data. Some consumers
+        // ignore READ_ONLY or cannot represent negative strides.
+        const want_copy = if (copy == none) !view.writable or view.strides[0] < 0 else py.PyObject_IsTrue(copy) != 0;
+        if (!versioned and !want_copy and !view.writable) return failure(Request, "read-only sharing requires DLPack 1.0");
         return .{ .versioned = versioned, .copy = want_copy };
     }
 
     pub fn pack(self: Request, obj: Object, view: core.TensorView) Object {
         if (self.versioned) return Export(Versioned).create(obj, view, self.copy);
-        return Export(Legacy).create(obj, view, true);
+        return Export(Legacy).create(obj, view, self.copy);
     }
 };
 
