@@ -24,11 +24,41 @@ from ._native import (
     sum,
     sum_squares,
 )
+from .batching import batch, vmap
+from .transforms import Primitive, jet, jvp, linear_transpose, primitives, trans, vjp
 
 __all__ = [
-    "Tensor", "abs", "add", "autocast", "cuda_available", "div", "empty_cache", "exp",
-    "floor_divide", "log", "matmul", "max", "mean", "memory_stats", "min", "mul", "neg",
-    "reset_peak_memory_stats", "sqrt", "sub", "sum", "sum_squares",
+    "Primitive",
+    "Tensor",
+    "abs",
+    "add",
+    "autocast",
+    "batch",
+    "cuda_available",
+    "div",
+    "empty_cache",
+    "exp",
+    "floor_divide",
+    "jet",
+    "jvp",
+    "linear_transpose",
+    "log",
+    "matmul",
+    "max",
+    "mean",
+    "memory_stats",
+    "min",
+    "mul",
+    "neg",
+    "primitives",
+    "reset_peak_memory_stats",
+    "sqrt",
+    "sub",
+    "sum",
+    "sum_squares",
+    "trans",
+    "vjp",
+    "vmap",
 ]
 
 _autocast_dtype = ContextVar("zigo_autocast_dtype", default=None)

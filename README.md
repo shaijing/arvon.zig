@@ -200,6 +200,72 @@ assert x.grad.tolist() == [4, 6]
 bfloat16，也可以指定 `"float16"`。两者都用 float32 累加。上下文可嵌套，
 `zigo.autocast(None)` 临时关闭转换，退出时恢复之前的设置。
 
+## Primitive 与函数变换
+
+`zigo.primitives` 是从 Zig 静态注册表生成的只读映射。每条记录包含公开名称、
+算子类别 `kind` 和微分规则 `rule`。函数式算子可通过 `bind` 执行，通过
+`abstract_eval` 推断形状和类型。原地写入算子仅提供描述信息。
+普通的模块函数、Tensor 方法和运算符仍调用原生扩展。
+
+```python
+import zigo as z
+
+x = z.Tensor([2.0, 3.0])
+v = z.Tensor([1.0, 2.0])
+mul = z.primitives["mul"]
+assert mul.bind(x, v).tolist() == [2, 6]
+assert mul.abstract_eval(x, v) == {"shape": (2,), "dtype": "float64"}
+
+def f(t):
+    return (t * t).sum()
+
+value, tangent = z.jvp(f, (x,), (v,))
+assert (value.item(), tangent.item()) == (13, 16)
+value, pullback = z.vjp(f, x)
+assert pullback(z.Tensor(1.0))[0].tolist() == [4, 6]
+assert pullback(z.Tensor(2.0))[0].tolist() == [8, 12]
+assert x.grad is None
+```
+
+| 接口 | 结果 |
+|---|---|
+| `jvp(f, primals, tangents)` | 函数值和沿给定方向的导数 `Jv` |
+| `vjp(f, *primals)` | 函数值和可重复调用的 `pullback(w)`，返回每个输入的 `Jᵀw` |
+| `trans(f, *examples)` 或 `linear_transpose` | 线性函数的转置，使用示例输入的形状和 dtype，返回可调用对象 |
+| `batch(f, in_axes=0, out_axes=0)` 或 `vmap` | 沿指定轴映射的函数 |
+| `jet(f, primals, series, factorial_scaled=True)` | 函数值和逐阶 Taylor 项 |
+
+```python
+w = z.Tensor([[1.0, 2.0], [3.0, 4.0]])
+transpose = z.trans(lambda t: w @ t, x)
+assert transpose(v)[0].tolist() == [7, 10]
+
+# 只映射第一个输入，第二个输入由所有样本共享。
+mapped = z.batch(lambda row, weight: row @ weight, in_axes=(0, None))
+assert mapped(w, v).tolist() == [5, 11]
+
+# t(s) = 2 + s，计算 t(s)³ 在 s=0 处的一至三阶导数。
+one, zero = z.Tensor(1.0), z.Tensor(0.0)
+value, terms = z.jet(lambda t: t*t*t, (z.Tensor(2.0),), ((one, zero, zero),))
+assert value.item() == 8
+assert [t.item() for t in terms] == [12, 12, 6]
+```
+
+- JVP、VJP、转置和 Jet 接受实浮点 Tensor，函数可返回单个 Tensor 或一层
+  tuple/list。每个种子的形状须与对应输入或输出一致。使用独立的求导叶节点，
+  保留原有 `.grad`。返回的值与导数已脱离求导图。请使用纯函数，避免修改输入和 `out=`。
+- Jet 的每个输入都需提供等长的非空序列。默认按各阶导数输入和输出，最高 170 阶。
+  设 `factorial_scaled=False` 时输入输出均为除以阶乘的幂级数系数。
+  内部按 float64 递推，最终转换回相应 Tensor 的 dtype。整除不支持求导。
+  分段函数沿用原生求导约定，绝对值在零点取零斜率，极值并列时均分。
+- `trans` 在零输入上执行一次函数，检查零截距，并在应用转置时检查依赖输入的运算。
+  只适用于线性函数。求非线性函数在指定点的雅可比转置乘积请用 `vjp`。
+- `batch` 的 Python 解释器将映射轴移到首位，在执行原生算子时调整广播、归约轴和
+  向量乘法。函数只调用一次。输入轴可以是整数或逐参数序列，`None` 表示共享。
+  支持负轴以及逐输出指定轴。可对 `batch(f)` 使用 JVP、VJP 和 Jet。
+  当前只支持单层 CPU 批量映射，不支持任意嵌套求导或按 Tensor 值进行 Python 分支。
+  需要高阶方向导数时使用 `jet`。
+
 ## 修改张量与写权限
 
 `Tensor(data)`、`copy()`、`astype()` 和普通算术结果拥有独立的可写内存。
@@ -685,7 +751,7 @@ uv build
 - `src/dimensions.zig` 解析嵌套序列、维度参数和多维索引。
 - `src/tensor.zig` 定义原生张量类型、序列接口、视图权限和数值槽。
 - `src/bindings/dispatch.zig` 生成 Python 方法表并处理参数、结果分配和写回。
-- `src/dispatch/` 定义算子、Schema、编译期注册表、元数据推断、执行计划和反向求导。
+- `src/dispatch/` 定义 Primitive、编译期注册表、元数据推断、执行计划、双向求导和 Taylor 递推。
 - `src/ops/` 负责类型提升、归约及矩阵乘法的形状推断和写入操作。
 - `src/core/iterator.zig` 合并可连续遍历的轴，为二元内核生成带步长的区间。
 - `src/kernels/cpu/` 实现 CPU 数值内核、SIMD 和并行分段。

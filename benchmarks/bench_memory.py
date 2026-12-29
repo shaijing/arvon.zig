@@ -48,7 +48,8 @@ def run_variant(mimalloc, cache, args):
     with TemporaryDirectory() as directory:
         package = Path(directory) / "zigo"
         package.mkdir()
-        shutil.copy(ROOT / "python/zigo/__init__.py", package)
+        for source in (ROOT / "python/zigo").glob("*.py"):
+            shutil.copy(source, package)
         subprocess.run(
             [
                 "zig",

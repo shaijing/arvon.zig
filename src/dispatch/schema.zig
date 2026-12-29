@@ -2,14 +2,18 @@ const Operator = @import("operator.zig").Operator;
 
 pub const Kind = enum { binary, unary, reduction, matmul, mutation };
 pub const Promotion = enum { standard, floating, preserve, magnitude, reduction };
-pub const Schema = struct {
+/// Local differential shared by forward, transposed and Taylor evaluation.
+/// The kind determines shape inference, execution and batch-axis handling.
+pub const Rule = enum { linear, bilinear, quotient, analytic, piecewise, square, unsupported };
+pub const Primitive = struct {
+    rule: Rule,
     name: [:0]const u8,
     kind: Kind,
     promotion: Promotion,
     supports_inplace: bool,
     supports_out: bool,
 
-    pub fn init(comptime op: Operator) Schema {
+    pub fn init(comptime op: Operator) Primitive {
         const kind: Kind = switch (op) {
             .add, .sub, .mul, .div, .floor_div => .binary,
             .neg, .abs, .sqrt, .exp, .log => .unary,
@@ -24,6 +28,15 @@ pub const Schema = struct {
                 else => @tagName(op),
             },
             .kind = kind,
+            .rule = switch (op) {
+                .add, .sub, .neg, .sum, .mean, .copy => .linear,
+                .mul, .matmul => .bilinear,
+                .div => .quotient,
+                .exp, .log, .sqrt => .analytic,
+                .abs, .min, .max => .piecewise,
+                .squares => .square,
+                .floor_div, .fill => .unsupported,
+            },
             .promotion = switch (op) {
                 .div, .sqrt, .exp, .log => .floating,
                 .abs => .magnitude,

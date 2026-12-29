@@ -1,14 +1,14 @@
 //! Exhaustive static registration: no Python dictionary or string lookup per call.
 const std = @import("std");
 const Operator = @import("operator.zig").Operator;
-const Schema = @import("schema.zig").Schema;
+pub const Primitive = @import("schema.zig").Primitive;
 pub const operators = std.meta.tags(Operator);
 const entries = blk: {
-    var result: [operators.len]Schema = undefined;
-    for (operators, 0..) |op, i| result[i] = Schema.init(op);
+    var result: [operators.len]Primitive = undefined;
+    for (operators, 0..) |op, i| result[i] = Primitive.init(op);
     break :blk result;
 };
-pub fn get(comptime op: Operator) Schema {
+pub fn get(op: Operator) Primitive {
     return entries[@backingInt(op)];
 }
 test "all operators have unique public names" {

@@ -26,6 +26,7 @@ pub fn failure(err: anyerror) Obj {
         error.CudaFailure => pyz.fail(py.PyExc_RuntimeError, "CUDA execution failed"),
         error.UnsupportedBackend => pyz.fail(py.PyExc_ValueError, "backend does not support this operation"),
         error.UnsupportedGradient => pyz.fail(py.PyExc_TypeError, "gradient unsupported for this operation or dtype"),
+        error.Nonlinear => pyz.fail(py.PyExc_ValueError, "trans requires a linear function"),
         error.InvalidGradient => pyz.fail(py.PyExc_ValueError, "gradient must match the output shape; non-scalar outputs require a seed"),
         else => pyz.fail(py.PyExc_RuntimeError, "operator execution failed"),
     };
@@ -102,6 +103,21 @@ pub fn Api(comptime T: type) type {
             var options = D.Options{ .mode = mode, .backend = backend(p.key) orelse return null, .keep = p.keep != 0 };
             const lhs = T.tensorView(p.left);
             const rhs = if (p.right != null) T.tensorView(p.right) else null;
+            // Only foreign operands can be batch tracers. Keep ordinary Tensor
+            // calls and Python numeric scalars on the native fast path.
+            for ([_]Obj{ if (lhs == null) p.left else null, if (rhs == null) p.right else null }) |foreign| {
+                if (foreign == null or foreign.*.ob_type == &py.PyLong_Type or foreign.*.ob_type == &py.PyFloat_Type) continue;
+                var hook: Obj = null;
+                const found = py.PyObject_GetOptionalAttrString(foreign, "__zigo_batch__", &hook);
+                if (found < 0) return null;
+                if (found == 1) {
+                    defer pyz.decref(hook);
+                    if (mode != .functional or options.backend != .cpu)
+                        return pyz.fail(py.PyExc_TypeError, "batch requires functional CPU primitives");
+                    const none = &py._Py_NoneStruct;
+                    return py.PyObject_CallFunction(hook, "sOOOi", D.registry.get(op).name.ptr, p.left, if (p.right == null) none else p.right, if (p.dim == null) none else p.dim, p.keep);
+                }
+            }
             var buf: Buffer = undefined;
             var borrowed = false;
             defer if (borrowed) buf.release();
