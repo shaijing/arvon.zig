@@ -75,7 +75,7 @@ pub fn compute(comptime op: Op, a: i64, b: i64) !i64 {
 pub const Reduction = enum { sum, squares, min, max, mean };
 pub const Result = union(enum) { signed: i64, unsigned: u64, float: f64, boolean: bool, complex: Complex(f64) };
 
-fn reduceTyped(comptime d: DType, view: TensorView, op: Reduction) error{Overflow}!Result {
+pub fn reduceTyped(comptime d: DType, view: TensorView, op: Reduction) error{Overflow}!Result {
     const T = d.Type();
     if (comptime d.isComplex()) {
         var total = Complex(f64){ .re = 0, .im = 0 };
@@ -191,4 +191,28 @@ pub fn squaresView(view: TensorView) error{Overflow}!i64 {
 pub fn meanView(view: TensorView) f64 {
     const total: f64 = @floatFromInt(wideSumView(view));
     return total / @as(f64, @floatFromInt(view.len()));
+}
+
+pub const dispatch = @import("dispatch/dispatcher.zig");
+pub const TensorIterator = @import("core/iterator.zig").TensorIterator;
+pub const ReductionPlan = @import("ops/reduction.zig").Plan;
+pub const MatmulPlan = @import("ops/matmul.zig").Plan;
+pub const mutation = @import("ops/mutation.zig");
+test {
+    _ = dispatch;
+    _ = dispatch.registry;
+    _ = @import("core/iterator.zig");
+    _ = @import("kernels/cpu/binary.zig");
+    _ = @import("kernels/cuda/matmul.zig");
+    _ = @import("kernels/cpu/parallel.zig");
+    _ = @import("kernels/cpu/vectorized.zig");
+    _ = @import("ops/reduction.zig");
+    _ = @import("ops/matmul.zig");
+}
+
+pub const GradNode = @import("dispatch/autograd.zig").Node;
+pub const Storage = @import("core/storage.zig").Storage;
+test {
+    _ = @import("dispatch/autograd.zig");
+    _ = @import("core/storage.zig");
 }

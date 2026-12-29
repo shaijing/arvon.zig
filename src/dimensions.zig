@@ -113,7 +113,8 @@ fn keyAt(key: Object, i: isize) Object {
     return if (key.*.ob_type == &py.PyTuple_Type) py.PyTuple_GetItem(key, i) else key;
 }
 
-pub fn selected(src: View, key: Object) ?View {
+// Mirror each normalized index on a logical layout when recording gradients.
+pub fn selected(src: View, key: Object, logical: ?*View) ?View {
     const n = if (key.*.ob_type == &py.PyTuple_Type) py.PyTuple_Size(key) else 1;
     var consumed: usize = 0;
     var ellipsis = false;
@@ -142,6 +143,7 @@ pub fn selected(src: View, key: Object) ?View {
                 py.PyErr_SetString(py.PyExc_IndexError, "too many dimensions");
                 return null;
             };
+            if (logical) |l| l.* = l.insert(dim).?;
             dim += 1;
         } else if (k.*.ob_type == &py.PySlice_Type) {
             var start: isize = undefined;
@@ -150,6 +152,7 @@ pub fn selected(src: View, key: Object) ?View {
             if (py.PySlice_Unpack(k, &start, &stop, &step) != 0) return null;
             const size = py.PySlice_AdjustIndices(v.shape[dim], &start, &stop, step);
             v = v.sliceAxis(dim, start, size, step);
+            if (logical) |l| l.* = l.sliceAxis(dim, start, size, step);
             dim += 1;
         } else {
             var pos = py.PyNumber_AsSsize_t(k, py.PyExc_IndexError);
@@ -160,6 +163,7 @@ pub fn selected(src: View, key: Object) ?View {
                 return null;
             }
             v = v.select(dim, pos);
+            if (logical) |l| l.* = l.select(dim, pos);
         }
     }
     return v;

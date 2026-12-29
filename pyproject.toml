@@ -27,7 +27,7 @@ cache-keys = [
   { file = "setup.py" },
   { file = "MANIFEST.in" },
   { file = "build.zig*" },
-  { file = "src/*.zig" },
+  { file = "src/**/*.zig" },
 ]
 
 [dependency-groups]

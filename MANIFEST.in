@@ -1,2 +1,3 @@
 include build.zig build.zig.zon
-include src/*.zig tests/*.py
+recursive-include src *.zig
+include tests/*.py benchmarks/*.py

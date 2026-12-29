@@ -1,71 +1,81 @@
-//! Exactly one root Tensor owns each Storage. Derived tensors keep that root
-//! alive through a Python reference, so GC sees each exporter edge just once.
+//! A root Tensor owns one adapter. Derived tensors retain the root so the
+//! Python GC sees the exporter edge once, even through nested views.
 const std = @import("std");
 const py = @import("py");
 const pyz = @import("python.zig");
 const Buffer = @import("buffer.zig").Buffer;
 const Managed = @import("dlpack.zig").Managed;
-const DType = @import("zigo").DType;
+const core = @import("zigo");
 const allocator = std.heap.c_allocator;
 
-pub const Storage = union(enum) {
-    owned: []u8,
+const Source = union(enum) {
+    owned,
     borrowed: Buffer,
     dlpack: Managed,
 
+    fn release(raw: *anyopaque) void {
+        const source: *Source = @ptrCast(@alignCast(raw));
+        switch (source.*) {
+            .owned => unreachable,
+            .borrowed => |*buffer| buffer.release(),
+            .dlpack => |managed| managed.release(),
+        }
+    }
+};
+
+pub const Storage = struct {
+    backing: core.Storage,
+    // Always acquire Py_buffer in its final location. Its shape/strides
+    // pointers can point to fields in the descriptor itself.
+    source: Source,
+
     pub fn allocate(n: usize) ?*Storage {
         const self = allocator.create(Storage) catch return null;
-        const data = allocator.alloc(u8, n) catch {
+        self.backing = core.Storage.allocate(allocator, n) catch {
             allocator.destroy(self);
             return null;
         };
-        self.* = .{ .owned = data };
+        self.source = .owned;
         return self;
     }
 
-    pub fn borrow(obj: pyz.Object, raw: ?DType) ?*Storage {
+    pub fn borrow(obj: pyz.Object, raw: ?core.DType) ?*Storage {
         const self = allocator.create(Storage) catch {
             _ = py.PyErr_NoMemory();
             return null;
         };
-        self.* = .{ .borrowed = undefined };
-        if (!self.borrowed.acquire(obj, raw)) {
+        self.source = .{ .borrowed = undefined };
+        if (!self.source.borrowed.acquire(obj, raw)) {
             allocator.destroy(self);
             return null;
         }
+        self.backing = core.Storage.fromExternal(&self.source, self.source.borrowed.writable, Source.release);
         return self;
     }
 
     pub fn adopt(managed: Managed) ?*Storage {
-        const storage = allocator.create(Storage) catch {
+        const self = allocator.create(Storage) catch {
             managed.release();
             return null;
         };
-        storage.* = .{ .dlpack = managed };
-        return storage;
+        self.source = .{ .dlpack = managed };
+        self.backing = core.Storage.fromExternal(&self.source, managed.writable(), Source.release);
+        return self;
     }
 
     pub fn writable(self: *const Storage) bool {
-        return switch (self.*) {
-            .owned => true,
-            .borrowed => |*buffer| buffer.writable,
-            .dlpack => |managed| managed.writable(),
-        };
+        return self.backing.writable();
     }
 
     pub fn exporter(self: *const Storage) pyz.Object {
-        return switch (self.*) {
+        return switch (self.source) {
             .owned, .dlpack => null,
             .borrowed => |*buffer| buffer.view.obj,
         };
     }
 
     pub fn destroy(self: *Storage) void {
-        switch (self.*) {
-            .owned => |data| allocator.free(data),
-            .dlpack => |managed| managed.release(),
-            .borrowed => |*buffer| buffer.release(),
-        }
+        self.backing.deinit(allocator);
         allocator.destroy(self);
     }
 };

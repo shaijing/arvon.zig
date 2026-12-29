@@ -1,0 +1,50 @@
+const std = @import("std");
+const core = @import("../../root.zig");
+const Operator = @import("../../dispatch/operator.zig").Operator;
+const View = core.TensorView;
+const cm = std.math.complex;
+
+fn evaluate(comptime op: Operator, comptime D: core.DType, x: D.Type()) !((@import("../../ops/unary.zig").promote(op, D) catch D).Type()) {
+    if (comptime D.isComplex()) {
+        const z = cm.Complex(D.Type().Component).init(x.re, x.im);
+        if (op == .abs) return cm.abs(z);
+        const y = switch (op) {
+            .neg => return .{ .re = -x.re, .im = -x.im },
+            .sqrt => cm.sqrt(z),
+            .exp => cm.exp(z),
+            .log => cm.log(z),
+            else => unreachable,
+        };
+        return .{ .re = y.re, .im = y.im };
+    }
+    if (op == .abs or op == .neg) {
+        if (D == .boolean) return if (op == .abs) x else error.InvalidOperation;
+        if (@typeInfo(D.Type()) == .int) {
+            if (op == .abs and x >= 0) return x;
+            return std.math.sub(D.Type(), 0, x);
+        }
+    }
+    const F = if (comptime D == .float64 or !D.isFloat()) f64 else f32;
+    const value = try core.cast(F, x);
+    const result = switch (op) {
+        .neg => -value,
+        .abs => @abs(value),
+        .sqrt => @sqrt(value),
+        .exp => @exp(value),
+        .log => @log(value),
+        else => unreachable,
+    };
+    if (comptime D.isFloat()) return core.cast(D.Type(), result);
+    return result;
+}
+
+pub fn run(comptime op: Operator, dst: View, src: View) !void {
+    switch (src.dtype) {
+        inline else => |d| {
+            for (0..src.len()) |i| {
+                const value = try evaluate(op, d, src.read(d.Type(), i));
+                @memcpy(dst.mutableBytesAt(i), std.mem.asBytes(&value));
+            }
+        },
+    }
+}

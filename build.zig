@@ -59,6 +59,6 @@ pub fn build(b: *std.Build) void {
     const integration = b.addSystemCommand(&.{python});
     integration.step.dependOn(&inplace.step);
     integration.setEnvironmentVariable("PYTHONPATH", "python");
-    integration.addFileArg(b.path("tests/test_zigo.py"));
+    integration.addArgs(&.{ "-m", "unittest", "discover", "-s", "tests" });
     test_step.dependOn(&integration.step);
 }
