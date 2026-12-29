@@ -3,7 +3,8 @@
 const py = @import("py");
 const pyz = @import("python.zig");
 const Buffer = @import("buffer.zig").Buffer;
-const Managed = @import("dlpack.zig").Managed;
+const dlpack = @import("dlpack.zig");
+const Managed = dlpack.Managed;
 const core = @import("zigo");
 const allocator = core.memory.allocator;
 const buffers = core.storage_cache.allocator;
@@ -39,27 +40,45 @@ pub const Storage = struct {
         return self;
     }
 
-    pub fn borrow(obj: pyz.Object, raw: ?core.DType) ?*Storage {
+    pub fn allocateDevice(location: core.DeviceLocation, n: usize) !*Storage {
+        const self = try allocator.create(Storage);
+        errdefer allocator.destroy(self);
+        const device = core.Device{ .location = location };
+        self.backing = try device.allocate(n);
+        self.source = .owned;
+        return self;
+    }
+
+    const Borrowed = struct { storage: *Storage, view: core.TensorView };
+
+    pub fn borrow(obj: pyz.Object, raw: ?core.DType, count: pyz.Count, offset: pyz.Count) ?Borrowed {
         const self = allocator.create(Storage) catch {
             _ = py.PyErr_NoMemory();
             return null;
         };
         self.source = .{ .borrowed = undefined };
-        if (!self.source.borrowed.acquire(obj, raw)) {
+        const buffer = &self.source.borrowed;
+        if (!buffer.acquire(obj, raw)) {
             allocator.destroy(self);
             return null;
         }
-        self.backing = core.Storage.fromExternal(&self.source, self.source.borrowed.writable, Source.release);
-        return self;
-    }
-
-    pub fn adopt(managed: Managed) ?*Storage {
-        const self = allocator.create(Storage) catch {
-            managed.release();
+        const view = (if (raw == null and count == -1 and offset == 0) buffer.layout() else buffer.range(count, offset)) orelse {
+            buffer.release();
+            allocator.destroy(self);
             return null;
         };
-        self.source = .{ .dlpack = managed };
-        self.backing = core.Storage.fromExternal(&self.source, managed.writable(), Source.release);
+        self.backing = core.Storage.borrow(view.data, .{ .context = &self.source, .writable = buffer.writable, .deleter = Source.release });
+        return .{ .storage = self, .view = view };
+    }
+
+    pub fn adopt(imported: dlpack.Import) ?*Storage {
+        const self = allocator.create(Storage) catch {
+            imported.managed.release();
+            return null;
+        };
+        self.source = .{ .dlpack = imported.managed };
+        const resource: core.Storage.Resource = .{ .context = &self.source, .writable = imported.managed.writable(), .deleter = Source.release };
+        self.backing = if (imported.buffer) |buf| core.Storage.borrowDevice(buf, resource) else core.Storage.borrow(imported.view.data, resource);
         return self;
     }
 

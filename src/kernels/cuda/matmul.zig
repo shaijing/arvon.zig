@@ -1,9 +1,12 @@
-//! Optional cuBLAS execution for CPU-backed strided inputs. The
-//! synchronous copy back completes before any device buffers are freed.
+//! cuBLAS executes either a staged host request or a resident CUDA request.
+//! Each path retains all resources until its final synchronization.
 const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("../../root.zig");
 const View = core.TensorView;
+const device = @import("../../core/device.zig");
+const matrix = @import("../device_matrix.zig");
+const Resident = @import("../../dispatch/kernel_api.zig").Resident;
 const supported = builtin.os.tag == .linux and builtin.link_libc;
 const Handle = *anyopaque;
 const Status = c_int;
@@ -45,6 +48,7 @@ const Api = struct {
     alloc: *const fn (*Handle, usize) callconv(.c) Status,
     free: *const fn (Handle) callconv(.c) Status,
     copy: *const fn (Handle, *const anyopaque, usize, MemcpyKind) callconv(.c) Status,
+    memset: *const fn (Handle, c_int, usize) callconv(.c) Status,
     create: *const fn (*Handle) callconv(.c) Status,
     destroy: *const fn (Handle) callconv(.c) Status,
     gemm: Gemm,
@@ -71,6 +75,7 @@ const Api = struct {
             .alloc = runtime.lookup(@FieldType(Api, "alloc"), "cudaMalloc") orelse return null,
             .free = runtime.lookup(@FieldType(Api, "free"), "cudaFree") orelse return null,
             .copy = runtime.lookup(@FieldType(Api, "copy"), "cudaMemcpy") orelse return null,
+            .memset = runtime.lookup(@FieldType(Api, "memset"), "cudaMemset") orelse return null,
             .create = blas.lookup(@FieldType(Api, "create"), "cublasCreate_v2") orelse return null,
             .destroy = blas.lookup(@FieldType(Api, "destroy"), "cublasDestroy_v2") orelse return null,
             .gemm = blas.lookup(Gemm, "cublasGemmStridedBatchedEx") orelse return null,
@@ -90,21 +95,20 @@ const Api = struct {
         return @ptrCast(ptr);
     }
 
-    fn upload(self: *const Api, src: View) Error![*]u8 {
-        const device = try self.allocate(src.nbytes());
-        errdefer _ = self.free(device);
+    fn upload(self: *const Api, src: View, workspace: []u8) Error![*]u8 {
+        const target = try self.allocate(src.nbytes());
+        errdefer _ = self.free(target);
         if (src.isContiguous()) {
-            if (self.copy(device, src.first(), src.nbytes(), .host_to_device) != 0) return error.CudaFailure;
+            if (self.copy(target, src.first(), src.nbytes(), .host_to_device) != 0) return error.CudaFailure;
         } else {
             // Pack exactly once before any batch broadcasting. This also
             // supports non-element-aligned and negative host strides.
-            const bytes = core.memory.allocator.alloc(u8, src.nbytes()) catch return error.CudaFailure;
-            defer core.memory.allocator.free(bytes);
+            const bytes = workspace[0..src.nbytes()];
             const width = src.dtype.width();
             for (0..src.len()) |i| @memcpy(bytes[i * width ..][0..width], src.bytesAt(i)[0..width]);
-            if (self.copy(device, bytes.ptr, bytes.len, .host_to_device) != 0) return error.CudaFailure;
+            if (self.copy(target, bytes.ptr, bytes.len, .host_to_device) != 0) return error.CudaFailure;
         }
-        return device;
+        return target;
     }
 };
 
@@ -115,16 +119,51 @@ pub fn available() bool {
     return true;
 }
 
-fn dense(src: View) View {
-    var result = View{ .data = src.data, .dtype = src.dtype };
-    result.setContiguous(src.dims());
-    return result;
+pub fn runStaged(dst: View, a: View, b: View, workspace: []u8) Error!void {
+    if (!supported) return error.CudaUnavailable;
+    var api = Api.open() orelse return error.CudaUnavailable;
+    defer api.close();
+    if (dst.len() == 0) return;
+    if (a.shape[a.ndim - 1] == 0) {
+        @memset(@constCast(dst.first()[0..dst.nbytes()]), 0);
+        return;
+    }
+    const da = try api.upload(a, workspace);
+    defer _ = api.free(da);
+    const db = try api.upload(b, workspace);
+    defer _ = api.free(db);
+    const dc = try api.allocate(dst.nbytes());
+    defer _ = api.free(dc);
+    try launch(&api, dst, a, b, da, db, dc);
+    if (api.copy(@constCast(dst.first()), dc, dst.nbytes(), .device_to_host) != 0) return error.CudaFailure;
 }
 
-pub fn run(dst: View, a: View, b: View) Error!void {
+pub fn runResident(dst: View, a: View, b: View, buffers: Resident) (Error || device.Error)!void {
     if (!supported) return error.CudaUnavailable;
-    if (!dst.writable or !dst.isContiguous() or dst.dtype != a.dtype or dst.dtype != b.dtype)
-        return error.InvalidOperation;
+    const dev = device.Device{ .location = buffers.dst.location };
+    const scope = try dev.enter();
+    defer scope.exit();
+    var api = Api.open() orelse return error.CudaUnavailable;
+    defer api.close();
+    if (dst.len() == 0) return;
+    const dc = @as([*]u8, @ptrCast(buffers.dst.handle)) + @as(usize, @intCast(dst.offset));
+    if (a.shape[a.ndim - 1] == 0) {
+        if (api.memset(dc, 0, dst.nbytes()) != 0) return error.CudaFailure;
+        return dev.synchronize();
+    }
+    var left = try matrix.Input.init(a, buffers.a);
+    defer left.deinit();
+    var right = try matrix.Input.init(b, buffers.b.?);
+    defer right.deinit();
+    const da = @as([*]const u8, @ptrCast(left.buffer.handle)) + left.offset;
+    const db = @as([*]const u8, @ptrCast(right.buffer.handle)) + right.offset;
+    // A failed later batch can follow earlier, already enqueued launches.
+    const outcome = launch(&api, dst, a, b, da, db, dc);
+    try dev.synchronize();
+    return outcome;
+}
+
+fn launch(api: *const Api, dst: View, a: View, b: View, da: [*]const u8, db: [*]const u8, dc: [*]u8) Error!void {
     const dtype: DataType = switch (dst.dtype) {
         .float16 => .f16,
         .bfloat16 => .bf16,
@@ -132,29 +171,15 @@ pub fn run(dst: View, a: View, b: View) Error!void {
         .float64 => .f64,
         else => return error.InvalidOperation,
     };
-    // Host inputs are packed in logical order, so the GPU offsets must be
-    // inferred using dense layouts, even when the host tensors are slices.
-    const plan = try core.MatmulPlan.init(dense(a), dense(b));
-    if (!std.mem.eql(isize, dst.dims(), plan.dims())) return error.IncompatibleShape;
+    // Both paths normalize strided inputs prior to this point. Derive
+    // iteration strides from the normalized storage, not the source views.
+    const plan = core.MatmulPlan.initPrepared(matrix.dense(a), matrix.dense(b), dst.dtype, dst.dims());
     const m = std.math.cast(c_int, plan.rows) orelse return error.Overflow;
     const k = std.math.cast(c_int, plan.inner) orelse return error.Overflow;
     const n = std.math.cast(c_int, plan.cols) orelse return error.Overflow;
-    var api = Api.open() orelse return error.CudaUnavailable;
-    defer api.close();
-    if (dst.len() == 0) return;
-    if (k == 0) {
-        @memset(@constCast(dst.first()[0..dst.nbytes()]), 0);
-        return;
-    }
     var handle: Handle = undefined;
     if (api.create(&handle) != 0) return error.CudaFailure;
     defer _ = api.destroy(handle);
-    const da = try api.upload(a);
-    defer _ = api.free(da);
-    const db = try api.upload(b);
-    defer _ = api.free(db);
-    const dc = try api.allocate(dst.nbytes());
-    defer _ = api.free(dc);
 
     // Constant non-zero batch strides permit one launch. Broadcast axes
     // may repeat inputs in an irregular pattern, so reuse uploaded matrices
@@ -182,7 +207,6 @@ pub fn run(dst: View, a: View, b: View) Error!void {
             },
         }
     }
-    if (api.copy(@constCast(dst.first()), dc, dst.nbytes(), .device_to_host) != 0) return error.CudaFailure;
 }
 
 test "optional CUDA rectangular GEMM matches row-major multiplication" {
@@ -199,9 +223,10 @@ test "optional CUDA rectangular GEMM matches row-major multiplication" {
         b.setContiguous(&.{ 3, 1 });
         dst.setContiguous(&.{ 2, 1 });
         dst.writable = true;
-        try run(dst, a, b);
+        var scratch: [@sizeOf(T) * 6]u8 = undefined;
+        try runStaged(dst, a, b, &scratch);
         try std.testing.expectEqualSlices(T, &.{ 50, 122 }, &result);
-        try run(dst, a.slice(1, 2, -1), b);
+        try runStaged(dst, a.slice(1, 2, -1), b, &scratch);
         try std.testing.expectEqualSlices(T, &.{ 122, 50 }, &result);
     }
 }

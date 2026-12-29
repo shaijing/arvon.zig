@@ -1,11 +1,11 @@
 """Functional transformations over the native primitive registry and linearization."""
 
-from contextvars import ContextVar
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from . import _native
+from . import _native, linearize
 from ._native import Tensor
+from .tracing import current_transform, is_tracer, trace
 
 
 @dataclass(frozen=True, slots=True)
@@ -15,6 +15,18 @@ class Primitive:
     name: str
     kind: str
     rule: str
+    promotion: str = "standard"
+    effects: str = "pure"
+    alias: str = "fresh"
+    autocast: str = "none"
+    supports_out: bool = False
+    supports_inplace: bool = False
+    _coverage: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def coverage(self):
+        """Declared backend coverage, independent of runtime availability."""
+        return MappingProxyType(dict(self._coverage))
 
     def bind(self, *args, **params):
         if self.kind == "mutation":
@@ -28,12 +40,12 @@ class Primitive:
 
 
 primitives = MappingProxyType(
-    {name: Primitive(name, kind, rule) for name, kind, rule in _native._primitives()}
+    {row[0]: Primitive(*row) for row in _native._primitives()}
 )
 
 
 def _real(x):
-    if not isinstance(x, Tensor) or x.dtype not in (
+    if not (isinstance(x, Tensor) or is_tracer(x)) or x.dtype not in (
         "float16",
         "bfloat16",
         "float32",
@@ -48,30 +60,16 @@ def _zero(x):
 
 
 def _tuple(xs):
-    return (xs,) if isinstance(xs, Tensor) else tuple(xs)
+    return (xs,) if isinstance(xs, Tensor) or is_tracer(xs) else tuple(xs)
 
 
-_tracing = ContextVar("zigo_tracing", default=False)
-
-
-def _check_nesting():
-    if _tracing.get():
-        raise NotImplementedError(
-            "nested AD traces are unsupported; use jet for higher orders"
-        )
-
-
-def _trace(fun, primals):
-    _check_nesting()
+def _trace(fun, primals, kind):
     # Separate leaves even for f(x, x), without changing the user's .grad.
     inputs = tuple(_real(x).detach().readonly().requires_grad_() for x in primals)
     if not inputs:
         raise ValueError("at least one primal is required")
-    token = _tracing.set(True)
-    try:
+    with trace(kind):
         output = fun(*inputs)
-    finally:
-        _tracing.reset(token)
     if isinstance(output, (tuple, list)):
         return inputs, tuple(map(_real, output)), type(output)
     return inputs, (_real(output),), None
@@ -92,6 +90,10 @@ def jet(fun, primals, series, factorial_scaled=True):
     By default both input and output terms are derivatives. With
     factorial_scaled=False they are ordinary power-series coefficients.
     """
+    return _forward(fun, primals, series, factorial_scaled, "jet")
+
+
+def _forward(fun, primals, series, factorial_scaled, kind):
     primals = _tuple(primals)
     terms = tuple(tuple(row) for row in series)
     if len(primals) != len(terms) or not terms or not terms[0]:
@@ -104,8 +106,10 @@ def jet(fun, primals, series, factorial_scaled=True):
             raise ValueError("all series must have equal order")
         for seed in row:
             _check(_real(x), seed)
+    if linearize.enabled(fun):
+        return linearize.forward(fun, primals, terms, factorial_scaled, kind)
     seeds = tuple(t for row in terms for t in row)
-    inputs, outputs, structure = _trace(fun, primals)
+    inputs, outputs, structure = _trace(fun, primals, kind)
     series_out = [
         _native._transform(y, inputs, seeds, order, factorial_scaled)
         if y.requires_grad
@@ -117,17 +121,24 @@ def jet(fun, primals, series, factorial_scaled=True):
 
 def jvp(fun, primals, tangents):
     """Evaluate a function and push the given tangent vectors through it."""
-    value, series = jet(fun, primals, [(t,) for t in _tuple(tangents)])
-    if isinstance(value, Tensor):
+    value, series = _forward(
+        fun, primals, [(t,) for t in _tuple(tangents)], True, "jvp"
+    )
+    if isinstance(value, Tensor) or is_tracer(value):
         return value, series[0]
     return value, type(value)(row[0] for row in series)
 
 
 def _reverse(fun, primals, linear):
-    inputs, outputs, structure = _trace(fun, primals)
+    if not primals:
+        raise ValueError("at least one primal is required")
+    if linearize.enabled(fun):
+        return linearize.reverse(fun, tuple(map(_real, primals)), linear)
+    inputs, outputs, structure = _trace(fun, primals, "trans" if linear else "vjp")
 
     def pullback(cotangent):
-        _check_nesting()
+        if current_transform() is not None:
+            raise NotImplementedError("use traceable(fun) to trace a saved pullback")
         seeds = _tuple(cotangent)
         if len(seeds) != len(outputs):
             raise ValueError("provide one cotangent per output")
@@ -157,7 +168,9 @@ def trans(fun, *primals):
     zeros = tuple(_zero(_real(x)) for x in primals)
     value, pullback = _reverse(fun, zeros, True)
     for y in _tuple(value):
-        if y.numel() and y.abs().max() != 0:
+        while is_tracer(y):
+            y = y.data
+        if y.numel() and y.detach().abs().max() != 0:
             raise ValueError("trans requires a linear function with zero intercept")
     return pullback
 

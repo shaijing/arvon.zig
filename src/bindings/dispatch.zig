@@ -10,10 +10,14 @@ const D = core.dispatch;
 const Op = D.Operator;
 const View = core.TensorView;
 const Obj = pyz.Object;
-const Node = core.GradNode;
 
 pub fn failure(err: anyerror) Obj {
     return switch (err) {
+        error.UnsupportedDeviceCast => pyz.fail(py.PyExc_TypeError, "resident autocast requires a device conversion kernel"),
+        error.TrackedMutation => pyz.fail(py.PyExc_RuntimeError, "in-place and out= are disabled while tracking gradients"),
+        error.DeviceMismatch => pyz.fail(py.PyExc_ValueError, "incompatible tensor devices or execution backend"),
+        error.MetalUnavailable => pyz.fail(py.PyExc_RuntimeError, "Metal or requested GPU unavailable"),
+        error.MetalFailure => pyz.fail(py.PyExc_RuntimeError, "Metal execution failed"),
         error.OutOfMemory => py.PyErr_NoMemory(),
         error.Overflow => pyz.overflow("result outside dtype or addressable range"),
         error.DivisionByZero => pyz.fail(py.PyExc_ZeroDivisionError, "division by zero"),
@@ -40,17 +44,17 @@ fn metaResult(meta: D.TensorMeta) Obj {
 }
 
 fn backend(arg: Obj) ?D.DispatchKey {
-    if (arg == null or arg == &py._Py_NoneStruct) return .cpu;
+    if (arg == null or arg == &py._Py_NoneStruct) return .auto;
     if (arg.*.ob_type == &py.PyUnicode_Type) {
         inline for (std.meta.tags(D.DispatchKey)) |key| {
             if (py.PyUnicode_CompareWithASCIIString(arg, @tagName(key).ptr) == 0) return key;
         }
     }
-    _ = pyz.fail(py.PyExc_ValueError, "backend must be 'cpu', 'meta' or 'cuda'");
+    _ = pyz.fail(py.PyExc_ValueError, "expected auto, cpu, cuda, metal or meta backend");
     return null;
 }
 
-fn axesFor(src: View, arg: Obj, options: *D.Options) bool {
+fn axesFor(rank: usize, arg: Obj, options: *D.Options) bool {
     if (arg == null or arg == &py._Py_NoneStruct) return true;
     const seq = nd.sequence(arg);
     const n = if (seq) py.PyObject_Size(arg) else 1;
@@ -61,7 +65,7 @@ fn axesFor(src: View, arg: Obj, options: *D.Options) bool {
         const k = if (seq) py.PySequence_GetItem(arg, @intCast(i)) else arg;
         if (k == null) return false;
         defer if (seq) pyz.decref(k);
-        const axis = nd.axis(nd.integer(k) orelse return false, @max(1, src.ndim)) orelse return false;
+        const axis = nd.axis(nd.integer(k) orelse return false, @max(1, rank)) orelse return false;
         if (options.axes[axis]) {
             _ = pyz.fail(py.PyExc_ValueError, "duplicate reduction dimension");
             return false;
@@ -81,7 +85,73 @@ pub fn scalarView(bytes: *[16]u8, dtype: core.DType, arg: Obj) ?View {
     return .{ .data = bytes, .dtype = dtype };
 }
 
+fn abstractInput(arg: Obj) ?D.AbstractValue {
+    var data: Obj = null;
+    if (py.PyObject_GetOptionalAttrString(arg, "__zigo_aval__", &data) <= 0) return null;
+    defer pyz.decref(data);
+    return parseAbstract(data);
+}
+
+pub fn normalizeAbstract(_: Obj, data: Obj) callconv(.c) Obj {
+    const value = parseAbstract(data) orelse return null;
+    return py.PyUnicode_FromString(value.meta.dtype.name().ptr);
+}
+
+fn parseAbstract(data: Obj) ?D.AbstractValue {
+    var dims: Obj = null;
+    var dtype: Obj = null;
+    var weak: c_int = 0;
+    if (data.*.ob_type != &py.PyTuple_Type) {
+        _ = pyz.fail(py.PyExc_TypeError, "expected __zigo_aval__ tuple");
+        return null;
+    }
+    if (py.PyArg_ParseTuple(data, "OOp:__zigo_aval__", &dims, &dtype, &weak) == 0) return null;
+    if (dims.*.ob_type != &py.PyTuple_Type or (weak != 0 and py.PyTuple_Size(dims) != 0)) {
+        _ = pyz.fail(py.PyExc_TypeError, "expected a shape tuple and a scalar shape for weak types");
+        return null;
+    }
+    var sizes: View.Axes = undefined;
+    const rank = py.PyTuple_Size(dims);
+    if (rank < 0 or rank > View.max_rank) {
+        _ = pyz.fail(py.PyExc_ValueError, "invalid abstract shape rank");
+        return null;
+    }
+    const shape = sizes[0..@intCast(rank)];
+    for (shape, 0..) |*axis, i| {
+        axis.* = nd.integer(py.PyTuple_GetItem(dims, @intCast(i))) orelse return null;
+        if (axis.* < 0) {
+            _ = pyz.fail(py.PyExc_ValueError, "negative dimension in abstract shape");
+            return null;
+        }
+    }
+    var a = D.AbstractValue.init(scalar.dtype(dtype) orelse return null, shape) catch |err| {
+        _ = failure(err);
+        return null;
+    };
+    a.weak_type = weak != 0;
+    return a;
+}
+
+fn diagnostic(comptime op: Op, plan: *const D.Plan(op), dst: View, staged: bool, acc: core.DType) Obj {
+    const report = D.kernels.explain(op, plan.target.backend, plan.a, plan.b, dst, &plan.detail, plan.target.resident());
+    const rejected = py.PyList_New(0);
+    if (rejected == null) return null;
+    defer pyz.decref(rejected);
+    for (report.rejected[0..report.count]) |r| {
+        const entry = py.Py_BuildValue("(ss)", r.name.ptr, @tagName(r.reason).ptr);
+        if (entry == null) return null;
+        defer pyz.decref(entry);
+        if (py.PyList_Append(rejected, entry) < 0) return null;
+    }
+    const shape = nd.tuple(plan.meta.dims());
+    if (shape == null) return null;
+    defer pyz.decref(shape);
+    const kernel: [*c]const u8 = if (report.name) |name| name.ptr else null;
+    return py.Py_BuildValue("{s:s,s:s,s:O,s:s,s:s,s:z,s:O,s:O,s:O,s:K}", "operator", D.registry.get(op).name.ptr, "backend", @tagName(plan.target.backend).ptr, "shape", shape, "dtype", plan.meta.dtype.name().ptr, "accumulator", acc.name().ptr, "kernel", kernel, "rejected", rejected, "staged", if (staged) &py._Py_TrueStruct else &py._Py_FalseStruct, "fallback", if (report.fallback) &py._Py_TrueStruct else &py._Py_FalseStruct, "workspace_bytes", @as(c_ulonglong, report.needs.shared_bytes));
+}
+
 const Params = struct {
+    explain: bool = false,
     left: Obj = null,
     right: Obj = null,
     out: Obj = null,
@@ -97,100 +167,106 @@ const Params = struct {
 pub fn Api(comptime T: type) type {
     return struct {
         fn execute(comptime op: Op, p: Params) Obj {
-            const kind = comptime D.registry.get(op).kind;
+            const schema = comptime D.registry.get(op);
+            const kind = schema.kind;
             const out = if (p.mode == .inplace) p.left else if (p.out == &py._Py_NoneStruct) null else p.out;
             const mode = if (out != null and p.mode != .inplace) D.Mode.out else p.mode;
             var options = D.Options{ .mode = mode, .backend = backend(p.key) orelse return null, .keep = p.keep != 0 };
-            const lhs = T.tensorView(p.left);
-            const rhs = if (p.right != null) T.tensorView(p.right) else null;
-            // Only foreign operands can be batch tracers. Keep ordinary Tensor
-            // calls and Python numeric scalars on the native fast path.
-            for ([_]Obj{ if (lhs == null) p.left else null, if (rhs == null) p.right else null }) |foreign| {
+            const lhs = p.left != null and T.isTensor(p.left);
+            const rhs = p.right != null and T.isTensor(p.right);
+            for ([_]Obj{ if (!lhs) p.left else null, if (!rhs) p.right else null }) |foreign| {
+                if (options.backend == .meta) break;
                 if (foreign == null or foreign.*.ob_type == &py.PyLong_Type or foreign.*.ob_type == &py.PyFloat_Type) continue;
                 var hook: Obj = null;
-                const found = py.PyObject_GetOptionalAttrString(foreign, "__zigo_batch__", &hook);
+                const found = py.PyObject_GetOptionalAttrString(foreign, "__zigo_dispatch__", &hook);
                 if (found < 0) return null;
                 if (found == 1) {
                     defer pyz.decref(hook);
-                    if (mode != .functional or options.backend != .cpu)
-                        return pyz.fail(py.PyExc_TypeError, "batch requires functional CPU primitives");
+                    if (mode != .functional or (options.backend != .auto and options.backend != .cpu) or p.explain)
+                        return pyz.fail(py.PyExc_TypeError, "tracing requires functional CPU primitives");
                     const none = &py._Py_NoneStruct;
-                    return py.PyObject_CallFunction(hook, "sOOOi", D.registry.get(op).name.ptr, p.left, if (p.right == null) none else p.right, if (p.dim == null) none else p.dim, p.keep);
+                    return py.PyObject_CallFunction(hook, "sOOOi", schema.name.ptr, p.left, if (p.right == null) none else p.right, if (p.dim == null) none else p.dim, p.keep);
                 }
             }
             var buf: Buffer = undefined;
             var borrowed = false;
             defer if (borrowed) buf.release();
-            var a = lhs;
-            var b = rhs;
+            var a: ?View = if (lhs) T.header(p.left).view() else null;
+            var b: ?View = if (rhs) T.header(p.right).view() else null;
             if (kind == .reduction and a == null and py.PyObject_CheckBuffer(p.left) != 0) {
                 if (!buf.acquireStrided(p.left)) return null;
                 borrowed = true;
                 a = buf.layout() orelse return null;
             }
-            const owner = if (lhs != null) p.left else if (rhs != null) p.right else null;
-            if ((a == null and b == null) or (kind == .matmul and (a == null or b == null))) {
+            const owner = if (lhs) p.left else if (rhs) p.right else null;
+            if (out != null and !T.isTensor(out)) return pyz.fail(py.PyExc_TypeError, "out must be a Tensor");
+            var av: ?D.AbstractValue = if (a) |v| D.meta.abstractify(v) else null;
+            var bv: ?D.AbstractValue = if (b) |v| D.meta.abstractify(v) else null;
+            if (options.backend == .meta) {
+                if (av == null) av = abstractInput(p.left);
+                if (py.PyErr_Occurred() != null) return null;
+                if (bv == null and p.right != null) bv = abstractInput(p.right);
+                if (py.PyErr_Occurred() != null) return null;
+            }
+            if ((av == null and bv == null) or (kind != .binary and (av == null or (schema.arity() == 2 and bv == null)))) {
                 return if (p.slot) pyz.notImplemented() else pyz.fail(py.PyExc_TypeError, "expected Tensor operands");
             }
-            if (out != null and T.tensorView(out) == null) return pyz.fail(py.PyExc_TypeError, "out must be a Tensor");
+            if (kind == .binary and (av == null or bv == null)) {
+                const other = if (av == null) p.left else p.right;
+                const weak = scalar.infer(other) orelse return if (p.slot and mode == .functional) pyz.notImplemented() else pyz.fail(py.PyExc_TypeError, "expected a numeric scalar or Tensor");
+                if (av == null) av = D.AbstractValue.scalar(weak) else bv = D.AbstractValue.scalar(weak);
+            }
+            if (kind == .reduction and !axesFor(av.?.meta.shape.rank, p.dim, &options)) return null;
+            if (schema.autocast != .none) {
+                options.precision = autocastDtype();
+                if (py.PyErr_Occurred() != null) return null;
+            }
+            if (options.backend == .meta) {
+                if (p.explain) return pyz.fail(py.PyExc_ValueError, "meta does not select kernels");
+                const inferred = D.infer(op, av.?, bv, options) catch |err| return failure(err);
+                return metaResult(inferred.result.meta);
+            }
+            if (lhs) options.lhs = T.header(p.left).storage.backing.location();
+            if (rhs) options.rhs = T.header(p.right).storage.backing.location();
+            if (out != null) options.dst = T.header(out).storage.backing.location();
+            var call = D.bind(op, av.?, bv, options, .{
+                .parents = .{ if (lhs) T.header(p.left).node else null, if (rhs) T.header(p.right).node else null },
+                .destination = if (out != null) T.header(out).node else null,
+            }) catch |err| return failure(err);
+            defer call.deinit();
             var bytes: [16]u8 = undefined;
             if (kind == .binary and (a == null or b == null)) {
                 const other = if (a == null) p.left else p.right;
-                const weak = scalar.infer(other) orelse return if (p.slot and mode == .functional) pyz.notImplemented() else pyz.fail(py.PyExc_TypeError, "expected a numeric scalar or Tensor");
-                const dtype = D.binaryType(op, (a orelse b.?).dtype, weak, 1) catch |err| return failure(err);
-                const sv = if (options.backend == .meta) View{ .data = &bytes, .dtype = dtype } else scalarView(&bytes, dtype, other) orelse return null;
+                const dtype = if (a == null) call.output.types.lhs else call.output.types.rhs.?;
+                const sv = scalarView(&bytes, dtype, other) orelse return null;
                 if (a == null) a = sv else b = sv;
             }
-            if (kind == .reduction and !axesFor(a.?, p.dim, &options)) return null;
-            const parents = [2]?*Node{ if (lhs != null) T.header(p.left).node else null, if (rhs != null) T.header(p.right).node else null };
-            for (parents) |parent| if (parent) |node| {
-                _ = node.retain();
-            };
-            defer for (parents) |parent| {
-                if (parent) |node| node.release();
-            };
-            const tracking = parents[0] != null or parents[1] != null;
-            if (out != null and (tracking or T.header(out).node != null)) return pyz.fail(py.PyExc_RuntimeError, "in-place and out= are disabled while tracking gradients");
-            var cast_a: Obj = null;
-            var cast_b: Obj = null;
-            defer if (cast_a != null) pyz.decref(cast_a);
-            defer if (cast_b != null) pyz.decref(cast_b);
-            if (op == .matmul and a.?.dtype == .float32 and b.?.dtype == .float32) {
-                if (autocastDtype()) |dtype| {
-                    if (options.backend == .meta) {
-                        a.?.dtype = dtype;
-                        b.?.dtype = dtype;
-                    } else {
-                        cast_a = T.convert(owner.*.ob_type, a.?, dtype);
-                        if (cast_a == null) return null;
-                        cast_b = T.convert(owner.*.ob_type, b.?, dtype);
-                        if (cast_b == null) return null;
-                        a = T.header(cast_a).view;
-                        b = T.header(cast_b).view;
-                    }
-                } else if (py.PyErr_Occurred() != null) return null;
-            }
-            const plan = D.Plan(op).init(a.?, b, options) catch |err| return failure(err);
-            if (options.backend == .meta) return metaResult(plan.meta);
-            if (kind == .reduction and (p.dim == null or p.dim == &py._Py_NoneStruct) and !options.keep and out == null and !tracking) {
-                const v = core.ReductionPlan.scalar(a.?, D.reductionId(op)) catch |err| return failure(err);
-                return switch (v) {
+            if (out != null and !T.checkWritable(out)) return null;
+            const plan = if (p.explain)
+                call.describe(op, a.?, b) catch |err| return failure(err)
+            else
+                call.prepare(op, &a.?, &b) catch |err| return failure(err);
+            if (kind == .reduction and !p.explain and (p.dim == null or p.dim == &py._Py_NoneStruct) and !options.keep and out == null and !call.recording.tracking()) {
+                const value = plan.scalar() catch |err| return failure(err);
+                return switch (value) {
                     inline else => |x| scalar.box(x),
                 };
             }
-            if (out != null) {
-                if (!T.checkWritable(out)) return null;
-                const dst = T.header(out).view;
-                const stage = plan.stage(dst) catch |err| return failure(err);
-                if (!stage) {
-                    plan.run(dst) catch |err| return failure(err);
-                    return T.retain(out);
-                }
+            var dst: View = undefined;
+            const staged = if (out != null) blk: {
+                dst = T.header(out).view();
+                break :blk plan.stage(dst) catch |err| return failure(err);
+            } else false;
+            if (out == null or staged) dst = plan.outputLayout();
+            if (p.explain) return diagnostic(op, &plan, dst, staged, call.output.types.accumulator);
+            const choice = plan.select(&dst) catch |err| return failure(err);
+            if (out != null and !staged) {
+                plan.execute(choice, &dst, null) catch |err| return failure(err);
+                return T.retain(out);
             }
             var cls: Obj = null;
             defer if (cls != null) pyz.decref(cls);
             const typ = if (owner != null) owner.*.ob_type else if (out != null) out.*.ob_type else blk: {
-                // Only a module-level reduction over an external buffer has no Tensor operand.
                 const mod = py.PyImport_AddModule("zigo._native");
                 if (mod == null) return null;
                 cls = py.PyObject_GetAttrString(mod, "Tensor");
@@ -198,10 +274,15 @@ pub fn Api(comptime T: type) type {
                 if (!T.isTensorType(cls)) return pyz.fail(py.PyExc_TypeError, "expected native Tensor type");
                 break :blk @as([*c]py.PyTypeObject, @ptrCast(cls));
             };
-            const result = T.allocateShape(typ, plan.meta.dims(), plan.meta.dtype);
+            const result = T.allocatePlanned(typ, &dst, plan.target.location);
             if (result == null) return null;
             const h = T.header(result);
-            plan.run(h.view) catch |err| {
+            const buffers: ?D.kernels.Resident = if (plan.target.resident()) .{
+                .a = T.buffer(p.left).?,
+                .b = if (rhs) T.buffer(p.right) else null,
+                .dst = T.buffer(result).?,
+            } else null;
+            plan.execute(choice, &dst, buffers) catch |err| {
                 pyz.decref(result);
                 return failure(err);
             };
@@ -209,13 +290,43 @@ pub fn Api(comptime T: type) type {
                 defer pyz.decref(result);
                 return T.copyInPlace(out, result);
             }
-            if (tracking) {
-                h.node = Node.record(op, a.?, b, h.view, parents, options.axes, options.keep) catch |err| {
-                    pyz.decref(result);
-                    return failure(err);
-                };
-            }
+            if (call.recording.tracking()) h.node = call.record(op, a.?, b, dst) catch |err| {
+                pyz.decref(result);
+                return failure(err);
+            };
             return result;
+        }
+
+        pub fn explain(_: Obj, args: Obj, kwargs: Obj) callconv(.c) Obj {
+            var p = Params{ .explain = true };
+            var name: [*c]const u8 = null;
+            const names = pyz.keywordNames(&.{ "operator", "input", "other", "dim", "keepdim", "out", "backend" });
+            if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "sO|O$OpOO:explain", &names, &name, &p.left, &p.right, &p.dim, &p.keep, &p.out, &p.key) == 0) return null;
+            const id = D.registry.lookup(std.mem.span(name)) orelse return pyz.fail(py.PyExc_ValueError, "unknown primitive");
+            const schema = D.registry.get(id);
+            if (schema.kind == .mutation or (p.right != null) != (schema.arity() == 2) or (schema.kind != .reduction and (p.keep != 0 or p.dim != null)))
+                return pyz.fail(py.PyExc_TypeError, "arguments do not match primitive signature");
+            return switch (id) {
+                inline else => |op| execute(op, p),
+            };
+        }
+
+        pub fn slots() []const py.PyType_Slot {
+            @setEvalBranchQuota(50000);
+            comptime var entries: []const py.PyType_Slot = &.{};
+            inline for (D.registry.operators) |op| {
+                const s = comptime D.registry.get(op);
+                if (s.slots.functional) |slot| {
+                    const id = @field(py, "Py_nb_" ++ @tagName(slot));
+                    const ptr = if (comptime s.arity() == 1) unary(op).? else binary(op, .functional).?;
+                    entries = entries ++ [_]py.PyType_Slot{.{ .slot = id, .pfunc = @ptrCast(@constCast(ptr)) }};
+                    if (s.slots.inplace) {
+                        const ip = @field(py, "Py_nb_inplace_" ++ @tagName(slot));
+                        entries = entries ++ [_]py.PyType_Slot{.{ .slot = ip, .pfunc = @ptrCast(@constCast(binary(op, .inplace).?)) }};
+                    }
+                }
+            }
+            return entries;
         }
 
         pub fn binary(comptime op: Op, comptime mode: D.Mode) py.binaryfunc {
@@ -303,5 +414,5 @@ fn autocastDtype() ?core.DType {
 }
 
 pub fn cudaAvailable(_: Obj, _: Obj) callconv(.c) Obj {
-    return py.PyBool_FromLong(@intFromBool(D.cuda.available()));
+    return py.PyBool_FromLong(@intFromBool(D.kernels.cudaAvailable()));
 }

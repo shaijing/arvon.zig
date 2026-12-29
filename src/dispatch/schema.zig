@@ -1,51 +1,56 @@
+//! The frontend contract. Slot names are semantic ids; only the CPython
+//! binding translates them to Python.h constants and C calling conventions.
 const Operator = @import("operator.zig").Operator;
 
 pub const Kind = enum { binary, unary, reduction, matmul, mutation };
 pub const Promotion = enum { standard, floating, preserve, magnitude, reduction };
-/// Local differential shared by forward, transposed and Taylor evaluation.
-/// The kind determines shape inference, execution and batch-axis handling.
 pub const Rule = enum { linear, bilinear, quotient, analytic, piecewise, square, unsupported };
+pub const Effects = enum { pure, write_lhs };
+pub const Alias = enum { fresh, must_alias, may_alias };
+pub const Autocast = enum { none, matmul_fp32_pair };
+pub const Slot = enum { add, subtract, multiply, true_divide, floor_divide, matrix_multiply, negative, absolute };
+pub const Slots = struct {
+    functional: ?Slot = null,
+    inplace: bool = false,
+};
+
 pub const Primitive = struct {
-    rule: Rule,
+    id: Operator,
     name: [:0]const u8,
     kind: Kind,
     promotion: Promotion,
+    rule: Rule,
     supports_inplace: bool,
     supports_out: bool,
+    effects: Effects = .pure,
+    alias: Alias = .fresh,
+    autocast: Autocast = .none,
+    slots: Slots = .{},
 
-    pub fn init(comptime op: Operator) Primitive {
-        const kind: Kind = switch (op) {
-            .add, .sub, .mul, .div, .floor_div => .binary,
-            .neg, .abs, .sqrt, .exp, .log => .unary,
-            .sum, .squares, .mean, .min, .max => .reduction,
-            .matmul => .matmul,
-            .fill, .copy => .mutation,
+    pub fn arity(self: Primitive) usize {
+        return switch (self.kind) {
+            .unary, .reduction => 1,
+            else => 2,
         };
+    }
+
+    pub fn define(comptime op: Operator, kind: Kind, promotion: Promotion, rule: Rule, slot: ?Slot) Primitive {
         return .{
+            .id = op,
+            .kind = kind,
             .name = switch (op) {
                 .floor_div => "floor_divide",
                 .squares => "sum_squares",
                 else => @tagName(op),
             },
-            .kind = kind,
-            .rule = switch (op) {
-                .add, .sub, .neg, .sum, .mean, .copy => .linear,
-                .mul, .matmul => .bilinear,
-                .div => .quotient,
-                .exp, .log, .sqrt => .analytic,
-                .abs, .min, .max => .piecewise,
-                .squares => .square,
-                .floor_div, .fill => .unsupported,
-            },
-            .promotion = switch (op) {
-                .div, .sqrt, .exp, .log => .floating,
-                .abs => .magnitude,
-                .neg, .fill, .copy => .preserve,
-                .sum, .mean, .squares, .max, .min => .reduction,
-                else => .standard,
-            },
+            .promotion = promotion,
+            .rule = rule,
             .supports_inplace = kind == .binary or kind == .mutation or kind == .unary,
             .supports_out = kind != .mutation,
+            .effects = if (kind == .mutation) .write_lhs else .pure,
+            .alias = if (kind == .mutation) .must_alias else .fresh,
+            .autocast = if (kind == .matmul) .matmul_fp32_pair else .none,
+            .slots = .{ .functional = slot, .inplace = slot != null and kind == .binary },
         };
     }
 };

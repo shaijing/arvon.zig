@@ -1,30 +1,31 @@
-//! Metadata only. Shape inference never dereferences a data pointer.
+//! Abstract values are independent of storage, stride, and writability.
 const std = @import("std");
-const core = @import("../root.zig");
-const DType = core.DType;
-const View = core.TensorView;
-const Mode = @import("operator.zig").Mode;
+const DType = @import("../dtype.zig").DType;
+pub const TensorMeta = @import("../core/shape.zig").TensorMeta;
+pub const AbstractValue = struct {
+    meta: TensorMeta,
+    weak_type: bool = false,
 
-pub const TensorMeta = struct {
-    dtype: DType,
-    ndim: usize,
-    shape: View.Axes = View.zeros,
+    pub fn init(dtype: DType, dims: []const isize) !AbstractValue {
+        return .{ .meta = try TensorMeta.init(dtype, dims) };
+    }
 
-    pub fn init(dtype: DType, shape: []const isize) !TensorMeta {
-        _ = View.count(shape, dtype.width()) orelse return error.Overflow;
-        var result = TensorMeta{ .dtype = dtype, .ndim = shape.len };
-        @memcpy(result.shape[0..shape.len], shape);
-        return result;
-    }
-    pub fn dims(self: *const TensorMeta) []const isize {
-        return self.shape[0..self.ndim];
-    }
-    pub fn validate(self: *const TensorMeta, dst: View, mode: Mode) !void {
-        if (!dst.writable or dst.hasInternalOverlap()) return error.ReadOnly;
-        if (!std.mem.eql(isize, self.dims(), dst.dims())) return error.IncompatibleShape;
-        if (dst.dtype == self.dtype) return;
-        if (mode != .inplace or (self.dtype.isComplex() and !dst.dtype.isComplex()) or
-            (self.dtype.isFloat() and !dst.dtype.isFloat() and !dst.dtype.isComplex()) or
-            dst.dtype == .boolean) return error.InvalidCast;
+    pub fn scalar(dtype: DType) AbstractValue {
+        return .{ .meta = .{ .dtype = dtype, .shape = .{} }, .weak_type = true };
     }
 };
+
+pub inline fn abstractify(value: anytype) AbstractValue {
+    return switch (@TypeOf(value)) {
+        AbstractValue => value,
+        TensorMeta => .{ .meta = value },
+        else => .{ .meta = value.meta() },
+    };
+}
+
+test "abstractification keeps strong zero-dimensional tensors distinct" {
+    const t = abstractify(try TensorMeta.init(.float64, &.{}));
+    const s = AbstractValue.scalar(.float64);
+    try std.testing.expect(t.meta.eql(&s.meta));
+    try std.testing.expect(!t.weak_type and s.weak_type);
+}

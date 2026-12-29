@@ -9,6 +9,7 @@
 python/zigo/       # Python 包和公开接口
 src/               # Zig 计算逻辑、CPython 适配和模块注册
 tests/             # Python 集成测试
+docs/op.md         # 算子声明、变换和后端注册设计
 ```
 
 Zig 单元测试与对应的 Zig 源码放在一起。`uv sync` 通过 setuptools
@@ -152,12 +153,12 @@ assert (-out).sum() == 20
 - `out` 必须是形状和 dtype 与推断结果一致、可写且内部无重叠的张量。
   支持非连续输出。输入和输出部分重叠时，必要的临时结果会在计算成功后写回。
   对全量归约传入零维 `out` 会返回该张量。
-- `backend="cpu"` 是默认值。`backend="meta"` 只推断形状和 dtype，
+- 默认根据输入的 Storage 选择设备。`backend="meta"` 只推断形状和 dtype，
   不执行数值计算，不能搭配 `out`，也不会检测除零等数据相关错误。
 - Linux 上可用 `zigo.cuda_available()` 检查 CUDA 运行时、cuBLAS 和 GPU。
   `zigo.matmul(x, y, backend="cuda")` 支持同类型的 float16、bfloat16、
   float32 和 float64 输入。每次调用将主机数据传至 GPU，计算完成后同步拷回。
-  其他算子使用 CPU，显式指定不支持的后端会报错。
+  如果两侧输入已在同一 CUDA 设备，`x @ y` 会直接使用显存并将结果留在该设备。
 - 一元和二元方法提供尾缀为 `_` 的原地版本。整数输入的 `sqrt`、`exp`、
   `log` 提升为 float64，复数的 `abs` 返回对应精度的实数。
 - CPU 二元内核对适用的同类型连续区间使用 SIMD，大数组会分段并行。
@@ -168,6 +169,42 @@ assert (-out).sum() == 20
 zig build -Doptimize=ReleaseFast
 ZIGO_NUM_THREADS=1 .venv/bin/python benchmarks/bench_dispatch.py
 ZIGO_NUM_THREADS=8 .venv/bin/python benchmarks/bench_dispatch.py
+```
+
+### 设备和执行计划
+
+`Tensor.device` 返回 `"cpu"`、`"cuda:0"` 或 `"metal:0"` 等位置。
+`.to(device)`、`.cpu()`、`.cuda(index)` 和 `.metal()` 执行同步传输。
+同设备默认返回原对象，可用 `copy=True` 请求独立副本。跨设备运算需要显式搬移数据。
+目前 CPU 覆盖全部 18 个原语。常驻 CUDA 支持同类型浮点矩阵乘法，Metal 使用默认设备上的
+MPS 执行 float32 矩阵乘法。设备张量支持视图和写入，求导和自动精度转换限于 CPU 张量。
+
+```python
+import zigo as z
+
+a = z.Tensor([[1, 2], [3, 4]], "float32")
+plan = z.explain("matmul", a, a, out=a)
+assert plan["kernel"] == "cpu.matmul" and plan["staged"]
+assert a[0, 0] == 1
+if z.cuda_available():
+    gpu = a.to("cuda:0")
+    result = gpu @ gpu
+    assert result.device == "cuda:0"
+    assert result.cpu().tolist() == [[7, 10], [15, 22]]
+```
+
+`explain` 只进行静态选择，返回候选拒绝原因、输出规格、累加类型、工作区大小和临时输出需求。
+实际执行时才检查设备运行库和分配资源。省略 `out` 或传入不同布局的目标都可能改变计划。
+仅做形状推导时可以传入无存储的抽象值。
+
+```python
+import zigo as z
+
+a = z.AbstractValue((4, 2, 3), "float32")
+b = z.AbstractValue((3, 5), "float32")
+op = z.primitives["matmul"]
+assert op.abstract_eval(a, b) == {"shape": (4, 2, 5), "dtype": "float32"}
+assert op.coverage["cpu"] == "full"
 ```
 
 ## 自动求导与混合精度
@@ -263,8 +300,32 @@ assert [t.item() for t in terms] == [12, 12, 6]
 - `batch` 的 Python 解释器将映射轴移到首位，在执行原生算子时调整广播、归约轴和
   向量乘法。函数只调用一次。输入轴可以是整数或逐参数序列，`None` 表示共享。
   支持负轴以及逐输出指定轴。可对 `batch(f)` 使用 JVP、VJP 和 Jet。
-  当前只支持单层 CPU 批量映射，不支持任意嵌套求导或按 Tensor 值进行 Python 分支。
-  需要高阶方向导数时使用 `jet`。
+  CPU 支持嵌套 `batch` 和基于加法、乘法、归约、矩阵乘法等基础原语的嵌套求导。
+  嵌套规则未覆盖的算子会报错。追踪期间不能按 Tensor 值执行 Python 分支。
+
+### 注册自定义原语
+
+`register_primitive` 接受带命名空间的名称、签名和抽象求值函数。第一版支持位置参数
+Tensor 和关键字属性，返回一个使用独立存储的 Tensor。内核按优先级从高到低筛选。
+`supports` 接收抽象值，候选一旦开始执行，异常就直接传给调用方。
+
+```python
+import zigo as z
+
+twice = z.register_primitive("demo::twice", z.CustomSchema(1, linear=True), lambda x: x)
+try:
+    z.register_kernel(twice, "cpu", lambda x: x * 2)
+    z.register_rule(twice, "jvp", lambda xs, ds: (twice(*xs), ds[0] * 2))
+    z.register_rule(twice, "transpose", lambda g, x: (g * 2,))
+    x = z.Tensor([2.0, 3.0])
+    assert z.jvp(twice, (x,), (x,))[1].tolist() == [4, 6]
+    assert z.vjp(twice, x)[1](x)[0].tolist() == [4, 6]
+finally:
+    z.unregister(twice)
+```
+
+可以直接变换已注册的原语。组合函数包含自定义原语时，在函数上添加 `@z.traceable`。
+`batch` 和 `jet` 需要分别注册对应规则。更多细节见[算子设计](docs/op.md)。
 
 ## 修改张量与写权限
 
@@ -418,8 +479,9 @@ assert a[0] == 3.0
 
 ### DLPack 与 PyTorch
 
-`Tensor.from_dlpack(source)` 接受多维 CPU 张量或只能消费一次的 DLPack
+`Tensor.from_dlpack(source)` 接受多维 CPU、CUDA 张量或只能消费一次的 DLPack
 胶囊。zigo 直接借用张量的内存，保留步长，最后一个视图销毁时释放借用。
+CUDA 导入和导出采用同步交接，Metal 暂未接入 DLPack。
 支持 BF16，无需经过 NumPy 或转换为 float32。PyTorch 和 NumPy 都是可选的。
 
 ```python
@@ -476,7 +538,8 @@ assert (z * z.conj()).real.tolist() == [5.0, 25.0]
 ## 存储与张量视图
 
 `Storage` 管理自有内存、借用的缓冲区或 DLPack 张量的生命周期。
-`TensorView` 记录元素类型、起始地址、形状、字节偏移和字节步长。每个张量有自己的视图，
+`TensorDesc` 保存元素类型、形状、字节偏移和步长。CPU 内核借用包含地址的 `TensorView`，
+设备内核另行接收不透明的缓冲区句柄。每个张量有自己的描述符，
 切片只创建新视图，并持有根张量的引用。多次切片仍直接引用同一个根张量。
 
 ```python
@@ -745,15 +808,16 @@ uv build
 - `src/dtype.zig` 定义类型、格式、类型提升及数值转换规则。
 - `src/buffer.zig` 负责缓冲区的获取与释放、格式和类型映射、步长处理及读写权限传递。
 - `src/scalar.zig` 处理 Python 标量与 Zig 数值之间的转换。
-- `src/core/storage.zig` 管理自有内存和外部资源的释放，`src/storage.zig` 适配 Python 缓冲区。
-- `src/dlpack.zig` 处理 CPU 张量与 DLPack 胶囊之间的导入和导出。
+- `src/core/device.zig` 和 `src/core/storage/` 管理设备资源，`src/storage.zig` 适配 Python 资源。
+- `src/dlpack.zig` 处理 CPU、CUDA 张量与 DLPack 胶囊之间的导入和导出。
 - `src/tensor_view.zig` 负责多维布局、广播、切片组合和元素寻址。
 - `src/dimensions.zig` 解析嵌套序列、维度参数和多维索引。
-- `src/tensor.zig` 定义原生张量类型、序列接口、视图权限和数值槽。
-- `src/bindings/dispatch.zig` 生成 Python 方法表并处理参数、结果分配和写回。
-- `src/dispatch/` 定义 Primitive、编译期注册表、元数据推断、执行计划、双向求导和 Taylor 递推。
-- `src/ops/` 负责类型提升、归约及矩阵乘法的形状推断和写入操作。
+- `src/tensor.zig` 定义原生张量类型、序列接口和视图权限。
+- `src/bindings/dispatch.zig` 生成 Python 方法表和数值槽，处理参数、结果分配和写回。
+- `src/dispatch/` 管理前后端注册表、类型提升、设备选择、执行计划和求导图。
+- `src/transforms/` 定义线性化、转置、批量和 Taylor 规则。
+- `src/ops/` 声明内置原语并完成抽象求值。
 - `src/core/iterator.zig` 合并可连续遍历的轴，为二元内核生成带步长的区间。
 - `src/kernels/cpu/` 实现 CPU 数值内核、SIMD 和并行分段。
-- `src/kernels/cuda/matmul.zig` 按需加载 CUDA 运行时和 cuBLAS。
+- `src/kernels/cuda/` 和 `src/kernels/metal/` 注册 cuBLAS 和 MPS 矩阵乘法实现。
 - `src/root.zig` 导出 Zig 核心接口并提供标量计算。

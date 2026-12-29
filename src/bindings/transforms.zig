@@ -15,7 +15,34 @@ pub fn primitives(_: Obj, _: Obj) callconv(.c) Obj {
     if (result == null) return null;
     inline for (registry.operators, 0..) |op, i| {
         const p = comptime registry.get(op);
-        const row = py.Py_BuildValue("(sss)", p.name.ptr, @tagName(p.kind).ptr, @tagName(p.rule).ptr);
+        const backends = comptime std.meta.tags(core.dispatch.Backend);
+        const support = py.PyTuple_New(backends.len);
+        if (support == null) {
+            pyz.decref(result);
+            return null;
+        }
+        defer pyz.decref(support);
+        inline for (backends, 0..) |backend, j| {
+            const coverage = comptime core.dispatch.kernels.coverage(op, backend);
+            const item = py.Py_BuildValue("(ss)", @tagName(backend).ptr, @tagName(coverage).ptr);
+            if (item == null or py.PyTuple_SetItem(support, j, item) != 0) {
+                pyz.decref(result);
+                return null;
+            }
+        }
+        const row = py.Py_BuildValue(
+            "(sssssssOOO)",
+            p.name.ptr,
+            @tagName(p.kind).ptr,
+            @tagName(p.rule).ptr,
+            @tagName(p.promotion).ptr,
+            @tagName(p.effects).ptr,
+            @tagName(p.alias).ptr,
+            @tagName(p.autocast).ptr,
+            if (p.supports_out) &py._Py_TrueStruct else &py._Py_FalseStruct,
+            if (p.supports_inplace) &py._Py_TrueStruct else &py._Py_FalseStruct,
+            support,
+        );
         if (row == null or py.PyTuple_SetItem(result, i, row) != 0) {
             pyz.decref(result);
             return null;
@@ -75,11 +102,14 @@ pub fn transform(_: Obj, args: Obj) callconv(.c) Obj {
     var pos: usize = 0;
     for (0..if (reverse) n else order) |i| {
         const ref = if (reverse) py.PyTuple_GetItem(inputs, @intCast(i)) else output;
-        const v = T.header(ref).view;
+        const v = T.header(ref).view();
         var src = core.TensorView.fromBytes(std.mem.sliceAsBytes(data[pos..][0..v.len()]), .float64);
         src.setContiguous(v.dims());
         pos += v.len();
-        const value = T.convert(ref.*.ob_type, src, v.dtype);
+        // The leaf keeps its pre-autocast dtype independently of any
+        // temporary views used by an interior matrix multiplication.
+        const dtype = if (reverse) leaves[i].dtype else root.dtype;
+        const value = T.convert(ref.*.ob_type, src, dtype);
         if (value == null or py.PyTuple_SetItem(result, @intCast(i), value) != 0) {
             pyz.decref(result);
             return null;

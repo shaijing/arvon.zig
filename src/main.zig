@@ -3,11 +3,17 @@ const tensor = @import("tensor.zig");
 const py = @import("py");
 const pyz = @import("python.zig");
 const binding = @import("bindings/dispatch.zig");
+const custom = @import("bindings/custom.zig");
 const memory = @import("bindings/memory.zig");
 const transforms = @import("bindings/transforms.zig");
 const core = @import("zigo");
 const ops = tensor.Ops.methods(true);
 const methods = ops[0..ops.len].* ++ [_]py.PyMethodDef{
+    pyz.unaryMethod("_normalize_aval", binding.normalizeAbstract, "Validate a logical shape and normalize dtype."),
+    pyz.noArgs("_new_registry", custom.create, "Create an isolated runtime operator registry."),
+    .{ .ml_name = "_check_custom_result", .ml_meth = custom.checkResult, .ml_flags = py.METH_VARARGS },
+    .{ .ml_name = "_custom", .ml_meth = custom.command, .ml_flags = py.METH_VARARGS },
+    pyz.keywords("explain", tensor.Ops.explain, 0, "Inspect operator and kernel selection without executing."),
     pyz.noArgs("_primitives", transforms.primitives, "Return the native primitive descriptors."),
     .{ .ml_name = "_transform", .ml_meth = transforms.transform, .ml_flags = py.METH_VARARGS },
     pyz.noArgs("cuda_available", binding.cudaAvailable, "Check availability of the optional CUDA matmul backend."),

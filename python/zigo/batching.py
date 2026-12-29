@@ -1,11 +1,11 @@
 """Batching interpreter. Only the tracer sees a hidden leading dimension."""
 
-from functools import partial, wraps
+from functools import wraps
 from math import prod
 from operator import index
 
 from ._native import Tensor
-from .transforms import primitives
+from .tracing import Tracer, at_level, is_tracer, require_rule, trace, validate_result
 
 
 def _axis(axis, rank):
@@ -31,9 +31,9 @@ def _dims(args):
     )
 
 
-def _align(x, rank):
+def _align(x, rank, frame):
     # Pad inside the hidden batch axis for normal right-aligned broadcasting.
-    if not isinstance(x, _Batch):
+    if not at_level(x, frame):
         return x
     data = x.data
     for _ in range(rank - x.ndim):
@@ -41,7 +41,7 @@ def _align(x, rank):
     return data
 
 
-def _contract(op, a, b):
+def _contract(op, a, b, frame):
     # Lift vectors to one-row / one-column matrices so the mapped dimension
     # never participates in a contraction, including vector-vector dot.
     if not a.ndim or not b.ndim:
@@ -52,7 +52,7 @@ def _contract(op, a, b):
     if right:
         b = b.unsqueeze(-1)
     rank = max(a.ndim, b.ndim)
-    result = op(_align(a, rank), _align(b, rank))
+    result = op(_align(a, rank, frame), _align(b, rank, frame))
     if left:
         result = result.squeeze(-2)
     if right:
@@ -60,34 +60,46 @@ def _contract(op, a, b):
     return result
 
 
-class _Batch:
-    __slots__ = ("data",)
+class _Batch(Tracer):
+    __slots__ = ()
 
-    def __init__(self, data):
-        self.data = data
+    def _wrap(self, result):
+        return _Batch(result, self.frame)
 
     @property
     def shape(self):
         return self.data.shape[1:]
 
-    @property
-    def ndim(self):
-        return self.data.ndim - 1
+    def _custom(self, primitive, args, params):
+        rule = require_rule(primitive, "batch")
+        expected = primitive.abstract_eval(*args, **params)
+        axes = tuple(0 if at_level(x, self.frame) else None for x in args)
+        values = tuple(
+            x.data if axis == 0 else x for x, axis in zip(args, axes, strict=True)
+        )
+        result, axis = rule(values, axes, **params)
+        if axis is None:
+            validate_result(expected, result)
+            return result
+        result = _move(result, _axis(axis, result.ndim), 0)
+        if result.shape[0] != self.data.shape[0]:
+            raise ValueError("batch rule returned an incompatible mapped dimension")
+        mapped = self._wrap(result)
+        validate_result(expected, mapped)
+        return mapped
 
-    @property
-    def dtype(self):
-        return self.data.dtype
-
-    def __zigo_batch__(self, name, a, b, dim, keep):
-        op = primitives[name]
+    def _process(self, op, args, params):
+        a = args[0]
         if op.kind == "unary":
             result = op(a.data)
         elif op.kind == "binary":
-            rank = max(getattr(a, "ndim", 0), getattr(b, "ndim", 0))
-            result = op(_align(a, rank), _align(b, rank))
+            rank = max(getattr(x, "ndim", 0) for x in args)
+            result = op(*(_align(x, rank, self.frame) for x in args))
         elif op.kind == "matmul":
-            result = _contract(op, a, b)
+            result = _contract(op, *args, self.frame)
         elif op.kind == "reduction":
+            dim = params["dim"]
+            keep = params["keepdim"]
             axes = (
                 dim
                 if isinstance(dim, (tuple, list))
@@ -104,19 +116,11 @@ class _Batch:
                 result = op(a.data, dim=axes, keepdim=bool(keep))
         else:
             raise TypeError("mutation cannot be batched")
-        return _Batch(result)
-
-    def __getattr__(self, name):
-        if name in primitives and primitives[name].kind != "mutation":
-            return partial(primitives[name].bind, self)
-        raise AttributeError(name)
-
-    def __bool__(self):
-        raise TypeError("a mapped Tensor cannot control Python branching")
+        return self._wrap(result)
 
     def __getitem__(self, key):
         key = key if isinstance(key, tuple) else (key,)
-        return _Batch(self.data[(slice(None), *key)])
+        return self._wrap(self.data[(slice(None), *key)])
 
     def reshape(self, *shape):
         shape = _dims(shape)
@@ -131,19 +135,21 @@ class _Batch:
                 )
             if prod(shape) != prod(self.shape):
                 raise ValueError("incompatible logical shape")
-        return _Batch(self.data.reshape(self.data.shape[0], *shape))
+        return self._wrap(self.data.reshape(self.data.shape[0], *shape))
 
     def expand(self, *shape):
         shape = _dims(shape)
-        return _Batch(_align(self, len(shape)).expand(self.data.shape[0], *shape))
+        return self._wrap(
+            _align(self, len(shape), self.frame).expand(self.data.shape[0], *shape)
+        )
 
     def transpose(self, dim0, dim1):
-        return _Batch(
+        return self._wrap(
             self.data.transpose(_axis(dim0, self.ndim) + 1, _axis(dim1, self.ndim) + 1)
         )
 
     def permute(self, *dims):
-        return _Batch(
+        return self._wrap(
             self.data.permute(0, *(_axis(i, self.ndim) + 1 for i in _dims(dims)))
         )
 
@@ -152,57 +158,18 @@ class _Batch:
         return self.permute(*reversed(range(self.ndim)))
 
     def unsqueeze(self, dim):
-        return _Batch(self.data.unsqueeze(1 + _axis(dim, self.ndim + 1)))
+        return self._wrap(self.data.unsqueeze(1 + _axis(dim, self.ndim + 1)))
 
     def squeeze(self, dim=None):
         if dim is not None:
-            return _Batch(self.data.squeeze(1 + _axis(dim, self.ndim)))
+            return self._wrap(self.data.squeeze(1 + _axis(dim, self.ndim)))
         return self.reshape(tuple(n for n in self.shape if n != 1))
 
     def astype(self, dtype):
-        return _Batch(self.data.astype(dtype))
+        return self._wrap(self.data.astype(dtype))
 
     def copy(self):
-        return _Batch(self.data.copy())
-
-    def __neg__(self):
-        return primitives["neg"](self)
-
-    def __abs__(self):
-        return primitives["abs"](self)
-
-    def __add__(self, x):
-        return primitives["add"](self, x)
-
-    def __sub__(self, x):
-        return primitives["sub"](self, x)
-
-    def __mul__(self, x):
-        return primitives["mul"](self, x)
-
-    def __truediv__(self, x):
-        return primitives["div"](self, x)
-
-    def __floordiv__(self, x):
-        return primitives["floor_divide"](self, x)
-
-    def __matmul__(self, x):
-        return primitives["matmul"](self, x)
-
-    __radd__ = __add__
-    __rmul__ = __mul__
-
-    def __rsub__(self, x):
-        return primitives["sub"](x, self)
-
-    def __rtruediv__(self, x):
-        return primitives["div"](x, self)
-
-    def __rfloordiv__(self, x):
-        return primitives["floor_divide"](x, self)
-
-    def __rmatmul__(self, x):
-        return primitives["matmul"](x, self)
+        return self._wrap(self.data.copy())
 
 
 def batch(fun, in_axes=0, out_axes=0):
@@ -210,6 +177,10 @@ def batch(fun, in_axes=0, out_axes=0):
 
     @wraps(fun)
     def mapped(*args):
+        with trace("batch") as frame:
+            return apply(frame, args)
+
+    def apply(frame, args):
         axes = in_axes if isinstance(in_axes, (tuple, list)) else (in_axes,) * len(args)
         size = None
         inputs = []
@@ -217,25 +188,25 @@ def batch(fun, in_axes=0, out_axes=0):
             if axis is None:
                 inputs.append(x)
                 continue
-            if not isinstance(x, Tensor):
+            if not isinstance(x, Tensor) and not is_tracer(x):
                 raise TypeError("mapped inputs must be Tensors")
             data = _move(x, _axis(axis, x.ndim), 0)
             if size is not None and data.shape[0] != size:
                 raise ValueError("mapped axes must have equal sizes")
             size = data.shape[0]
-            inputs.append(_Batch(data))
+            inputs.append(_Batch(data, frame))
         if size is None:
             raise ValueError("batch needs a mapped axis")
 
         def unwrap(y, axis):
-            if isinstance(y, _Batch):
+            if at_level(y, frame):
                 if axis is None:
                     raise ValueError("a mapped output needs an output axis")
                 data = y.data
             elif axis is None:
                 return y
             else:
-                if not isinstance(y, Tensor):
+                if not isinstance(y, Tensor) and not is_tracer(y):
                     y = Tensor(y)
                 data = y.unsqueeze(0).expand(size, *y.shape)
             return _move(data, 0, _axis(axis, data.ndim))

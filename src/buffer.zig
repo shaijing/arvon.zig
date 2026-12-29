@@ -103,7 +103,8 @@ pub const Buffer = struct {
     }
 
     /// The exporter owns the layout, including the shape and stride pointers.
-    pub fn exportView(obj: pyz.Object, tensor: *core.TensorView, view: [*c]py.Py_buffer, flags: c_int) c_int {
+    pub fn exportView(obj: pyz.Object, desc: *core.TensorDesc, origin: [*]const u8, writable: bool, view: [*c]py.Py_buffer, flags: c_int) c_int {
+        const tensor = desc.borrow(origin, writable);
         if (flags & py.PyBUF_FORMAT != 0 and tensor.dtype.format() == null) {
             py.PyErr_SetString(py.PyExc_BufferError, "no BF16 buffer format; use bf16_bits() or astype('float32')");
             return -1;
@@ -123,9 +124,9 @@ pub const Buffer = struct {
         if (flags & py.PyBUF_FORMAT != 0) view.*.format = @constCast(tensor.dtype.format().?.ptr);
         if (flags & py.PyBUF_ND != 0) {
             view.*.ndim = @intCast(tensor.ndim);
-            view.*.shape = if (tensor.ndim == 0) null else &tensor.shape;
+            view.*.shape = if (tensor.ndim == 0) null else &desc.meta.shape.axes;
         }
-        if (wants_strides and tensor.ndim != 0) view.*.strides = &tensor.strides;
+        if (wants_strides and tensor.ndim != 0) view.*.strides = &desc.layout.strides;
         return 0;
     }
 };

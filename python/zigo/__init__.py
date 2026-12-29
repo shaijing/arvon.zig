@@ -9,6 +9,7 @@ from ._native import (
     div,
     empty_cache,
     exp,
+    explain,
     floor_divide,
     log,
     matmul,
@@ -24,10 +25,24 @@ from ._native import (
     sum,
     sum_squares,
 )
+from .abstract import AbstractValue
 from .batching import batch, vmap
+from .custom import (
+    CustomPrimitive,
+    CustomSchema,
+    custom_primitives,
+    register_kernel,
+    register_primitive,
+    register_rule,
+    unregister,
+)
+from .tracing import traceable
 from .transforms import Primitive, jet, jvp, linear_transpose, primitives, trans, vjp
 
 __all__ = [
+    "AbstractValue",
+    "CustomPrimitive",
+    "CustomSchema",
     "Primitive",
     "Tensor",
     "abs",
@@ -35,9 +50,11 @@ __all__ = [
     "autocast",
     "batch",
     "cuda_available",
+    "custom_primitives",
     "div",
     "empty_cache",
     "exp",
+    "explain",
     "floor_divide",
     "jet",
     "jvp",
@@ -51,12 +68,17 @@ __all__ = [
     "mul",
     "neg",
     "primitives",
+    "register_kernel",
+    "register_primitive",
+    "register_rule",
     "reset_peak_memory_stats",
     "sqrt",
     "sub",
     "sum",
     "sum_squares",
+    "traceable",
     "trans",
+    "unregister",
     "vjp",
     "vmap",
 ]

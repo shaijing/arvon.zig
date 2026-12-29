@@ -1,0 +1,384 @@
+//! A closed, checked catalog of built-in implementations. Only the selected
+//! (operator, backend) bucket is consulted for a call, without mutation,
+//! callbacks through erased pointers or any runtime name lookup.
+const std = @import("std");
+const core = @import("../root.zig");
+const frontend = @import("registry.zig");
+const api = @import("kernel_api.zig");
+const cpu = @import("../kernels/cpu/registry.zig");
+const cuda = @import("../kernels/cuda/registry.zig");
+const metal = @import("../kernels/metal/registry.zig");
+const Operator = api.Operator;
+const Backend = api.Backend;
+const View = core.TensorView;
+const catalog = cpu.entries ++ cuda.entries ++ metal.entries;
+
+pub const cudaAvailable = cuda.available;
+pub const Resident = api.Resident;
+pub const Detail = api.Detail;
+pub const Coverage = api.Coverage;
+pub const Rejection = struct { name: [:0]const u8, reason: api.RejectReason };
+pub const Report = struct {
+    name: ?[:0]const u8 = null,
+    needs: api.Needs = .{},
+    fallback: bool = false,
+    rejected: [max_candidates]Rejection = undefined,
+    count: usize = 0,
+};
+
+pub fn coverage(op: Operator, backend: Backend) Coverage {
+    return switch (backend) {
+        .cpu => cpu.coverage(op),
+        .cuda => cuda.coverage(op),
+        .metal => metal.coverage(op),
+    };
+}
+
+pub fn supports(op: Operator, backend: Backend) bool {
+    return coverage(op, backend) != .missing;
+}
+
+// All rows, even ones never reached by a test, are checked against the
+// frontend. A backend must opt in to each known gap using an exhaustive
+// switch. An empty bucket cannot silently claim to implement a primitive.
+const max_candidates = blk: {
+    @setEvalBranchQuota(100_000);
+    var largest: usize = 0;
+    for (frontend.operators) |op| {
+        for (std.meta.tags(Backend)) |backend| {
+            const kernels = collect(catalog, op, backend);
+            if ((coverage(op, backend) == .missing) != (kernels.len == 0))
+                @compileError("kernel coverage mismatch: " ++ @tagName(op) ++ "/" ++ @tagName(backend));
+            largest = @max(largest, kernels.len);
+        }
+    }
+    break :blk largest;
+};
+
+comptime {
+    _ = max_candidates;
+}
+
+// A backend fallback is an explicitly declared final implementation. It
+// shares the typed kernel ABI and cannot restart selection or change the
+// backend. Even a high priority fallback runs after all direct candidates.
+fn isFallback(comptime K: type) bool {
+    return @hasDecl(K, "fallback") and K.fallback;
+}
+
+fn precedes(comptime K: type, comptime previous: type) bool {
+    if (isFallback(K) != isFallback(previous)) return !isFallback(K);
+    return K.priority > previous.priority;
+}
+
+fn collect(comptime entries: anytype, comptime op: Operator, comptime backend: Backend) []const type {
+    comptime {
+        var sorted: [entries.len]type = undefined;
+        var n: usize = 0;
+        for (entries) |K| {
+            if (K.op != op or K.backend != backend) continue;
+            if (K.name.len == 0) @compileError("empty kernel name");
+            if (@TypeOf(K.probe) != fn (*const api.Query(op)) api.Decision)
+                @compileError("wrong probe signature: " ++ K.name);
+            if (@TypeOf(K.run) != fn (*const api.Prepared(op, backend), *api.Workspace) api.KernelError!void)
+                @compileError("wrong run signature: " ++ K.name);
+            for (sorted[0..n]) |previous| {
+                if (std.mem.eql(u8, K.name, previous.name)) @compileError("duplicate kernel: " ++ K.name);
+                if (K.priority == previous.priority) @compileError("ambiguous priority: " ++ K.name);
+            }
+            var i = n;
+            while (i > 0 and precedes(K, sorted[i - 1])) : (i -= 1) sorted[i] = sorted[i - 1];
+            sorted[i] = K;
+            n += 1;
+        }
+        const result = sorted[0..n].*;
+        return &result;
+    }
+}
+
+pub fn Bucket(comptime op: Operator, comptime backend: Backend) type {
+    return CandidateSet(catalog, op, backend);
+}
+
+fn CandidateSet(comptime entries: anytype, comptime op: Operator, comptime backend: Backend) type {
+    const kernels = comptime collect(entries, op, backend);
+    return struct {
+        pub const Choice = struct {
+            pub const operator = op;
+            pub const target = backend;
+            index: usize,
+            needs: api.Needs,
+        };
+
+        pub inline fn select(q: *const api.Query(op), report: ?*Report) ?Choice {
+            if (report) |out| out.* = .{};
+            inline for (kernels, 0..) |K, i| {
+                const reason: api.RejectReason = switch (K.probe(q)) {
+                    .accept => |needs| blk: {
+                        if (needs.shared_bytes > q.workspace_limit) break :blk .workspace;
+                        if (report) |out| {
+                            out.name = K.name;
+                            out.needs = needs;
+                            out.fallback = isFallback(K);
+                        }
+                        return .{ .index = i, .needs = needs };
+                    },
+                    .reject => |reason| reason,
+                };
+                if (report) |out| {
+                    out.rejected[out.count] = .{ .name = K.name, .reason = reason };
+                    out.count += 1;
+                }
+            }
+            return null;
+        }
+
+        // The only place that dispatches a numeric kernel. Once execution
+        // starts, no alternate candidate may retry an operation.
+        pub fn execute(choice: Choice, args: *const api.Prepared(op, backend)) api.KernelError!void {
+            var ws = try api.Workspace.init(choice.needs);
+            defer ws.deinit();
+            inline for (kernels, 0..) |K, i| {
+                if (choice.index == i) return K.run(args, &ws);
+            }
+            unreachable;
+        }
+    };
+}
+
+pub fn explain(comptime op: Operator, backend: Backend, a: View, b: ?View, dst: View, detail: *const Detail(op), resident: bool) Report {
+    const q = api.Query(op).init(&a, if (b) |*rhs| rhs else null, &dst, detail, resident);
+    var result: Report = .{};
+    switch (backend) {
+        inline else => |target| _ = Bucket(op, target).select(&q, &result),
+    }
+    return result;
+}
+
+/// Retains only the typed candidate and its resource request. Query slices
+/// can be released immediately, before allocating a contiguous result.
+pub fn Selection(comptime op: Operator) type {
+    return union(Backend) {
+        cpu: Bucket(op, .cpu).Choice,
+        cuda: Bucket(op, .cuda).Choice,
+        metal: Bucket(op, .metal).Choice,
+    };
+}
+
+pub inline fn select(comptime op: Operator, backend: Backend, a: *const View, b: ?*const View, dst: *const View, detail: *const Detail(op), resident: bool) api.KernelError!Selection(op) {
+    if (comptime frontend.get(op).arity() == 2) if (b == null) return error.InvalidOperation;
+    const q = api.Query(op).init(a, b, dst, detail, resident);
+    switch (backend) {
+        inline else => |target| {
+            if (comptime !supports(op, target)) return error.UnsupportedBackend;
+            const choice = Bucket(op, target).select(&q, null) orelse return error.InvalidOperation;
+            return @unionInit(Selection(op), @tagName(target), choice);
+        },
+    }
+}
+
+pub inline fn execute(comptime op: Operator, selection: Selection(op), a: *const View, b: ?*const View, dst: *const View, detail: *const Detail(op), buffers: ?Resident) api.KernelError!void {
+    const kind = comptime frontend.get(op).kind;
+    const backend = std.meta.activeTag(selection);
+    if (!dst.writable) return error.InvalidOperation;
+    if (kind == .matmul or kind == .reduction) {
+        if (dst.dtype != detail.dtype or !std.mem.eql(isize, dst.dims(), detail.dims())) return error.InvalidOperation;
+    }
+    if (buffers) |buf| {
+        if (switch (backend) {
+            .cpu => true,
+            .cuda => buf.dst.location != .cuda,
+            .metal => buf.dst.location != .metal,
+        }) return error.DeviceMismatch;
+        if (!buf.a.location.eql(buf.dst.location)) return error.DeviceMismatch;
+        try buf.a.validate(a.*);
+        try buf.dst.validate(dst.*);
+        if (b) |rhs| {
+            const src = buf.b orelse return error.DeviceMismatch;
+            if (!src.location.eql(buf.dst.location)) return error.DeviceMismatch;
+            try src.validate(rhs.*);
+        }
+    }
+    switch (selection) {
+        inline else => |choice, target| {
+            if (comptime !supports(op, target)) return error.UnsupportedBackend;
+            return Bucket(op, target).execute(choice, &.{
+                .a = a,
+                .b = b,
+                .detail = detail,
+                .output = if (kind == .reduction) .{ .tensor = dst } else dst,
+                .buffers = if (target == .cpu) {} else buffers,
+            });
+        },
+    }
+}
+
+pub fn run(comptime op: Operator, backend: Backend, a: View, b: ?View, dst: View, detail: *const Detail(op), buffers: ?Resident) api.KernelError!void {
+    const rhs = if (b) |*input| input else null;
+    const choice = try select(op, backend, &a, rhs, &dst, detail, buffers != null);
+    try execute(op, choice, &a, rhs, &dst, detail, buffers);
+}
+
+// Scalar reductions preserve the wide accumulator of the public Python
+// API while still selecting the same registered reduction implementation.
+pub fn scalar(comptime op: Operator, backend: Backend, a: View, detail: *const Detail(op)) api.KernelError!core.Result {
+    if (backend != .cpu) return error.UnsupportedBackend;
+    if (detail.outer.ndim != 0 or detail.inner.len() != a.len()) return error.InvalidOperation;
+    const q = api.Query(op).init(&a, null, null, detail, false);
+    const B = Bucket(op, .cpu);
+    const choice = B.select(&q, null) orelse return error.InvalidOperation;
+    var value: core.Result = undefined;
+    try B.execute(choice, &.{ .a = &a, .b = null, .detail = detail, .output = .{ .scalar = &value }, .buffers = {} });
+    return value;
+}
+
+test "coverage is per frontend operator and backend" {
+    for (frontend.operators) |op| {
+        try std.testing.expectEqual(Coverage.full, coverage(op, .cpu));
+        try std.testing.expectEqual(op == .matmul, supports(op, .cuda));
+        try std.testing.expectEqual(op == .matmul, supports(op, .metal));
+    }
+    try std.testing.expect(Bucket(.matmul, .cpu).Choice != Bucket(.matmul, .cuda).Choice);
+    try std.testing.expect(Bucket(.add, .cpu).Choice != Bucket(.sub, .cpu).Choice);
+}
+
+test "selection is metadata-only, residence-aware and explains rejected candidates" {
+    const a = View.fromBytes(std.mem.sliceAsBytes(&[_]f32{ 1, 2 }), .float32).slice(1, 2, -1);
+    const plan = try core.MatmulPlan.init(a, a);
+    var dst = View.fromBytes(std.mem.sliceAsBytes(&[_]f32{0}), .float32);
+    dst.setContiguous(&.{});
+    const host = explain(.matmul, .cuda, a, a, dst, &plan, false);
+    try std.testing.expectEqualStrings("cuda.cublas.staged", host.name.?);
+    try std.testing.expect(host.fallback);
+    try std.testing.expectEqual(api.RejectReason.placement, host.rejected[0].reason);
+    try std.testing.expectEqual(8, host.needs.shared_bytes);
+    const gpu = explain(.matmul, .cuda, a, a, dst, &plan, true);
+    try std.testing.expectEqualStrings("cuda.cublas.resident", gpu.name.?);
+    try std.testing.expect(!gpu.fallback);
+    try std.testing.expectEqual(0, gpu.needs.shared_bytes);
+    const b = View.init(&.{ 1, 2 });
+    const mixed = explain(.matmul, .cuda, a, b, dst, &plan, true);
+    try std.testing.expectEqual(null, mixed.name);
+    try std.testing.expectEqual(api.RejectReason.dtype, mixed.rejected[0].reason);
+}
+
+test "a rejected probe can fall back, a kernel error is final" {
+    const Preferred = struct {
+        pub const op = Operator.add;
+        pub const backend = Backend.cpu;
+        pub const name = "fast";
+        pub const priority = 100;
+
+        pub fn probe(_: *const api.Query(op)) api.Decision {
+            return .{ .accept = .{ .shared_bytes = 64 } };
+        }
+
+        pub fn run(args: *const api.Prepared(op, backend), ws: *api.Workspace) api.KernelError!void {
+            std.debug.assert(ws.shared.len == 64);
+            args.output.mutableBytesAt(0)[0] = 42;
+            return error.InvalidOperation;
+        }
+    };
+    const Fallback = struct {
+        pub const op = Operator.add;
+        pub const backend = Backend.cpu;
+        pub const name = "generic";
+        pub const fallback = true;
+        pub const priority = 200;
+
+        pub fn probe(_: *const api.Query(op)) api.Decision {
+            return .{ .accept = .{} };
+        }
+
+        pub fn run(args: *const api.Prepared(op, backend), _: *api.Workspace) api.KernelError!void {
+            args.output.mutableBytesAt(0)[0] = 7;
+        }
+    };
+    const B = CandidateSet(.{ Fallback, Preferred }, .add, .cpu);
+    var data = [_]u8{0};
+    var v = View.fromBytes(&data, .uint8);
+    v.writable = true;
+    const detail = {};
+    const args = api.Prepared(.add, .cpu){ .a = &v, .b = &v, .output = &v, .detail = &detail, .buffers = {} };
+    var q = api.Query(.add).init(&v, &v, &v, &detail, false);
+    var report: Report = .{};
+    const choice = B.select(&q, &report).?;
+    try std.testing.expectEqualStrings("fast", report.name.?);
+    try std.testing.expectError(error.InvalidOperation, B.execute(choice, &args));
+    try std.testing.expectEqual(42, data[0]);
+    q.workspace_limit = 32;
+    const fallback = B.select(&q, &report).?;
+    try std.testing.expectEqualStrings("generic", report.name.?);
+    try std.testing.expectEqual(api.RejectReason.workspace, report.rejected[0].reason);
+    try B.execute(fallback, &args);
+    try std.testing.expectEqual(7, data[0]);
+}
+
+test "resident accelerator matmul covers strided input and empty contraction" {
+    const devices = @import("../core/device.zig");
+    const is_macos = @import("builtin").os.tag == .macos;
+    if (!is_macos and !cudaAvailable()) return error.SkipZigTest;
+    const dev = devices.Device{ .location = if (is_macos) .{ .metal = 0 } else .{ .cuda = 0 } };
+    const backend: Backend = if (is_macos) .metal else .cuda;
+    const scope = dev.enter() catch return error.SkipZigTest;
+    defer scope.exit();
+
+    const input = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const vector = [_]f32{ 0, 7, 8, 9 };
+    var host = View.fromBytes(std.mem.sliceAsBytes(&input), .float32);
+    host.setContiguous(&.{ 2, 3 });
+    var rhs = View.fromBytes(std.mem.sliceAsBytes(&vector), .float32);
+    host.writable = true;
+    rhs.writable = true;
+    var values = [_]f32{ 0, 0 };
+    var dst = View.fromBytes(std.mem.sliceAsBytes(&values), .float32);
+    dst.writable = true;
+    var lhs_store = try dev.allocate(host.nbytes());
+    defer lhs_store.deinit(core.memory.allocator);
+    var rhs_store = try dev.allocate(rhs.nbytes());
+    defer rhs_store.deinit(core.memory.allocator);
+    var output_store = try dev.allocate(dst.nbytes());
+    defer output_store.deinit(core.memory.allocator);
+    const buffers = Resident{ .a = lhs_store.buffer().?, .b = rhs_store.buffer().?, .dst = output_store.buffer().? };
+    try dev.copy(buffers.a, host, try devices.Buffer.host(host), host);
+    try dev.copy(buffers.b.?, rhs, try devices.Buffer.host(rhs), rhs);
+    var a = host.slice(1, 2, -1);
+    var b = rhs.slice(1, 3, 1);
+    var out = dst;
+    a.data = (&[_]u8{}).ptr;
+    b.data = (&[_]u8{}).ptr;
+    out.data = (&[_]u8{}).ptr;
+    const plan = try core.MatmulPlan.init(a, b);
+    try run(.matmul, backend, a, b, out, &plan, buffers);
+    try dev.copy(try devices.Buffer.host(dst), dst, buffers.dst, out);
+    try std.testing.expectEqualSlices(f32, &.{ 122, 50 }, &values);
+    var wrong = buffers;
+    wrong.a.location = .cpu;
+    try std.testing.expectError(error.DeviceMismatch, run(.matmul, backend, a, b, out, &plan, wrong));
+    a.setContiguous(&.{ 2, 0 });
+    b.setContiguous(&.{0});
+    const empty = try core.MatmulPlan.init(a, b);
+    try run(.matmul, backend, a, b, out, &empty, buffers);
+    try dev.copy(try devices.Buffer.host(dst), dst, buffers.dst, out);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 0 }, &values);
+}
+
+test "unsupported accelerator calls never choose CPU or touch the destination" {
+    const a = View.init(&.{ 2, 3 });
+    var value = [_]i64{42};
+    var dst = View.init(&value);
+    dst.setContiguous(&.{});
+    dst.writable = true;
+    const detail = try core.MatmulPlan.init(a, a);
+    for ([_]Backend{ .cuda, .metal }) |target| {
+        const absent = explain(.add, target, a, a, dst, &{}, false);
+        try std.testing.expectEqual(null, absent.name);
+        try std.testing.expectEqual(0, absent.count);
+        try std.testing.expectError(error.UnsupportedBackend, run(.add, target, a, a, dst, &{}, null));
+        const unsupported = explain(.matmul, target, a, a, dst, &detail, true);
+        try std.testing.expectEqual(null, unsupported.name);
+        try std.testing.expectEqual(api.RejectReason.dtype, unsupported.rejected[0].reason);
+        try std.testing.expectError(error.InvalidOperation, run(.matmul, target, a, a, dst, &detail, null));
+        try std.testing.expectEqual(42, value[0]);
+    }
+}

@@ -1,11 +1,40 @@
-//! Non-owning strided layout. Metadata is inline so buffer exports can
-//! borrow stable addresses for shape and strides for the owner's lifetime.
+//! TensorDesc lives in the owning header. TensorView is a temporary,
+//! non-owning projection with inline metadata for kernel iteration.
 const std = @import("std");
 const DType = @import("dtype.zig").DType;
+const Shape = @import("core/shape.zig").Shape;
+const TensorMeta = @import("core/shape.zig").TensorMeta;
+
+pub const StridedLayout = extern struct {
+    strides: Shape.Axes = Shape.zeros,
+    offset: isize = 0,
+
+    pub fn contiguous(shape: []const isize, strides: []const isize, width: usize, fortran: bool) bool {
+        if (std.mem.indexOfScalar(isize, shape, 0) != null) return true;
+        var expected: isize = @intCast(width);
+        for (0..shape.len) |k| {
+            const i = if (fortran) k else shape.len - 1 - k;
+            if (shape[i] > 1 and strides[i] != expected) return false;
+            expected *= shape[i];
+        }
+        return true;
+    }
+};
+
+/// Pointer-free description, including byte strides and relative offset.
+pub const TensorDesc = extern struct {
+    meta: TensorMeta,
+    layout: StridedLayout,
+
+    pub fn borrow(self: *const TensorDesc, origin: [*]const u8, writable: bool) TensorView {
+        return .{ .data = origin, .dtype = self.meta.dtype, .ndim = self.meta.shape.rank, .shape = self.meta.shape.axes, .strides = self.layout.strides, .offset = self.layout.offset, .writable = writable };
+    }
+};
+
 pub const TensorView = extern struct {
-    pub const max_rank = 32;
-    pub const Axes = [max_rank]isize;
-    pub const zeros: Axes = @splat(0);
+    pub const max_rank = Shape.max_rank;
+    pub const Axes = Shape.Axes;
+    pub const zeros = Shape.zeros;
 
     data: [*]const u8,
     dtype: DType,
@@ -19,17 +48,14 @@ pub const TensorView = extern struct {
         return self.shape[0..self.ndim];
     }
 
-    pub fn count(shape: []const isize, width: usize) ?usize {
-        if (shape.len > max_rank) return null;
-        var n: usize = 1;
-        var empty = false;
-        for (shape) |d| {
-            if (d < 0) return null;
-            if (d == 0) empty = true;
-            n = std.math.mul(usize, n, @intCast(@max(d, 1))) catch return null;
-            if (n > std.math.maxInt(isize) / width) return null;
-        }
-        return if (empty) 0 else n;
+    pub const count = Shape.count;
+
+    pub fn meta(self: *const TensorView) TensorMeta {
+        return .{ .dtype = self.dtype, .shape = .{ .rank = self.ndim, .axes = self.shape } };
+    }
+
+    pub fn descriptor(self: *const TensorView) TensorDesc {
+        return .{ .meta = self.meta(), .layout = .{ .strides = self.strides, .offset = self.offset } };
     }
 
     pub fn setContiguous(self: *TensorView, shape: []const isize) void {
@@ -69,14 +95,7 @@ pub const TensorView = extern struct {
     }
 
     pub fn contiguousOrder(self: *const TensorView, fortran: bool) bool {
-        if (self.len() == 0) return true;
-        var expected: isize = @intCast(self.dtype.width());
-        for (0..self.ndim) |k| {
-            const i = if (fortran) k else self.ndim - 1 - k;
-            if (self.shape[i] > 1 and self.strides[i] != expected) return false;
-            expected *= self.shape[i];
-        }
-        return true;
+        return StridedLayout.contiguous(self.dims(), self.strides[0..self.ndim], self.dtype.width(), fortran);
     }
 
     pub fn hasNegativeStride(self: *const TensorView) bool {
@@ -241,16 +260,9 @@ pub const TensorView = extern struct {
     }
 
     pub fn broadcast(a: *TensorView, b: *TensorView) bool {
-        var shape: Axes = undefined;
-        const rank = @max(a.ndim, b.ndim);
-        for (0..rank) |i| {
-            const x = if (i < a.ndim) a.shape[a.ndim - 1 - i] else 1;
-            const y = if (i < b.ndim) b.shape[b.ndim - 1 - i] else 1;
-            if (x != y and x != 1 and y != 1) return false;
-            shape[rank - 1 - i] = if (x == 1) y else x;
-        }
-        a.* = a.broadcastTo(shape[0..rank]) orelse return false;
-        b.* = b.broadcastTo(shape[0..rank]) orelse return false;
+        const shape = Shape.broadcast(a.dims(), b.dims()) catch return false;
+        a.* = a.broadcastTo(shape.dims()) orelse return false;
+        b.* = b.broadcastTo(shape.dims()) orelse return false;
         return true;
     }
 

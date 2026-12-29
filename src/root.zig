@@ -4,6 +4,13 @@ pub const isComplex = @import("complex.zig").isComplex;
 pub const BFloat16 = @import("dtype.zig").BFloat16;
 pub const DType = @import("dtype.zig").DType;
 pub const cast = @import("dtype.zig").cast;
+pub const device = @import("core/device.zig");
+pub const DeviceLocation = device.DeviceLocation;
+pub const Device = device.Device;
+pub const Shape = @import("core/shape.zig").Shape;
+pub const TensorMeta = @import("core/shape.zig").TensorMeta;
+pub const StridedLayout = @import("tensor_view.zig").StridedLayout;
+pub const TensorDesc = @import("tensor_view.zig").TensorDesc;
 pub const TensorView = @import("tensor_view.zig").TensorView;
 
 fn wideSum(values: []align(1) const i64) i128 {
@@ -203,6 +210,16 @@ pub const mutation = @import("ops/mutation.zig");
 test {
     _ = dispatch;
     _ = dispatch.registry;
+    _ = @import("ops/infer.zig");
+    _ = dispatch.kernels;
+    _ = dispatch.meta;
+    _ = dispatch.context;
+    _ = dispatch.placement;
+    _ = dispatch.promotion;
+    _ = dispatch.autocast;
+    _ = dispatch.custom;
+    _ = device;
+    _ = @import("core/shape.zig");
     _ = @import("core/iterator.zig");
     _ = @import("kernels/cpu/binary.zig");
     _ = @import("kernels/cuda/matmul.zig");

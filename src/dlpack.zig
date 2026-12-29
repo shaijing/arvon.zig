@@ -1,4 +1,4 @@
-//! CPU subset of the DLPack 1.0 ABI, including legacy capsules.
+//! CPU and CUDA subset of the DLPack 1.0 ABI, including legacy capsules.
 const std = @import("std");
 const py = @import("py");
 const pyz = @import("python.zig");
@@ -103,7 +103,7 @@ fn Export(comptime T: type) type {
             pyz.decref(owner);
         }
 
-        fn create(owner: Object, view: core.TensorView, copied: bool) Object {
+        fn create(owner: Object, view: core.TensorView, copied: bool, buf: ?core.device.Buffer) Object {
             const box = allocator.create(@This()) catch return py.PyErr_NoMemory();
             py.Py_IncRef(owner);
             box.owner = owner;
@@ -114,8 +114,8 @@ fn Export(comptime T: type) type {
             box.managed.manager_ctx = box;
             box.managed.deleter = destroy;
             box.managed.dl_tensor = .{
-                .data = if (view.len() == 0) null else @constCast(view.first()),
-                .device = .{ .kind = 1, .id = 0 },
+                .data = if (view.len() == 0) null else if (buf) |gpu| @ptrFromInt(@intFromPtr(gpu.handle) + @as(usize, @intCast(view.offset))) else @constCast(view.first()),
+                .device = if (buf) |gpu| .{ .kind = 2, .id = @intCast(gpu.location.cuda) } else .{ .kind = 1, .id = 0 },
                 .ndim = @intCast(view.ndim),
                 .dtype = DataType.encode(view.dtype),
                 .shape = &box.shape,
@@ -133,8 +133,17 @@ fn Export(comptime T: type) type {
     };
 }
 
-pub fn device(_: Object, _: Object) callconv(.c) Object {
-    return py.Py_BuildValue("(ii)", @as(c_int, 1), @as(c_int, 0));
+fn code(loc: core.DeviceLocation) [2]c_int {
+    return switch (loc) {
+        .cpu => .{ 1, 0 },
+        .cuda => |id| .{ 2, @intCast(id) },
+        .metal => |id| .{ 8, @intCast(id) },
+    };
+}
+
+pub fn device(loc: core.DeviceLocation) Object {
+    const d = code(loc);
+    return py.Py_BuildValue("(ii)", d[0], d[1]);
 }
 
 fn pair(obj: Object) ?[2]c_int {
@@ -152,7 +161,7 @@ pub const Request = struct {
     versioned: bool,
     copy: bool,
 
-    pub fn parse(args: Object, kwargs: Object, view: *const core.TensorView) ?Request {
+    pub fn parse(args: Object, kwargs: Object, view: *const core.TensorView, loc: core.DeviceLocation) ?Request {
         const names = pyz.keywordNames(&.{ "stream", "max_version", "dl_device", "copy" });
         const none = &py._Py_NoneStruct;
         var stream: Object = none;
@@ -160,8 +169,13 @@ pub const Request = struct {
         var target: Object = none;
         var copy: Object = none;
         if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "|O$OOO:__dlpack__", &names, &stream, &version, &target, &copy) == 0) return null;
-        if (stream != none or (target != none and !std.meta.eql(pair(target) orelse return null, [2]c_int{ 1, 0 }))) {
-            return failure(Request, "only CPU device (1, 0) with stream=None is supported");
+        if (loc == .metal) return failure(Request, "Metal DLPack is unavailable");
+        if (target != none and !std.meta.eql(pair(target) orelse return null, code(loc))) return failure(Request, "DLPack transfer requires an explicit to(device) first");
+        if (stream != none) {
+            if (loc == .cpu) return failure(Request, "CPU DLPack requires stream=None");
+            const stream_id = py.PyLong_AsLongLong(stream);
+            if (py.PyErr_Occurred() != null) return null;
+            if (stream_id == 0 or stream_id < -1) return failure(Request, "invalid CUDA stream");
         }
         if (copy != none and copy.*.ob_type != &py.PyBool_Type) {
             _ = pyz.fail(py.PyExc_TypeError, "copy must be True, False or None");
@@ -180,9 +194,16 @@ pub const Request = struct {
         return .{ .versioned = versioned, .copy = want_copy };
     }
 
-    pub fn pack(self: Request, obj: Object, view: core.TensorView) Object {
-        if (self.versioned) return Export(Versioned).create(obj, view, self.copy);
-        return Export(Legacy).create(obj, view, self.copy);
+    pub fn pack(self: Request, obj: Object, view: core.TensorView, buf: ?core.device.Buffer) Object {
+        if (buf) |gpu| {
+            gpu.validate(view) catch return pyz.fail(py.PyExc_BufferError, "invalid CUDA DLPack view");
+            // This synchronous producer finishes all pending work before the
+            // consumer accesses its storage on any requested stream.
+            const dev = core.Device{ .location = gpu.location };
+            dev.synchronize() catch return pyz.fail(py.PyExc_RuntimeError, "CUDA synchronization failed");
+        }
+        if (self.versioned) return Export(Versioned).create(obj, view, self.copy, buf);
+        return Export(Legacy).create(obj, view, self.copy, buf);
     }
 };
 
@@ -224,6 +245,7 @@ fn requestCapsule(source: Object) Object {
 pub const Import = struct {
     managed: Managed,
     view: core.TensorView,
+    buffer: ?core.device.Buffer,
 };
 
 pub fn consume(source: Object) ?Import {
@@ -238,7 +260,8 @@ pub fn consume(source: Object) ?Import {
             break :blk ptr.dl_tensor;
         },
     };
-    if (tensor.device.kind != 1 or tensor.device.id != 0) return failure(Import, "expected a CPU tensor");
+    const is_cuda = tensor.device.kind == 2 and tensor.device.id >= 0;
+    if (!is_cuda and (tensor.device.kind != 1 or tensor.device.id != 0)) return failure(Import, "expected a CPU or CUDA tensor");
     if (tensor.ndim < 0 or tensor.ndim > core.TensorView.max_rank or (tensor.ndim > 0 and tensor.shape == null))
         return failure(Import, "invalid DLPack rank or shape");
     const dtype = tensor.dtype.decode() orelse return failure(Import, "unsupported DLPack dtype");
@@ -250,9 +273,22 @@ pub fn consume(source: Object) ?Import {
         if (tensor.strides != null) strides[i] = std.math.cast(isize, @as(i128, tensor.strides[i]) * dtype.width()) orelse return failure(Import, "invalid DLPack stride");
     }
     const first = if (tensor.data == null) 0 else @as(i128, @intFromPtr(tensor.data)) + tensor.byte_offset;
-    const view = core.TensorView.external(dtype, first, shape[0..rank], if (tensor.strides == null) &.{} else strides[0..rank]) orelse
+    var view = core.TensorView.external(dtype, first, shape[0..rank], if (tensor.strides == null) &.{} else strides[0..rank]) orelse
         return failure(Import, "invalid DLPack layout");
+    var buffer: ?core.device.Buffer = null;
+    if (is_cuda) {
+        const dev = core.Device{ .location = .{ .cuda = @intCast(tensor.device.id) } };
+        // Requesting legacy capsules with no stream is also supported.
+        // Synchronize the producer before borrowing through the runtime.
+        dev.synchronize() catch return failure(Import, "CUDA device or producer stream unavailable");
+        buffer = .{
+            .location = dev.location,
+            .handle = @ptrCast(@constCast(view.data)),
+            .size = core.device.Buffer.span(view) catch return failure(Import, "invalid CUDA memory range"),
+        };
+        view.data = (&[_]u8{}).ptr;
+    }
     const used = if (managed == .legacy) "used_dltensor" else "used_dltensor_versioned";
     if (py.PyCapsule_SetName(capsule, used) != 0) return null;
-    return .{ .managed = managed, .view = view };
+    return .{ .managed = managed, .view = view, .buffer = buffer };
 }
