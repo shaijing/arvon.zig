@@ -1,8 +1,8 @@
 //! Cache sizes are hints only. Keep a conservative fallback for machines
-//! without Linux sysfs, and publish both sizes in a single atomic word.
+//! without Linux sysfs, and publish all three sizes in a single atomic word.
 const std = @import("std");
 const builtin = @import("builtin");
-const Cache = packed struct(u32) { l1_kib: u16 = 32, l2_kib: u16 = 512 };
+const Cache = packed struct(u32) { l1_kib: u8 = 32, l2_kib: u16 = 512, l3_mib: u8 = 0 };
 var cached = std.atomic.Value(u32).init(0);
 
 fn read(comptime path: [:0]const u8, bytes: []u8) []const u8 {
@@ -26,9 +26,10 @@ fn detect() Cache {
             const level = std.fmt.parseInt(u8, read(base ++ "level", &buf), 10) catch 0;
             const size = read(base ++ "size", &buf);
             if (std.mem.endsWith(u8, size, "K")) {
-                const kib = std.fmt.parseInt(u16, size[0 .. size.len - 1], 10) catch 0;
-                if (level == 1 and kib > 0) result.l1_kib = kib;
-                if (level == 2 and kib > 0) result.l2_kib = kib;
+                const kib = std.fmt.parseInt(u32, size[0 .. size.len - 1], 10) catch 0;
+                if (level == 1 and kib > 0) result.l1_kib = @intCast(@min(255, kib));
+                if (level == 2 and kib > 0) result.l2_kib = @intCast(@min(65535, kib));
+                if (level == 3) result.l3_mib = @intCast(@min(255, kib / 1024));
             }
         }
     }
@@ -57,13 +58,34 @@ fn choose(cache: Cache, row_bytes: usize, scalar_bytes: usize) Blocks {
     return .{ .mc = std.math.clamp(rows / mr * mr, 48, max_mc), .kc = kc };
 }
 
-pub fn blocks(row_bytes: usize, scalar_bytes: usize) Blocks {
+fn current() Cache {
     var raw = cached.load(.monotonic);
     if (raw == 0) {
         raw = @bitCast(detect());
         cached.store(raw, .monotonic);
     }
-    return choose(@bitCast(raw), row_bytes, scalar_bytes);
+    return @bitCast(raw);
+}
+
+pub fn blocks(row_bytes: usize, scalar_bytes: usize) Blocks {
+    return choose(current(), row_bytes, scalar_bytes);
+}
+
+pub fn columnBlock(b: Blocks, nr: usize, scalar_bytes: usize, workers: usize) usize {
+    return columns(current(), b, nr, scalar_bytes, workers);
+}
+
+fn columns(cache: Cache, b: Blocks, nr: usize, scalar_bytes: usize, workers: usize) usize {
+    // Retain C across depth passes in the half of L2 left by A. Budget
+    // half the shared L3 for concurrent A, B and C working sets, counting
+    // replicated reads conservatively even when threads share B.
+    var n = @as(usize, cache.l2_kib) * 512 / (b.mc * scalar_bytes);
+    if (cache.l3_mib != 0) {
+        const elements = (@as(usize, cache.l3_mib) << 19) / (workers * scalar_bytes);
+        n = @min(n, (elements -| b.mc * b.kc) / (b.mc + b.kc));
+    }
+    // Keep a few panels per pass and avoid skinny tails on common sizes.
+    return nr * std.math.floorPowerOfTwo(usize, @max(4, n / nr));
 }
 
 test "cache budgets scale with panel width and element size" {
@@ -73,4 +95,14 @@ test "cache budgets scale with panel width and element size" {
     try std.testing.expectEqual(Blocks{ .mc = 384, .kc = 256 }, choose(large, 64, 4));
     try std.testing.expectEqual(@as(usize, 128), choose(.{}, 128, 4).kc);
     try std.testing.expect(choose(.{}, 64, 8).mc < choose(.{}, 64, 4).mc);
+}
+
+test "column blocks fit local C and adapt to the shared cache budget" {
+    const cache = Cache{ .l1_kib = 48, .l2_kib = 3072, .l3_mib = 36 };
+    const b = choose(cache, 64, 4);
+    try std.testing.expectEqual(1024, columns(cache, b, 16, 4, 1));
+    try std.testing.expectEqual(512, columns(cache, b, 16, 4, 8));
+    try std.testing.expectEqual(256, columns(cache, b, 8, 8, 8));
+    try std.testing.expectEqual(1024, columns(.{ .l2_kib = 3072 }, b, 16, 4, 8));
+    try std.testing.expectEqual(64, columns(.{ .l3_mib = 1 }, b, 16, 4, 32));
 }

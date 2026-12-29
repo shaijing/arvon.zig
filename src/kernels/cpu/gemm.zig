@@ -1,6 +1,8 @@
 //! CPU GEMM. Each worker owns complete output tiles, including the entire
 //! reduction over K. No shared partial sums or cross-thread reductions.
 const std = @import("std");
+const small = @import("small.zig");
+const tune = @import("tune.zig");
 const avx2 = @import("avx2.zig");
 const isa = @import("isa.zig");
 const builtin = @import("builtin");
@@ -32,24 +34,44 @@ pub fn run(comptime T: type, plan: *const Plan, out: [*]align(1) T) bool {
     // each column panel. Row tasks can then reuse it across the whole block.
     const transpose_a = isa.has_avx2 and plan.row_step == @sizeOf(T) and
         plan.left_step != @sizeOf(T) and plan.rows >= lanes and plan.inner >= lanes;
-    var schedule = Schedule.init(plan.left.len(), plan.rows, plan.cols, plan.inner, K.nr, low or transpose_a);
+    const dense = small.eligible(T, plan);
+    const batches = plan.left.len();
+    var direct = dense and @max(plan.rows, plan.cols, plan.inner) <= @as(usize, if (T == f64) 128 else 192);
+    var schedule = Schedule.init(batches, plan.rows, plan.cols, plan.inner, K.nr, low or transpose_a, direct);
+    const trial = if (dense) tune.begin(plan, schedule.workers, direct) else tune.Trial{};
+    if (trial.choice == .opposite_axis) schedule = schedule.alternate(batches, plan.rows, plan.cols, K.nr);
+    if (trial.choice == .pack_rhs) direct = false;
+    if (!low and direct and schedule.workers == 1) {
+        for (0..batches) |batch| small.run(T, plan, out, batch, 0, 0, plan.rows, plan.cols);
+        trial.finish();
+        return true;
+    }
     const blocks = cache.blocks(K.nr * @sizeOf(Acc), @sizeOf(Acc));
     const mc = @min(if (low) blocks.halfRows() else blocks.mc, plan.rows);
-    const nc = if (low) @min(256, plan.cols) else plan.cols;
-    const kc = @min(blocks.kc, plan.inner);
+    const nc = if (low)
+        @min(256, plan.cols)
+    else if (transpose_a or direct)
+        plan.cols
+    else
+        @min(plan.cols, cache.columnBlock(blocks, K.nr, @sizeOf(Acc), schedule.workers));
+    const kc = if (trial.choice == .shorter_depth) @max(32, @min(blocks.kc, plan.inner) / 64 * 32) else @min(blocks.kc, plan.inner);
     const elements = if (low) mc * (kc + nc) else if (transpose_a) mc * kc else 0;
     // Keep workers on separate cache lines even for odd matrix dimensions.
     const scratch_len = std.mem.alignForward(usize, elements, 64 / @sizeOf(Acc));
     var submission: parallel.Submission = if (schedule.workers > 1 or scratch_len > 0) .begin() else .{};
     defer submission.end();
-    if (submission.pid == null) schedule.workers = 1;
+    const contended = schedule.workers > 1 and submission.pid == null;
+    if (contended) schedule.workers = 1;
     const count = schedule.workers;
     // Reserve all slices before writing output so failure still permits a
     // scalar fallback. The shared B area is optional and repacked each call.
     const scratch = submission.buffers().per_worker.reserve(Acc, count * scratch_len) catch return false;
-    const shared = Shared(T, K).prepare(&submission, plan, schedule, mc);
+    const prefetch = trial.choice == .prefetch;
+    const shared = if (direct) null else Shared(T, K).prepare(&submission, plan, schedule, mc, prefetch);
     const job = Job(T, K){
         .shared = shared,
+        .direct = direct,
+        .prefetch = prefetch,
         .transpose_a = transpose_a,
         .plan = plan,
         .out = out,
@@ -61,6 +83,7 @@ pub fn run(comptime T: type, plan: *const Plan, out: [*]align(1) T) bool {
         .scratch_len = scratch_len,
     };
     submission.dynamic(schedule.units, count, &job, Job(T, K).execute) catch unreachable;
+    if (!contended) trial.finish();
     return true;
 }
 
@@ -75,6 +98,8 @@ fn Job(comptime T: type, comptime K: type) type {
         kc: usize,
         schedule: Schedule,
         transpose_a: bool,
+        direct: bool,
+        prefetch: bool,
         shared: ?Shared(T, K),
         scratch: []Acc,
         scratch_len: usize,
@@ -82,12 +107,13 @@ fn Job(comptime T: type, comptime K: type) type {
         fn execute(raw: *const anyopaque, worker: usize, first: usize, stop: usize) parallel.Error!void {
             const self: *const @This() = @ptrCast(@alignCast(raw));
             const p = self.plan;
-            var unit = first;
+            var unit = first * self.schedule.batch_grain;
+            const end_unit = @min(stop *| self.schedule.batch_grain, p.left.len() * self.schedule.stripes);
             const scratch = self.scratch[worker * self.scratch_len ..][0..self.scratch_len];
-            while (unit < stop) {
+            while (unit < end_unit) {
                 const batch = unit / self.schedule.stripes;
                 const offset = unit % self.schedule.stripes;
-                const take = @min(stop - unit, self.schedule.stripes - offset);
+                const take = @min(end_unit - unit, self.schedule.stripes - offset);
                 const start = offset * self.schedule.grain;
                 const end = (offset + take) * self.schedule.grain;
                 const row_end = if (self.schedule.by_col) p.rows else @min(end, p.rows);
@@ -113,6 +139,7 @@ fn Job(comptime T: type, comptime K: type) type {
             scratch: []Acc,
         ) void {
             const p = self.plan;
+            if (!low and self.direct) return small.run(T, p, self.out, batch, row, col, m, n);
             const a = p.left.position(batch) + @as(isize, @intCast(row)) * p.row_step;
             const b = p.right.position(batch) + @as(isize, @intCast(col)) * p.col_step;
             const dst = self.out + (batch * p.rows + row) * p.cols + col;
@@ -140,7 +167,7 @@ fn Job(comptime T: type, comptime K: type) type {
                     const offset = b + @as(isize, @intCast(depth)) * p.right_step + @as(isize, @intCast(j)) * p.col_step;
                     var panel: [max_kc * K.nr]Acc align(64) = undefined;
                     const rhs = if (self.shared) |*buf| buf.at(batch, col + j, depth) else blk: {
-                        K.pack(T, &panel, p.right.data, offset, p.right_step, p.col_step, size, width);
+                        K.pack(T, &panel, p.right.data, offset, p.right_step, p.col_step, size, width, self.prefetch);
                         break :blk &panel;
                     };
                     K.update(mat, if (pack_a) 0 else base, rhs, c + j, m, depth != 0, size, width);
@@ -166,9 +193,20 @@ fn Kernel(comptime T: type, comptime lanes: usize, comptime bf16: bool) type {
             }
         }
 
-        pub fn pack(comptime Input: type, dst: [*]T, src: [*]const u8, offset: isize, rs: isize, cs: isize, size: usize, width: usize) void {
+        pub fn pack(comptime Input: type, dst: [*]T, src: [*]const u8, offset: isize, rs: isize, cs: isize, size: usize, width: usize, prefetch: bool) void {
             if (isa.has_avx2 and rs == @sizeOf(Input) and cs != @sizeOf(Input) and size >= lanes and width >= lanes)
                 return avx2.pack(Input, T, dst, nr, size, width, src, offset, cs);
+            // A large row stride defeats sequential hardware prefetch.
+            // Hint only valid future rows of a full, contiguous B panel.
+            if (prefetch and Input == T and cs == @sizeOf(T) and width == nr and rs >= 1024 and size >= 64) {
+                const ahead = 8;
+                for (0..size) |k| {
+                    const row = src + @as(usize, @intCast(offset + @as(isize, @intCast(k)) * rs));
+                    if (k + ahead < size) @prefetch(row + ahead * @as(usize, @intCast(rs)), .{ .locality = 1 });
+                    @memcpy(dst[k * nr ..][0..nr], @as(*align(1) const [nr]T, @ptrCast(row)));
+                }
+                return;
+            }
             for (0..size) |k| {
                 const base = offset + @as(isize, @intCast(k)) * rs;
                 const row = dst[k * nr ..][0..nr];
@@ -314,7 +352,7 @@ test "shared right panels are padded, batch-specific and bounded" {
     const left = scalar.broadcastTo(&.{ 2, 96, 3 }).?;
     const plan = try Plan.init(left, right);
     const schedule = Schedule{ .workers = 4, .by_col = false, .grain = 24, .stripes = 4, .units = 8 };
-    const shared = Packed.prepare(&submission, &plan, schedule, 96) orelse return error.TestUnexpectedResult;
+    const shared = Packed.prepare(&submission, &plan, schedule, 96, false) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(f32, 48), shared.at(0, 16, 0)[0]);
     try std.testing.expectEqual(@as(f32, 99), shared.at(1, 16, 0)[0]);
     try std.testing.expectEqual(@as(f32, 101), shared.at(1, 16, 0)[2 * K.nr]);
@@ -322,10 +360,10 @@ test "shared right panels are padded, batch-specific and bounded" {
 
     values[0] = 123;
     const repeated = try Plan.init(left, right.select(0, 0));
-    const reused = Packed.prepare(&submission, &repeated, schedule, 96) orelse return error.TestUnexpectedResult;
+    const reused = Packed.prepare(&submission, &repeated, schedule, 96, false) orelse return error.TestUnexpectedResult;
     try std.testing.expect(reused.data.ptr == shared.data.ptr);
     try std.testing.expectEqual(@as(f32, 123), reused.at(0, 0, 0)[0]);
     try std.testing.expect(reused.at(0, 0, 0) == reused.at(1, 0, 0));
     const big = try Plan.init(scalar.broadcastTo(&.{ 2, 96, 4096 }).?, scalar.broadcastTo(&.{ 4096, 1024 }).?);
-    try std.testing.expect(Packed.prepare(&submission, &big, schedule, 96) == null);
+    try std.testing.expect(Packed.prepare(&submission, &big, schedule, 96, false) == null);
 }

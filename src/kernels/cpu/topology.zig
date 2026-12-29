@@ -1,5 +1,5 @@
 //! Linux CPU preferences for the persistent worker pool. Keep the caller's
-//! affinity intact and give performance workers distinct cores on hybrid CPUs.
+//! affinity intact and give workers distinct physical cores when possible.
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
@@ -41,7 +41,7 @@ pub const Layout = struct {
 
     fn placement(self: *const Layout, worker: usize) Mask {
         if (worker == 0) return self.allowed;
-        if (worker >= self.fast or self.fast == self.physical) return self.target(worker).*;
+        if (worker >= self.fast) return self.target(worker).*;
         // Reserve the submitting CPU. When it moves, only the worker that
         // would otherwise land on that CPU needs the spare core.
         var cpus = self.performance.iterator(.{});
@@ -90,7 +90,7 @@ pub fn current() *const Layout {
         cached = .{ .count = count, .physical = count, .fast = count };
     } else if (affinity()) |allowed| {
         if (!cached.allowed.eql(allowed)) cached = detect(allowed);
-        if (cached.fast < cached.physical) {
+        if (cached.fast > 1) {
             var cpu: usize = 0;
             cached.caller = if (linux.getcpu(&cpu, null) == 0) cpu else Mask.bit_length;
         }
@@ -229,4 +229,16 @@ test "worker affinity is scoped to the available CPUs without changing the calle
     thread.join();
     try std.testing.expect(after.count() > 0 and after.subsetOf(original));
     try std.testing.expect(original.eql(affinity().?));
+}
+
+test "a homogeneous CPU set also assigns distinct cores to workers" {
+    const allowed = parseList("1,3,6,8");
+    var layout = Layout.init(allowed, allowed, allowed);
+    layout.caller = 6;
+    try std.testing.expect(layout.placement(1).eql(parseList("3")));
+    try std.testing.expect(layout.placement(2).eql(parseList("1")));
+    try std.testing.expect(layout.placement(3).eql(parseList("8")));
+    layout.caller = 3;
+    try std.testing.expect(layout.placement(1).eql(parseList("1")));
+    try std.testing.expect(layout.placement(2).eql(parseList("6")));
 }

@@ -163,3 +163,42 @@ class GemmTests(unittest.TestCase):
             for x, y in ((a, b.copy()), (a.copy(), b), (a, b)):
                 with self.subTest(dtype=dtype, strides=(x.strides, y.strides)):
                     self.assertEqual((x @ y).tolist(), expected.tolist())
+
+    def test_grouped_batches_and_tuning_candidates(self):
+        try:
+            import numpy as np
+        except ModuleNotFoundError:
+            self.skipTest("NumPy unavailable")
+        rng = np.random.default_rng(113)
+        # Cover a partial final group, independent batches, a broadcast
+        # operand, direct and packed tiles, and non-aligned depth splits.
+        for dtype, batch, m, k, n in (
+            ("float32", 1025, 16, 16, 16),
+            ("float32", 8, 64, 64, 64),
+            ("float64", 2, 63, 64, 64),
+            ("float32", 1, 127, 131, 128),
+            ("float32", 1, 65, 263, 256),
+        ):
+            with self.subTest(dtype=dtype, batch=batch, shape=(m, k, n)):
+                a = rng.integers(-3, 4, size=(batch, m, k)).astype(dtype)[::-1]
+                b = rng.integers(-3, 4, size=(k, n)).astype(dtype)
+                expected = a @ b
+                left, right = Tensor.from_buffer(a), Tensor.from_buffer(b)
+                result = np.empty_like(expected)
+                out = Tensor.from_buffer(result)
+                for threads, tune in ((1, "0"), (8, "1")):
+                    with patch.dict(
+                        os.environ,
+                        {
+                            "ZIGO_NUM_THREADS": str(threads),
+                            "ZIGO_GEMM_AUTOTUNE": tune,
+                        },
+                    ):
+                        # Reuse the same pointers while changing the data on
+                        # every call, including all timed candidates.
+                        for _ in range(14 if tune == "1" else 1):
+                            b *= -1
+                            expected *= -1
+                            result.fill(np.nan)
+                            zigo.matmul(left, right, out=out)
+                            np.testing.assert_array_equal(result, expected)
