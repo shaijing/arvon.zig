@@ -116,3 +116,24 @@ class GemmTests(unittest.TestCase):
                 with patch.dict(os.environ, ZIGO_NUM_THREADS="4"):
                     actual = a @ b
                 self.assertEqual(actual.tolist(), expected.tolist())
+
+    def test_shared_right_panels(self):
+        # Exercise multiple depth blocks, padded columns, full broadcast
+        # and a partial batch broadcast in which the right matrices differ.
+        k, n, m = 259, 35, 133
+        for dtype in ("float32", "float16", "bfloat16", "float64"):
+            x = Tensor([i % 5 - 2 for i in range(m * k)], dtype).reshape(m, k)
+            a = x.expand(3, 2, m, k)
+            right = Tensor([i % 7 - 3 for i in range(2 * n * k)], dtype).reshape(
+                2, n, k
+            )
+            for b in (right[0].T[::-1], right.transpose(-1, -2)):
+                with self.subTest(dtype=dtype, shape=b.shape):
+                    with patch.dict(os.environ, ZIGO_NUM_THREADS="1"):
+                        reference = a @ b
+                    with patch.dict(os.environ, ZIGO_NUM_THREADS="4"):
+                        out = a @ b
+                        self.assertEqual(out.tolist(), reference.tolist())
+                        b.fill_(0)
+                        self.assertIs(zigo.matmul(a, b, out=out), out)
+                        self.assertEqual(out.abs().max(), 0)

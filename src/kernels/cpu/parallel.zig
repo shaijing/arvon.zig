@@ -1,10 +1,12 @@
 //! Synchronous partitions for large CPU loops. Workers receive raw Zig
-//! arguments only. All joins precede error propagation and return to Python.
+//! arguments only. Each submission completes before errors propagate back to Python.
 const std = @import("std");
 const builtin = @import("builtin");
-pub const Error = error{ Overflow, DivisionByZero, InvalidOperation };
-pub const Work = *const fn (context: *const anyopaque, worker: usize, start: usize, end: usize) Error!void;
-const max_threads = 32;
+const pool = @import("pool.zig");
+pub const Error = pool.Error;
+pub const Work = pool.Work;
+pub const shutdown = pool.shutdown;
+const max_threads = pool.max_threads;
 const grain = 128 * 1024;
 
 /// ZIGO_NUM_THREADS caps the number of participating threads including
@@ -23,47 +25,25 @@ pub fn workerCount(work: usize, per_worker: usize) usize {
         }
     }
     if (cap == 1) return 1;
-    return @max(1, @min(cap, work / per_worker, std.Thread.getCpuCount() catch 1));
+    return @max(1, @min(cap, work / per_worker, @import("topology.zig").cpuCount()));
 }
-
-const Task = struct {
-    run: Work,
-    context: *const anyopaque,
-    worker: usize,
-    start: usize,
-    end: usize,
-    failure: ?Error = null,
-    thread: ?std.Thread = null,
-
-    fn execute(self: *Task) void {
-        self.run(self.context, self.worker, self.start, self.end) catch |err| {
-            self.failure = err;
-        };
-    }
-};
 
 pub fn forRange(n: usize, context: *const anyopaque, run: Work) Error!void {
     return partition(n, threadCount(n), context, run);
 }
 
 pub fn partition(n: usize, count: usize, context: *const anyopaque, run: Work) Error!void {
-    std.debug.assert(count > 0 and count <= max_threads and (count == 1 or count <= n));
-    if (builtin.single_threaded or count == 1) return run(context, 0, 0, n);
-    var tasks: [max_threads]Task = undefined;
-    const span = n / count;
-    var start: usize = 0;
-    for (tasks[0..count], 0..) |*task, i| {
-        const end = start + span + @as(usize, @intFromBool(i < n % count));
-        task.* = .{ .context = context, .run = run, .worker = i, .start = start, .end = end };
-        start = end;
-        if (i + 1 < count) task.thread = std.Thread.spawn(.{}, Task.execute, .{task}) catch null;
-        if (task.thread == null) task.execute();
-    }
-    for (tasks[0..count]) |*task| if (task.thread) |thread| thread.join();
-    for (tasks[0..count]) |task| if (task.failure) |err| return err;
+    return pool.dispatch(n, count, context, run, false);
+}
+
+/// Distribute indivisible units among per-worker queues, with stealing.
+/// A single-threaded submission processes the entire interval at once.
+pub fn dynamic(n: usize, count: usize, context: *const anyopaque, run: Work) Error!void {
+    return pool.dispatch(n, count, context, run, true);
 }
 
 test "worker slices cover the tail and join even on failure" {
+    defer shutdown();
     const Probe = struct {
         var visits: [grain * 2 + 3]u8 = @splat(0);
         fn run(_: *const anyopaque, _: usize, start: usize, end: usize) Error!void {
@@ -73,4 +53,40 @@ test "worker slices cover the tail and join even on failure" {
     };
     try std.testing.expectError(error.Overflow, forRange(Probe.visits.len, &Probe.visits, Probe.run));
     for (Probe.visits) |v| try std.testing.expectEqual(1, v);
+}
+
+test "recursive submissions remain synchronous and independent" {
+    defer shutdown();
+    const Probe = struct {
+        var visited: [5][17]bool = undefined;
+        fn nested(raw: *const anyopaque, _: usize, start: usize, end: usize) Error!void {
+            const row: *[17]bool = @ptrCast(@constCast(raw));
+            @memset(row[start..end], true);
+        }
+        fn outer(_: *const anyopaque, _: usize, start: usize, end: usize) Error!void {
+            for (visited[start..end]) |*row| {
+                @memset(row, false);
+                try dynamic(row.len, 3, row, nested);
+            }
+        }
+    };
+    try partition(Probe.visited.len, 4, &Probe.visited, Probe.outer);
+    for (Probe.visited) |row| try std.testing.expect(std.mem.allEqual(bool, &row, true));
+}
+
+test "worker count changes and errors never skip or duplicate dynamic units" {
+    defer shutdown();
+    const Probe = struct {
+        var visits: [97]std.atomic.Value(u32) = undefined;
+        fn check(_: *const anyopaque, _: usize, start: usize, end: usize) Error!void {
+            for (visits[start..end]) |*v| _ = v.fetchAdd(1, .monotonic);
+            if (start == 0) return error.DivisionByZero;
+        }
+    };
+    for (0..128) |i| {
+        for (&Probe.visits) |*v| v.* = .init(0);
+        try std.testing.expectError(error.DivisionByZero, dynamic(Probe.visits.len, i % 4 + 1, &Probe.visits, Probe.check));
+        for (&Probe.visits) |*v| try std.testing.expectEqual(1, v.load(.monotonic));
+        if (i == 63) shutdown();
+    }
 }

@@ -1,10 +1,11 @@
 //! Half-precision GEMM boundaries. The inner kernel and all partial sums
 //! use f32. BF16 rounds ties to even and preserves NaNs on narrowing.
 const std = @import("std");
+const isa = @import("isa.zig");
 const BF16 = @import("../../bfloat16.zig").BFloat16;
 
 pub fn widen(comptime T: type, dst: []f32, src: [*]const u8, offset: isize, stride: isize) void {
-    const lanes = comptime std.simd.suggestVectorLength(f32) orelse 1;
+    const lanes = comptime isa.vectorLength(f32) orelse 1;
     const V = @Vector(lanes, f32);
     const U = @Vector(lanes, u32);
     var i: usize = 0;
@@ -28,12 +29,16 @@ pub fn widen(comptime T: type, dst: []f32, src: [*]const u8, offset: isize, stri
 }
 
 pub fn narrow(comptime T: type, dst: [*]align(1) T, src: []const f32) void {
-    const lanes = comptime std.simd.suggestVectorLength(f32) orelse 1;
+    const lanes = comptime isa.vectorLength(f32) orelse 1;
     const U = @Vector(lanes, u32);
     var i: usize = 0;
     while (i + lanes <= src.len) : (i += lanes) {
         const x: @Vector(lanes, f32) = src[i..][0..lanes].*;
-        const bits: @Vector(lanes, u16) = if (T == f16) @bitCast(@as(@Vector(lanes, f16), @floatCast(x))) else blk: {
+        const bits: @Vector(lanes, u16) = if (T == f16)
+            @bitCast(@as(@Vector(lanes, f16), @floatCast(x)))
+        else if (comptime isa.has_bf16)
+            isa.narrowBf16(x)
+        else blk: {
             const raw: U = @bitCast(x);
             const hi = raw >> @splat(16);
             const rounded = (raw +% @as(U, @splat(0x7fff)) +% (hi & @as(U, @splat(1)))) >> @splat(16);

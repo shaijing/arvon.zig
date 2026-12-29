@@ -194,6 +194,7 @@ pub fn meanView(view: TensorView) f64 {
 }
 
 pub const dispatch = @import("dispatch/dispatcher.zig");
+pub const shutdownThreadPool = @import("kernels/cpu/parallel.zig").shutdown;
 pub const TensorIterator = @import("core/iterator.zig").TensorIterator;
 pub const ReductionPlan = @import("ops/reduction.zig").Plan;
 pub const MatmulPlan = @import("ops/matmul.zig").Plan;
