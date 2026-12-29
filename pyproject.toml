@@ -25,5 +25,4 @@ cache-keys = [
   { file = "MANIFEST.in" },
   { file = "build.zig*" },
   { file = "src/*.zig" },
-  { file = "csrc/*.c" },
 ]

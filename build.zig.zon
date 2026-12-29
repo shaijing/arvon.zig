@@ -72,7 +72,6 @@
         "build.zig",
         "build.zig.zon",
         "src",
-        "csrc",
         "python",
         "tests",
         // For example...

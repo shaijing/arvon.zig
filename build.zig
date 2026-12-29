@@ -39,8 +39,6 @@ pub fn build(b: *std.Build) void {
     const root = lib.root_module;
     root.addImport("zigo", mod);
     root.addImport("py", py.createModule());
-    root.addIncludePath(.{ .cwd_relative = include });
-    root.addCSourceFile(.{ .file = b.path("csrc/module.c") });
     // CPython resolves the Python C API symbols when it loads the extension.
     lib.linker_allow_shlib_undefined = true;
     const install = b.addInstallFile(lib.getEmittedBin(), filename);

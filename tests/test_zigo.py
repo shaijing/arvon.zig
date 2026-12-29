@@ -8,6 +8,8 @@ class ExtensionTests(unittest.TestCase):
     def test_native(self):
         self.assertIsInstance(zigo._native.__loader__, ExtensionFileLoader)
         self.assertIs(zigo.add, zigo._native.add)
+        self.assertEqual(zigo.add.__module__, "zigo._native")
+        self.assertEqual(zigo.add.__doc__, "Add two signed 64-bit integers.")
 
     def test_add(self):
         self.assertEqual(zigo.add(40, 2), 42)

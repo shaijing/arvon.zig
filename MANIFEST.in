@@ -1,2 +1,2 @@
 include build.zig build.zig.zon
-include src/*.zig csrc/*.c tests/*.py
+include src/*.zig tests/*.py

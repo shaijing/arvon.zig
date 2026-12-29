@@ -7,8 +7,7 @@
 
 ```text
 python/zigo/       # Python 包和公开接口
-src/               # Zig 计算逻辑和 Python 参数转换
-csrc/              # CPython 模块注册
+src/               # Zig 计算逻辑、CPython 适配和模块注册
 tests/             # Python 集成测试
 ```
 
@@ -26,14 +25,14 @@ uv sync
 zig build test
 ```
 
-修改 Zig 或 C 源码后，运行 `uv run python tests/test_zigo.py` 验证更新。
+修改 Zig 源码后，运行 `uv run python tests/test_zigo.py` 验证更新。
 单独使用 Zig 构建时，可运行 `zig build` 直接更新 `python/zigo/` 中的扩展，
 再启动新的 Python 进程。默认使用 `.venv/bin/python`，也可以用
 `zig build -Dpython=/path/to/python` 指定解释器。
 
 ## 打包与安装
 
-setuptools 根据 `MANIFEST.in` 将 Zig 和 C 源码打入源码包，再通过 `setup.py` 调用 Zig 构建原生 wheel。
+setuptools 根据 `MANIFEST.in` 将 Zig 源码打入源码包，再通过 `setup.py` 调用 Zig 构建原生 wheel。
 
 ```sh
 uv build
@@ -49,6 +48,6 @@ uv build
 参数或结果越界会抛出 OverflowError，参数类型或数量错误会抛出 TypeError。
 
 - `build.zig` 从 sysconfig 读取头文件路径和扩展后缀，用 translate-c 导入 Python.h。
-- `csrc/module.c` 定义方法表和模块初始化入口 PyInit__native。
-- `src/main.zig` 负责 CPython 参数、返回值和异常转换。
+- `src/python.zig` 封装 CPython 宏的等价实现、参数解析、返回值和异常转换。
+- `src/main.zig` 注册方法并导出 C 调用约定的 `PyInit__native` 入口。
 - `src/root.zig` 实现带溢出检查的加法。
