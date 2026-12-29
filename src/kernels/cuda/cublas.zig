@@ -4,67 +4,16 @@ const std = @import("std");
 const cuda = @import("../../runtime/cuda.zig");
 const Error = @import("../../core/resource.zig").Error;
 const Handle = *anyopaque;
-const Status = c_int;
-pub const DataType = enum(c_int) { f32 = 0, f64 = 1, f16 = 2, bf16 = 14 };
-const Compute = enum(c_int) { f32 = 68, f64 = 70 };
-const Gemm = *const fn (
-    Handle,
-    c_int,
-    c_int,
-    c_int,
-    c_int,
-    c_int,
-    *const anyopaque,
-    [*]const u8,
-    DataType,
-    c_int,
-    i64,
-    [*]const u8,
-    DataType,
-    c_int,
-    i64,
-    *const anyopaque,
-    [*]u8,
-    DataType,
-    c_int,
-    i64,
-    c_int,
-    Compute,
-    c_int,
-) callconv(.c) Status;
+pub const DataType = cuda.bindings.DataType;
+pub const Api = cuda.bindings.Cublas;
 
-pub const Api = struct {
-    library: std.DynLib,
-    create: *const fn (*Handle) callconv(.c) Status,
-    destroy: *const fn (Handle) callconv(.c) Status,
-    set_stream: ?*const fn (Handle, ?Handle) callconv(.c) Status,
-    gemm: Gemm,
-
-    var runtime: Api = undefined;
-    var loading: std.atomic.Mutex = .unlocked;
-    var ready: std.atomic.Value(bool) = .init(false);
-
-    pub fn get(scope: cuda.Scope) Error!*const Api {
-        if (ready.load(.acquire)) return &runtime;
-        while (!loading.tryLock()) std.atomic.spinLoopHint();
-        defer loading.unlock();
-        if (!ready.load(.acquire)) {
-            var buf: [64]u8 = undefined;
-            const name = std.fmt.bufPrintSentinel(&buf, "libcublas.so{s}", .{scope.suffix()}, 0) catch unreachable;
-            var lib = std.DynLib.open(name) catch return error.CudaUnavailable;
-            errdefer lib.close();
-            runtime = .{
-                .library = lib,
-                .create = lib.lookup(@FieldType(Api, "create"), "cublasCreate_v2") orelse return error.CudaUnavailable,
-                .destroy = lib.lookup(@FieldType(Api, "destroy"), "cublasDestroy_v2") orelse return error.CudaUnavailable,
-                .set_stream = lib.lookup(@typeInfo(@FieldType(Api, "set_stream")).optional.child, "cublasSetStream_v2"),
-                .gemm = lib.lookup(Gemm, "cublasGemmStridedBatchedEx") orelse return error.CudaUnavailable,
-            };
-            ready.store(true, .release);
-        }
-        return &runtime;
-    }
-};
+pub fn get(scope: cuda.Scope) Error!*const Api {
+    const lib = cuda.LibraryId.cublas.open() catch return error.CudaUnavailable;
+    // A standalone probe may have selected cuBLAS before the runtime.
+    if (scope.suffix().len != 0 and !std.mem.endsWith(u8, lib.name, scope.suffix()) and
+        !std.mem.endsWith(u8, lib.name, ".so")) return error.CudaUnavailable;
+    return cuda.bindings.get(.cublas) catch error.CudaUnavailable;
+}
 
 // Only idle handles are in the pool. No CUDA calls occur while holding the
 // lock. A cache clear also invalidates outstanding leases for future reuse.
@@ -120,12 +69,12 @@ pub const Lease = struct {
             lease.primary = scope.retainPrimary(id);
         }
         errdefer if (lease.primary) |p| p.release();
-        if (api.create(&lease.handle) != 0) return error.CudaFailure;
-        errdefer _ = api.destroy(lease.handle);
+        if (api.cublasCreate_v2(&lease.handle) != 0) return error.CudaFailure;
+        errdefer _ = api.cublasDestroy_v2(lease.handle);
         // Keep the handle and its stream together for their entire lifetime.
         // A blocking stream observes legacy-stream uploads, including pageable
         // copies that may return after staging but before the DMA finishes.
-        if (api.set_stream) |set_stream| {
+        if (api.cublasSetStream_v2) |set_stream| {
             var stream = scope.newStream(.{ .non_blocking = false }) catch |err| switch (err) {
                 error.CudaUnavailable => return lease,
                 else => return err,
@@ -154,7 +103,8 @@ pub const Lease = struct {
 };
 
 fn destroy(handle: Handle, stream: ?cuda.Stream) void {
-    _ = Api.runtime.destroy(handle);
+    const api = cuda.bindings.get(.cublas) catch unreachable;
+    _ = api.cublasDestroy_v2(handle);
     var owned = stream orelse return;
     owned.deinit();
 }
@@ -176,7 +126,7 @@ pub fn clearIdleHandles() void {
 
 test "CUDA handles are leased exclusively and an idle clear retires old leases" {
     const scope = cuda.Scope.current() catch return error.SkipZigTest;
-    const api = Api.get(scope) catch return error.SkipZigTest;
+    const api = get(scope) catch return error.SkipZigTest;
     const memory = try scope.allocate(16);
     defer scope.free(memory);
     clearIdleHandles();

@@ -4,6 +4,85 @@
 
 Linux 上通过 `libcudart.so` 和 `libcuda.so.1` 按需加载符号，Zig 程序需要链接 libc。加载 PTX、cubin 或 fatbin 不依赖 cuBLAS，也不需要在构建 zigo 时安装 nvcc。Python 的 `zigo.cuda_available()` 仍检查矩阵乘法所需的 cuBLAS。以下接口用于 Zig，Python 张量运算继续同步返回。
 
+## 按需加载 CUDA 动态库
+
+[加载器](../src/runtime/cuda/loader.zig) 的组件划分和路径策略参考本地 `cuda-rust/cuda-bindings`。Linux 下按库名加载并缓存句柄，[Zig 绑定](../src/runtime/cuda/bindings.zig) 提供下表中的常用 C API。构建扩展时无需安装 CUDA SDK。NVTX 3 在参考项目中通过头文件编译，未列入动态库。
+
+| 查询名 | 提供的接口 |
+|---|---|
+| `driver`、`runtime` | 设备查询、内存管理、上下文、流、事件、模块、Profiler |
+| `nvrtc`、`nvjitlink` | CUDA C++ 编译、PTX 链接、cubin 和诊断日志 |
+| `cublas`、`cublaslt` | 批量 GEMM、矩阵布局、矩阵乘法描述符和执行 |
+| `curand`、`cufft` | 伪随机数生成器、均匀和正态分布、实数和复数 FFT |
+| `cusparse`、`cusolver`、`cusolvermg` | CSR 稀疏矩阵与向量乘法、单精度 Cholesky 分解、多 GPU 设备选择 |
+| `cudnn`、`cutensor` | cuDNN 后端描述符和执行、cuTENSOR 张量描述符与计算类型 |
+| `nccl` | 通信器初始化、分组调用、AllReduce、AllGather |
+| `cupti`、`cufile` | 时间戳、活动跟踪、文件和缓冲区注册、直接读写 |
+
+### 在 Python 中检查依赖
+
+```python
+import zigo
+
+for name, info in zigo.cuda_libraries("nvrtc", "cufft", "cudnn").items():
+    print(name, info["soname"], info["source"], info["error"])
+```
+
+`import zigo` 不主动加载 CUDA。`cuda_libraries(*names)` 会尝试加载指定的库及其依赖，省略参数时检查整张表。`available` 表示库已打开，`bindings` 表示当前绑定需要的符号全部可用。`source` 取值为 `system`、`resident`、`directory` 或 `None`。`error` 给出文件、依赖、路径冲突或缺失符号的诊断，成功时为 `None`。检查库本身无法判定设备是否可用。检查现有矩阵乘法后端请调用 `zigo.cuda_available()`。
+
+### 使用 NVIDIA wheel 或独立目录
+
+默认使用系统动态链接器。若要指定目录，请在新进程中先配置，再调用 `cuda_available()`、查询用户态库或创建 CUDA 张量。
+
+```python
+import sysconfig
+from pathlib import Path
+
+import zigo
+
+site = Path(sysconfig.get_path("purelib"))
+zigo.configure_cuda_libraries(
+    policy="prefer_wheel",
+    nvidia_root=str(site / "nvidia"),
+    directories=[str(site / "cutensor" / "lib")],
+)
+print(zigo.cuda_libraries("runtime", "cublas", "cutensor"))
+```
+
+- `system` 使用系统搜索路径，按组件尝试 CUDA 13 和 12 的候选 SONAME，再尝试无版本号的文件名。
+- `prefer_wheel` 优先复用进程里已加载的同名库，其次查找配置目录。找不到候选文件才回退到系统。已找到的文件损坏时会报告加载错误。
+- `wheel_only` 要求配置目录提供带版本号的组件及加载器管理的依赖。同名库已从其他文件加载时会报错。NVRTC 还需要与它的主次版本匹配的 `libnvrtc-builtins.so`。库自身的其他依赖仍由系统动态链接器解析。
+- Driver 始终走系统路径。仅查询 `driver` 不锁定配置。显式配置成功或首次请求任一用户态库后，搜索策略固定。各库的加载结果和错误在进程内缓存，变更安装或路径后需重启进程。
+
+两个 wheel 策略至少指定一个可信的绝对路径。`nvidia_root` 指向 `site-packages/nvidia`，自动展开 `cu13/lib` 和各组件的 `lib` 子目录。`directories` 直接列出存放 `.so` 的额外目录。Zig 调用方使用 `try cuda.loader.configure(.{ .policy = .prefer_wheel, .nvidia_root = "/opt/venv/site-packages/nvidia" });`。
+
+### Zig 绑定与 NVRTC
+
+`cuda.LibraryId.curand.isLoaded()` 仅查询进程已有的库。`try cuda.bindings.get(.curand)` 返回缓存的函数表，调用方检查原生状态码并释放创建的资源。单个可选符号可能为 `null`。需要表外的导出时，使用 `const lib = try cuda.LibraryId.curand.open();` 和 `lib.symbol(T, name)`，其中 `T` 必须与 C ABI 完全一致。
+
+下面的程序在内存中编译 CUDA C++，生成 PTX 的过程无需 GPU。要加载到设备上，可以把 `ptx` 传给下节的 `scope.loadModule`。
+
+```zig
+const std = @import("std");
+const cuda = @import("zigo").cuda;
+
+pub fn main() !void {
+    const allocator = std.heap.page_allocator;
+    var program = try cuda.nvrtc.Program.init(
+        \\extern "C" __global__ void add_one(int *data) {
+        \\    data[threadIdx.x] += 1;
+        \\}
+    , "add.cu");
+    defer program.deinit();
+    try program.compile(&.{"--gpu-architecture=compute_75"});
+    const ptx = try program.ptx(allocator);
+    defer allocator.free(ptx);
+    std.debug.print("PTX size = {d}\n", .{ptx.len});
+}
+```
+
+编译出错后可用 `try program.log(allocator)` 读取诊断。指定物理架构如 `sm_75` 后可用 `try program.cubin(allocator)` 取得二进制。三个输出缓冲区分别由调用方释放。[集成测试](../src/runtime/cuda_bindings_test.zig) 演示了通过 nvJitLink 链接 PTX、加载模块、在指定流中执行并验证结果的完整过程。
+
 ## 在流上启动内核
 
 下面的例子用 257 个字节演示主机上传、两个线程块的计算和结果下载。PTX 由驱动加载，末尾多出的线程由内核检查边界。

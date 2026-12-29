@@ -1,5 +1,9 @@
 //! Optional CUDA runtime. The library remains loaded for the process lifetime
 //! so every outstanding allocation and borrowed DLPack buffer can be released.
+pub const bindings = @import("cuda/bindings.zig");
+pub const nvrtc = @import("cuda/nvrtc.zig");
+pub const loader = @import("cuda/loader.zig");
+pub const LibraryId = loader.LibraryId;
 const abi = @import("cuda/api.zig");
 const streams = @import("cuda/stream.zig");
 const modules = @import("cuda/module.zig");

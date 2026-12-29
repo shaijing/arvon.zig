@@ -1,7 +1,7 @@
 //! Dynamically resolved ABI. Streams and module loading are independent
 //! capabilities so missing symbols never disable basic device storage.
 const std = @import("std");
-const builtin = @import("builtin");
+const loader = @import("loader.zig");
 
 pub const Error = @import("../../core/resource.zig").Error;
 pub const Handle = *anyopaque;
@@ -22,21 +22,10 @@ pub fn ready(status: Status) Error!bool {
     return true;
 }
 
-/// Field names match exported symbols. Optional entries are versioned
-/// capabilities and don't invalidate the rest of a table.
-fn symbols(comptime T: type, lib: *std.DynLib) ?T {
-    var table: T = undefined;
-    inline for (@typeInfo(T).@"struct".field_names) |name| {
-        const F = @FieldType(T, name);
-        @field(table, name) = switch (@typeInfo(F)) {
-            .optional => |o| lib.lookup(o.child, name),
-            else => lib.lookup(F, name) orelse return null,
-        };
-    }
-    return table;
-}
-
-const Runtime = struct {
+pub const Runtime = struct {
+    cudaRuntimeGetVersion: ?*const fn (*c_int) callconv(.c) Status,
+    cudaProfilerStart: ?*const fn () callconv(.c) Status,
+    cudaProfilerStop: ?*const fn () callconv(.c) Status,
     cudaGetDeviceCount: *const fn (*c_int) callconv(.c) Status,
     cudaGetDevice: *const fn (*c_int) callconv(.c) Status,
     cudaSetDevice: *const fn (c_int) callconv(.c) Status,
@@ -92,17 +81,15 @@ pub const Modules = struct {
 };
 
 pub const Driver = struct {
-    library: std.DynLib,
     ctx: Contexts,
     modules: ?Modules,
 
     fn load() ?Driver {
-        var lib = std.DynLib.open("libcuda.so.1") catch return null;
-        const ctx = symbols(Contexts, &lib) orelse {
-            lib.close();
-            return null;
+        const lib = loader.LibraryId.driver.open() catch return null;
+        return .{
+            .ctx = lib.table(Contexts) catch return null,
+            .modules = lib.table(Modules) catch null,
         };
-        return .{ .library = lib, .ctx = ctx, .modules = symbols(Modules, &lib) };
     }
 
     pub fn contextId(self: *const Driver, handle: ?Handle) ?u64 {
@@ -113,23 +100,17 @@ pub const Driver = struct {
 };
 
 pub const Api = struct {
-    library: std.DynLib,
     suffix: [:0]const u8,
     rt: Runtime,
     streams: ?Async,
     driver: ?Driver,
 
-    fn load(comptime suffix: [:0]const u8) ?Api {
-        var lib = std.DynLib.open("libcudart.so" ++ suffix) catch return null;
-        const rt = symbols(Runtime, &lib) orelse {
-            lib.close();
-            return null;
-        };
+    fn load() ?Api {
+        const lib = loader.LibraryId.runtime.open() catch return null;
         return .{
-            .library = lib,
-            .suffix = suffix,
-            .rt = rt,
-            .streams = symbols(Async, &lib),
+            .suffix = lib.name["libcudart.so".len.. :0],
+            .rt = lib.table(Runtime) catch return null,
+            .streams = lib.table(Async) catch null,
             .driver = Driver.load(),
         };
     }
@@ -139,12 +120,11 @@ pub const Api = struct {
     var initialized: std.atomic.Value(bool) = .init(false);
 
     pub fn get() Error!*const Api {
-        if (builtin.os.tag != .linux or !builtin.link_libc) return error.CudaUnavailable;
         if (initialized.load(.acquire)) return &runtime;
         while (!lock.tryLock()) std.atomic.spinLoopHint();
         defer lock.unlock();
         if (!initialized.load(.acquire)) {
-            runtime = load(".13") orelse load(".12") orelse load("") orelse return error.CudaUnavailable;
+            runtime = load() orelse return error.CudaUnavailable;
             initialized.store(true, .release);
         }
         return &runtime;

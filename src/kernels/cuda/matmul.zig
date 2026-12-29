@@ -11,7 +11,7 @@ pub const Error = @import("../../core/resource.zig").Error;
 
 pub fn available() bool {
     const scope = cuda.Scope.current() catch return false;
-    _ = blas.Api.get(scope) catch return false;
+    _ = blas.get(scope) catch return false;
     return true;
 }
 
@@ -32,7 +32,7 @@ fn upload(scope: cuda.Scope, src: View, workspace: []u8) Error![*]u8 {
 
 pub fn runStaged(dst: View, a: View, b: View, workspace: []u8) Error!void {
     const scope = try cuda.Scope.current();
-    const api = try blas.Api.get(scope);
+    const api = try blas.get(scope);
     if (dst.len() == 0) return;
     var spill: matrix.Spill = undefined;
     const plan = matrix.normalizedPlan(dst.layout, a.layout, b.layout, &spill);
@@ -53,7 +53,7 @@ pub fn runStaged(dst: View, a: View, b: View, workspace: []u8) Error!void {
 pub fn runResident(dst: CudaView, a: CudaView, b: CudaView) Error!void {
     const scope = try cuda.Scope.enter(dst.data.location.cuda);
     defer scope.exit();
-    const api = try blas.Api.get(scope);
+    const api = try blas.get(scope);
     if (dst.len() == 0) return;
     const dc = @as([*]u8, @ptrCast(dst.data.handle)) + @as(usize, @intCast(dst.layout.offset));
     const dims = a.dims();
@@ -113,7 +113,7 @@ fn submit(api: *const blas.Api, lease: blas.Lease, plan: *const matrix.Plan, da:
                 const Acc = if (d == .f64) f64 else f32;
                 const alpha: Acc = 1;
                 const beta: Acc = 0;
-                if (api.gemm(lease.handle, 0, 0, n, m, k, &alpha, bi, d, n, @intCast(stride_b), ai, d, k, @intCast(stride_a), &beta, ci, d, n, @intCast(stride_c), count, if (d == .f64) .f64 else .f32, -1) != 0) return error.CudaFailure;
+                if (api.cublasGemmStridedBatchedEx(lease.handle, 0, 0, n, m, k, &alpha, bi, d, n, @intCast(stride_b), ai, d, k, @intCast(stride_a), &beta, ci, d, n, @intCast(stride_c), count, if (d == .f64) .f64 else .f32, -1) != 0) return error.CudaFailure;
             },
         }
     }

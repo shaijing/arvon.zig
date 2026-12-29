@@ -574,8 +574,11 @@ assert c.base is None and c.strides == (8,)
 
 ## Zig CUDA 运行时
 
-通过 `@import("zigo").cuda` 创建流、记录事件、分配页锁定主机内存，或加载 PTX、cubin 和 fatbin 启动自定义内核。
-[CUDA 运行时指南](docs/cuda.md) 包含完整 Zig 示例、参数检查与多流同步说明。
+通过 `@import("zigo").cuda` 创建流、记录事件、分配页锁定主机内存，或用 NVRTC 编译 CUDA C++ 并加载自定义内核。
+Linux 下按需加载 16 个 CUDA 动态库。Python 可用 `zigo.cuda_libraries("nvrtc", "cufft")` 检查指定组件，
+或用 `zigo.cuda_libraries()` 查看全部组件。使用 NVIDIA wheel 时，在首次使用 CUDA 前调用
+`zigo.configure_cuda_libraries(nvidia_root="/绝对路径/site-packages/nvidia")`。
+[CUDA 运行时指南](docs/cuda.md) 包含库清单、路径策略、Zig 示例与多流同步说明。
 Python 的张量运算仍同步返回。
 
 ## CPU 内存管理

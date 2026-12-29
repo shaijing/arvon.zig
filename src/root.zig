@@ -56,6 +56,7 @@ test {
     _ = dispatch.custom;
     _ = device;
     _ = @import("runtime/cuda_test.zig");
+    _ = @import("runtime/cuda_bindings_test.zig");
     _ = @import("core/shape.zig");
     _ = @import("core/iterator.zig");
     _ = binary;

@@ -3,6 +3,7 @@ const tensor = @import("tensor.zig");
 const py = @import("py");
 const pyz = @import("python.zig");
 const binding = @import("bindings/dispatch.zig");
+const cuda = @import("bindings/cuda.zig");
 const custom = @import("bindings/custom.zig");
 const memory = @import("bindings/memory.zig");
 const transforms = @import("bindings/transforms.zig");
@@ -16,6 +17,8 @@ const methods = ops[0..ops.len].* ++ [_]py.PyMethodDef{
     pyz.keywords("explain", tensor.Ops.explain, 0, "Inspect operator and kernel selection without executing."),
     pyz.noArgs("_primitives", transforms.primitives, "Return the native primitive descriptors."),
     .{ .ml_name = "_transform", .ml_meth = transforms.transform, .ml_flags = py.METH_VARARGS },
+    .{ .ml_name = "cuda_libraries", .ml_meth = cuda.libraries, .ml_flags = py.METH_VARARGS, .ml_doc = "Probe named CUDA libraries, or all registered components if no names are given." },
+    pyz.keywords("configure_cuda_libraries", cuda.configure, 0, "Configure trusted CUDA search paths before the first user-space probe."),
     pyz.noArgs("cuda_available", binding.cudaAvailable, "Check availability of the optional CUDA matmul backend."),
     pyz.noArgs("memory_stats", memory.stats, "Return process-wide byte counts and cache statistics for owned CPU Tensor storage."),
     pyz.noArgs("reset_peak_memory_stats", memory.resetPeak, "Reset both CPU storage peaks to their current values."),
