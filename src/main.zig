@@ -4,7 +4,7 @@ const zigo = @import("zigo");
 
 const native = py.Module("zigo._native", &.{
     py.unaryMethod("sum_i64", sum, "Sum an Array view or contiguous int64 buffer."),
-    py.unaryMethod("sum_squares", sumSquares, "Sum squares of an Array view or contiguous int64 buffer."),
+    py.unaryMethod("sum_squares", sumSquares, "Sum squares of an Array view or contiguous numeric buffer."),
 });
 
 export fn PyInit__native() callconv(.c) py.Object {
@@ -18,21 +18,21 @@ export fn PyInit__native() callconv(.c) py.Object {
 }
 
 fn sum(_: py.Object, obj: py.Object) callconv(.c) py.Object {
-    return reduce(obj, zigo.sumView);
+    return reduce(obj, .sum);
 }
 
 fn sumSquares(_: py.Object, obj: py.Object) callconv(.c) py.Object {
-    return reduce(obj, zigo.squaresView);
+    return reduce(obj, .squares);
 }
 
-fn reduce(obj: py.Object, comptime operation: anytype) py.Object {
-    var buffer: py.IntBuffer = undefined;
+fn reduce(obj: py.Object, comptime operation: zigo.Reduction) py.Object {
+    var buffer: py.Buffer = undefined;
     const native_view = array.arrayView(obj);
     const view = native_view orelse blk: {
         if (!buffer.acquire(obj)) return null;
-        break :blk zigo.ArrayView.init(buffer.values());
+        break :blk zigo.ArrayView.fromBytes(buffer.bytes(), buffer.dtype);
     };
     defer if (native_view == null) buffer.release();
-    const result = operation(view) catch return py.overflow("result exceeds signed 64-bit range");
-    return py.integer(result);
+    if (operation == .sum and view.dtype != .int64) return py.fail(@import("py").PyExc_TypeError, "sum_i64 requires int64");
+    return array.reduction(view, operation);
 }

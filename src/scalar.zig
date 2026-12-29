@@ -1,0 +1,91 @@
+//! Conversion at the Python boundary. No NumPy headers or imports required.
+const c = @import("py");
+const py = @import("python.zig");
+const core = @import("zigo");
+const DType = core.DType;
+const Object = py.Object;
+
+fn name(obj: Object) ?DType {
+    var len: py.Count = undefined;
+    const ptr = c.PyUnicode_AsUTF8AndSize(obj, &len);
+    if (ptr == null) return null;
+    return DType.parse(ptr[0..@intCast(len)]);
+}
+
+pub fn dtype(obj: Object) ?DType {
+    if (obj.*.ob_type == &c.PyUnicode_Type) {
+        if (name(obj)) |d| return d;
+    } else {
+        // Python types, NumPy scalar classes and np.dtype instances.
+        var native: Object = null;
+        const found_native = c.PyObject_GetOptionalAttrString(obj, "isnative", &native);
+        if (found_native < 0) return null;
+        if (found_native != 0) {
+            defer py.decref(native);
+            if (c.PyObject_IsTrue(native) == 0) {
+                c.PyErr_SetString(c.PyExc_TypeError, "dtype must use native byte order");
+                return null;
+            }
+        }
+        for ([_][*:0]const u8{ "__name__", "name" }) |attr| {
+            var value: Object = null;
+            const found = c.PyObject_GetOptionalAttrString(obj, attr, &value);
+            if (found < 0) return null;
+            if (found == 0) continue;
+            defer py.decref(value);
+            if (value.*.ob_type == &c.PyUnicode_Type) {
+                if (name(value)) |d| return d;
+            }
+        }
+    }
+    if (c.PyErr_Occurred() == null) c.PyErr_SetString(c.PyExc_TypeError, "unsupported dtype");
+    return null;
+}
+
+pub fn infer(obj: Object) ?DType {
+    const t = obj.*.ob_type;
+    if (t == &c.PyBool_Type) return .boolean;
+    if (t == &c.PyLong_Type) return .int64;
+    if (t == &c.PyFloat_Type) return .float64;
+    if (c.PyIndex_Check(obj) != 0) return .int64;
+    if (c.PyNumber_Check(obj) != 0) return .float64;
+    return null;
+}
+
+pub fn box(value: anytype) Object {
+    const T = @TypeOf(value);
+    if (T == bool) return c.PyBool_FromLong(@intFromBool(value));
+    if (@typeInfo(T) == .float) return c.PyFloat_FromDouble(value);
+    if (@typeInfo(T).int.signedness == .unsigned) return c.PyLong_FromUInt64(value);
+    return py.integer(value);
+}
+
+pub fn unbox(comptime T: type, obj: Object) ?T {
+    if (T == bool) {
+        const truth = c.PyObject_IsTrue(obj);
+        return if (truth < 0) null else truth != 0;
+    }
+    if (@typeInfo(T) == .float or c.PyIndex_Check(obj) == 0) {
+        const value = c.PyFloat_AsDouble(obj);
+        if (value == -1 and c.PyErr_Occurred() != null) return null;
+        return checked(T, value);
+    }
+    if (@typeInfo(T).int.signedness == .unsigned) {
+        const index = c.PyNumber_Index(obj);
+        if (index == null) return null;
+        defer py.decref(index);
+        const value = c.PyLong_AsUnsignedLongLong(index);
+        if (value == @import("std").math.maxInt(u64) and c.PyErr_Occurred() != null) return null;
+        return checked(T, value);
+    }
+    var value: i64 = undefined;
+    if (c.PyLong_AsInt64(obj, &value) != 0) return null;
+    return checked(T, value);
+}
+
+fn checked(comptime T: type, value: anytype) ?T {
+    return core.cast(T, value) catch {
+        _ = py.overflow("value outside dtype range");
+        return null;
+    };
+}

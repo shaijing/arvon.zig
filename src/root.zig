@@ -1,4 +1,6 @@
 const std = @import("std");
+pub const DType = @import("dtype.zig").DType;
+pub const cast = @import("dtype.zig").cast;
 pub const ArrayView = @import("array_view.zig").ArrayView;
 
 fn wideSum(values: []align(1) const i64) i128 {
@@ -26,18 +28,92 @@ test "checked reductions" {
     try std.testing.expectError(error.Overflow, sumSquares(&.{max}));
 }
 
-pub const Op = enum { add, sub, mul, floor_div };
+pub const Op = enum { add, sub, mul, floor_div, div };
 
-pub fn compute(comptime op: Op, a: i64, b: i64) error{ Overflow, DivisionByZero }!i64 {
+pub fn arithmetic(comptime T: type, op: Op, a: T, b: T) error{ Overflow, DivisionByZero, InvalidOperation }!T {
+    if (T == bool) return switch (op) {
+        .add => a or b,
+        .mul => a and b,
+        else => error.InvalidOperation,
+    };
+    if ((op == .floor_div or op == .div) and b == 0) return error.DivisionByZero;
+    if (@typeInfo(T) == .float) return switch (op) {
+        .add => a + b,
+        .sub => a - b,
+        .mul => a * b,
+        .div => a / b,
+        .floor_div => @floor(a / b),
+    };
     return switch (op) {
-        .add => std.math.add(i64, a, b),
-        .sub => std.math.sub(i64, a, b),
-        .mul => std.math.mul(i64, a, b),
+        .add => std.math.add(T, a, b),
+        .sub => std.math.sub(T, a, b),
+        .mul => std.math.mul(T, a, b),
         .floor_div => blk: {
-            if (b == 0) return error.DivisionByZero;
-            if (a == std.math.minInt(i64) and b == -1) return error.Overflow;
+            if (@typeInfo(T).int.signedness == .signed and a == std.math.minInt(T) and b == -1) return error.Overflow;
             break :blk @divFloor(a, b);
         },
+        .div => error.InvalidOperation,
+    };
+}
+
+pub fn compute(comptime op: Op, a: i64, b: i64) !i64 {
+    return arithmetic(i64, op, a, b);
+}
+
+pub const Reduction = enum { sum, squares, min, max, mean };
+pub const Result = union(enum) { signed: i64, unsigned: u64, float: f64, boolean: bool };
+
+fn reduceTyped(comptime d: DType, view: ArrayView, op: Reduction) error{Overflow}!Result {
+    const T = d.Type();
+    if (op == .min or op == .max) {
+        var best = view.read(T, 0);
+        for (1..view.len()) |i| {
+            const v = view.read(T, i);
+            if (T == bool) {
+                best = if (op == .min) best and v else best or v;
+            } else {
+                if (@typeInfo(T) == .float and std.math.isNan(v)) return .{ .float = v };
+                if (if (op == .min) v < best else v > best) best = v;
+            }
+        }
+        if (T == bool) return .{ .boolean = best };
+        if (comptime d.isFloat()) return .{ .float = best };
+        if (comptime d.unsigned()) return .{ .unsigned = best };
+        return .{ .signed = best };
+    }
+    if (comptime d.isFloat()) {
+        var total: f64 = 0;
+        for (0..view.len()) |i| {
+            const v: f64 = view.read(T, i);
+            total += if (op == .squares) v * v else v;
+        }
+        return .{ .float = if (op == .mean) total / @as(f64, @floatFromInt(view.len())) else total };
+    }
+    // Preserve the contiguous int64 fast path.
+    if (d == .int64) return switch (op) {
+        .sum => .{ .signed = try sumView(view) },
+        .squares => .{ .signed = try squaresView(view) },
+        .mean => .{ .float = meanView(view) },
+        else => unreachable,
+    };
+    var total: i128 = 0;
+    for (0..view.len()) |i| {
+        const raw = view.read(T, i);
+        const v: i128 = if (T == bool) @intFromBool(raw) else raw;
+        if (op == .squares) {
+            // Any larger magnitude already exceeds a 64-bit accumulator.
+            if (@abs(v) > std.math.maxInt(u32)) return error.Overflow;
+            total += v * v;
+        } else total += v;
+    }
+    if (op == .mean) return .{ .float = @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(view.len())) };
+    if (comptime d.unsigned()) return .{ .unsigned = try cast(u64, total) };
+    return .{ .signed = try cast(i64, total) };
+}
+
+pub fn reduce(view: ArrayView, op: Reduction) error{Overflow}!Result {
+    return switch (view.dtype) {
+        inline else => |d| reduceTyped(d, view, op),
     };
 }
 

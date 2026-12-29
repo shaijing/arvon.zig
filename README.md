@@ -32,8 +32,8 @@ zig build test
 
 ## Zig 原生数组
 
-`zigo.Array` 是一维、定长、只读的有符号 64 位整数数组。它接受列表、元组、
-`range`、生成器和其他整数可迭代对象。无参数构造得到空数组。
+`zigo.Array` 是一维、定长、只读的数值数组。它接受列表、元组、
+`range`、生成器和其他数值可迭代对象。无参数构造得到空数组。
 
 ```python
 from zigo import Array, sum_i64
@@ -51,20 +51,60 @@ view = memoryview(a)
 assert view.readonly and view.format == "q"
 ```
 
-`Array(data)` 复制输入，兼容的连续 int64 缓冲区可以直接整块复制。元素由
+`Array(data)` 复制输入，兼容的连续缓冲区可以直接整块复制。元素由
 独立的 `Storage` 管理。切片共享存储，读取时无需复制。
 反复计算时请复用同一个数组，避免每次都从列表重新构造。
 
-- `+`、`-`、`*`、`//` 支持等长数组之间的逐元素运算和双向整数标量运算。
-  算术运算返回独立数组。`//` 按 Python 规则向下取整，不支持浮点除法 `/`。
+- `+`、`-`、`*`、`/`、`//` 支持等长数组之间的逐元素运算和双向标量运算。
+  算术运算返回独立数组。`//` 向下取整，`/` 返回浮点数组。
 - 数组长度不等抛出 ValueError，整数越界抛出 OverflowError，除零抛出 ZeroDivisionError。
 - 空数组求和、平方和得到 0，求最小值、最大值或平均值抛出 ValueError。
-  `mean()` 使用 128 位整数累加，返回 Python 浮点数。
+  `mean()` 返回 Python 浮点数。
+
+## 数据类型
+
+`Array(data, dtype=None)` 可以显式指定元素类型。省略 `dtype` 时，纯布尔序列推断为
+`bool`，普通整数序列和空序列默认用 `int64`，包含 Python 浮点数的序列用
+`float64`。从已有 Array、NumPy 数组或标准库缓冲区构造时保留受支持的类型。
+
+| 类型 | 可用名称 | 每个元素的字节数 |
+|---|---|---|
+| 布尔 | `bool` | 1 |
+| 有符号整数 | `int8`、`int16`、`int32`、`int64` | 1、2、4、8 |
+| 无符号整数 | `uint8`、`uint16`、`uint32`、`uint64` | 1、2、4、8 |
+| 浮点数 | `float32`、`float64` | 4、8 |
+
+```python
+from zigo import Array
+
+a = Array([1, 2, 3], dtype="int16")
+b = Array([0.5, 1.5, 2.5], dtype="float32")
+assert a.nbytes == 6 and b.nbytes == 12
+assert (a + b).dtype == "float32"
+assert (a + b).tolist() == [1.5, 3.5, 5.5]
+assert (a / 2).tolist() == [0.5, 1.0, 1.5]
+assert b[::-1].strides == (-4,)
+assert b.astype("int32").tolist() == [0, 1, 2]
+```
+
+`dtype` 可传表中的名称、Python 的 `int`、`float`、`bool` 类型，以及受支持的
+NumPy 标量类型或原生字节序的 `np.dtype` 实例。`a.dtype` 返回规范名称字符串。
+`a.astype(dtype)` 始终创建独立副本。浮点到整数向零截断，越界、NaN 或无穷大
+转整数时抛出 OverflowError。缩小浮点精度时可能发生舍入。
+
+混合数组运算按类型提升。例如 `int16 + uint16` 得到 `int32`，
+`float32 + int32` 和 `int64 + uint64` 得到 `float64`，后者可能损失整数精度。
+Python 整数标量通常保留数组类型，整数数组和 Python 浮点标量运算得到
+`float64`。布尔数组间的加法和乘法分别表示逻辑或和逻辑与，不支持布尔减法。
+
+整数运算保留越界检查，不会自动回绕。整数求和和平方和的结果按有符号或
+无符号 64 位检查，布尔求和返回真值个数。浮点求和及平方和用 `float64` 累加。
+本项目的溢出、除零和累加规则与 NumPy 部分默认行为不同。
 
 ## 存储与视图
 
-`Storage` 管理一块连续的 int64 内存，或持有外部缓冲区的借用凭据。
-`ArrayView` 记录起始地址、形状、字节偏移和字节步长。每个数组有自己的视图，
+`Storage` 管理一块连续的字节存储，或持有外部缓冲区的借用凭据。
+`ArrayView` 记录元素类型、起始地址、形状、字节偏移和字节步长。每个数组有自己的视图，
 切片只创建新视图，并持有根数组的引用。多次切片仍直接引用同一个根数组。
 
 ```python
@@ -85,8 +125,7 @@ assert c.base is None and c.strides == (8,)
 
 `base` 对自有根数组为 `None`，对借用的根数组为缓冲区导出对象，对切片为根数组。
 `offset` 相对于根数组的首元素。第 i 个元素的字节位置为
-`offset + i * strides[0]`。当前 `ndim` 为 1，`dtype` 为字符串 `"int64"`，
-`itemsize` 为 8。上述属性只读。
+`offset + i * strides[0]`。当前 `ndim` 为 1，`itemsize` 由 `dtype` 决定。上述属性只读。
 
 切片会保留整块底层内存。若只想长期保留一个小片段，使用 `a[start:stop].copy()`
 创建独立连续数组。只要仍有视图引用借用的存储，源数据的修改就能被视图看到。
@@ -115,10 +154,10 @@ assert snapshot[0] == 0
 assert a.sum() == sum_i64(source) == 20
 ```
 
-对外部输入，`Array.from_buffer()` 只接受一维、C 连续、原生字节序的有符号 int64 缓冲区，
+对外部输入，`Array.from_buffer()` 只接受一维、C 连续、原生字节序且类型受支持的缓冲区，
 也支持标准库的 `array("q")` 和兼容的 `memoryview`。类型、维度或字节序不符
 会抛出 TypeError，非连续输入会抛出 BufferError。需要转换时可先显式调用
-`np.ascontiguousarray(data, dtype=np.int64)`，这一步可能复制数据。
+`np.ascontiguousarray(data)`，这一步可能复制数据。
 
 借用期间，数组会持有源缓冲区，删除源变量不会使视图失效。源数组仍可修改，
 读取时请避免并发写入，不要用 `resize(refcheck=False)` 强制重新分配源内存。
@@ -137,10 +176,9 @@ assert zigo.sum_i64(values) == 1
 assert zigo.sum_squares(values) == 25
 ```
 
-两个函数都接受 `zigo.Array` 及其步长视图。外部缓冲区输入须为一维、连续、原生字节序的有符号
-64 位整数缓冲区，支持 `q` 或宽度为 8 字节的 `l`，可直接传 NumPy int64 数组。
-Zig 借用缓冲区，无需逐个转换 Python 对象。空数组返回 0，最终结果超出
-有符号 64 位范围时抛出 OverflowError。求和使用 128 位累加器，允许中间和越界后抵消。
+`sum_i64` 仅接受 `int64`。`sum_squares` 和数组方法 `a.sum()`、`a.sum_squares()`
+支持所有已列出的类型。两个模块函数都接受带步长的 `zigo.Array` 视图，
+外部缓冲区需为一维、连续、原生字节序。空数组的求和与平方和为 0。
 
 ```sh
 uv sync --reinstall-package zigo
@@ -174,7 +212,9 @@ uv build
 - `build.zig` 从 sysconfig 读取头文件路径和扩展后缀，用 translate-c 导入 Python.h。
 - `src/python.zig` 封装 CPython 宏的等价实现、参数解析、返回值和异常转换。
 - `src/main.zig` 注册方法并导出 C 调用约定的 `PyInit__native` 入口。
+- `src/dtype.zig` 定义类型、格式、类型提升及数值转换规则。
+- `src/scalar.zig` 处理 Python 标量与 Zig 数值之间的转换。
 - `src/storage.zig` 管理自有内存和借用缓冲区的生命周期。
 - `src/array_view.zig` 负责一维布局、切片组合和元素寻址。
 - `src/array.zig` 定义原生数组类型、序列接口、运算符和只读缓冲区。
-- `src/root.zig` 实现整数运算和统计计算。
+- `src/root.zig` 实现数值运算和统计计算。

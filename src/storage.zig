@@ -6,12 +6,12 @@ const c = @import("py");
 const allocator = std.heap.c_allocator;
 
 pub const Storage = union(enum) {
-    owned: []i64,
-    borrowed: py.IntBuffer,
+    owned: []u8,
+    borrowed: py.Buffer,
 
     pub fn allocate(n: usize) ?*Storage {
         const self = allocator.create(Storage) catch return null;
-        const data = allocator.alloc(i64, n) catch {
+        const data = allocator.alloc(u8, n) catch {
             allocator.destroy(self);
             return null;
         };
@@ -34,10 +34,10 @@ pub const Storage = union(enum) {
         return self;
     }
 
-    pub fn values(self: *const Storage) []align(1) const i64 {
+    pub fn bytes(self: *const Storage) []const u8 {
         return switch (self.*) {
             .owned => |data| data,
-            .borrowed => |*buffer| buffer.values(),
+            .borrowed => |*buffer| buffer.bytes(),
         };
     }
 
