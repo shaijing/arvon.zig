@@ -366,7 +366,7 @@ pub const entries = .{ Cpu(.add), Cpu(.sum), Cpu(.matmul) };
 const catalog = cpu.entries ++ cuda.entries ++ metal.entries;
 ```
 
-[CUDA Runtime](../src/runtime/cuda.zig) 按需加载，分配、复制、DLPack 同步和矩阵乘法共用设备作用域。[cuBLAS](../src/kernels/cuda/cublas.zig) 按设备编号和主上下文 ID 独占借用句柄，最多缓存 8 个空闲句柄。无法确认主上下文身份时仅使用一次，执行失败的句柄也会销毁。CUDA 和 Metal 共用[矩阵输入整理与批次规划](../src/kernels/device_matrix.zig)。
+[CUDA Runtime](../src/runtime/cuda.zig) 按需加载，分配、复制、DLPack 同步和矩阵乘法共用设备作用域。[cuBLAS](../src/kernels/cuda/cublas.zig) 按设备编号和主上下文 ID 独占借用句柄，最多缓存 8 个空闲句柄。每个句柄可复用专用流，同步返回前等待此流，详见[流、事件与内核启动](cuda.md)。无法确认主上下文身份时仅使用一次，执行失败的句柄也会销毁。CUDA 和 Metal 共用[矩阵输入整理与批次规划](../src/kernels/device_matrix.zig)。
 
 #### 查询、选择和执行
 

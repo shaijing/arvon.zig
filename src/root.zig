@@ -4,6 +4,7 @@ pub const isComplex = @import("complex.zig").isComplex;
 pub const BFloat16 = @import("dtype.zig").BFloat16;
 pub const DType = @import("dtype.zig").DType;
 pub const cast = @import("dtype.zig").cast;
+pub const cuda = @import("runtime/cuda.zig");
 pub const device = @import("core/device.zig");
 pub const DeviceLocation = device.DeviceLocation;
 pub const Device = device.Device;
@@ -54,6 +55,7 @@ test {
     _ = dispatch.autocast;
     _ = dispatch.custom;
     _ = device;
+    _ = @import("runtime/cuda_test.zig");
     _ = @import("core/shape.zig");
     _ = @import("core/iterator.zig");
     _ = binary;

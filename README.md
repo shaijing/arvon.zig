@@ -572,6 +572,12 @@ assert c.base is None and c.strides == (8,)
 切片会保留整块底层内存。若只想长期保留一个小片段，使用 `a[start:stop].copy()`
 创建独立连续张量。只要仍有视图引用借用的存储，源数据的修改就能被视图看到。
 
+## Zig CUDA 运行时
+
+通过 `@import("zigo").cuda` 创建流、记录事件、分配页锁定主机内存，或加载 PTX、cubin 和 fatbin 启动自定义内核。
+[CUDA 运行时指南](docs/cuda.md) 包含完整 Zig 示例、参数检查与多流同步说明。
+Python 的张量运算仍同步返回。
+
 ## CPU 内存管理
 
 扩展默认静态编译随源码提供的 mimalloc 3.7.3，用于 zigo 自己分配的原生内存。
@@ -817,7 +823,8 @@ uv build
 - `src/scalar.zig` 处理 Python 标量与 Zig 数值之间的转换。
 - `src/core/resource.zig` 定义设备位置和外部资源接口，`src/core/device.zig` 管理分配与传输。
 - `src/core/storage/` 管理各设备的存储，`src/storage.zig` 适配 Python 资源。
-- `src/runtime/` 统一加载和调用 CUDA 与 Metal 运行时，`src/kernels/cuda/cublas.zig` 管理 cuBLAS 句柄。
+- `src/runtime/cuda.zig` 和 `src/runtime/cuda/` 提供 CUDA 运行时及驱动接口，`src/runtime/metal.zig` 封装 Metal 运行时。
+- `src/kernels/cuda/cublas.zig` 管理 cuBLAS 句柄及专用流。
 - `src/dlpack.zig` 处理 CPU、CUDA 张量与 DLPack 胶囊之间的导入和导出。
 - `src/core/shape.zig` 和 `src/core/layout.zig` 负责维度校验、广播、切片组合和字节偏移计算。
 - `src/core/view.zig` 定义各后端借用的视图和 CPU 元素访问接口。

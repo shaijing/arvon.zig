@@ -132,7 +132,7 @@ pub const Device = struct {
                 @memcpy(dest[0..run.bytes], source[0..run.bytes]);
             }
         }
-        if (scope.cuda) |active| try active.synchronize();
+        if (scope.cuda) |active| try active.synchronizeDefault();
     }
 };
 

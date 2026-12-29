@@ -59,7 +59,7 @@ pub fn runResident(dst: CudaView, a: CudaView, b: CudaView) Error!void {
     const dims = a.dims();
     if (dims[dims.len - 1] == 0) {
         try scope.zero(dc, dst.nbytes());
-        return scope.synchronize();
+        return scope.synchronizeDefault();
     }
     var spill: matrix.Spill = undefined;
     var inputs = try matrix.Operands.init(.cuda, dst, a, b, &spill);
@@ -75,7 +75,7 @@ fn launch(scope: cuda.Scope, api: *const blas.Api, plan: *const matrix.Plan, da:
     defer lease.release(completed);
     // A later batch can fail after earlier launches have been submitted.
     const outcome = submit(api, lease, plan, da, db, dc);
-    try scope.synchronize();
+    try lease.synchronize(scope);
     try outcome;
     completed = true;
 }

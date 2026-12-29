@@ -30,6 +30,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        // Enable dlopen in standalone Linux tests as well as the extension.
+        // The CUDA toolkit and driver remain optional at runtime.
+        .link_libc = if (target.result.os.tag == .linux) true else null,
     });
     mod.addOptions("build_options", options);
     const lib = b.addLibrary(.{
