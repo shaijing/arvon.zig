@@ -18,7 +18,7 @@ const methods = ops[0..ops.len].* ++ [_]py.PyMethodDef{
     pyz.noArgs("_primitives", transforms.primitives, "Return the native primitive descriptors."),
     .{ .ml_name = "_transform", .ml_meth = transforms.transform, .ml_flags = py.METH_VARARGS },
     .{ .ml_name = "cuda_libraries", .ml_meth = cuda.libraries, .ml_flags = py.METH_VARARGS, .ml_doc = "Probe named CUDA libraries, or all registered components if no names are given." },
-    pyz.keywords("configure_cuda_libraries", cuda.configure, 0, "Configure trusted CUDA search paths before the first user-space probe."),
+    pyz.keywords("configure_cuda_libraries", cuda.configure, 0, "Override automatic CUDA wheel discovery before the first user-space probe."),
     pyz.noArgs("cuda_available", binding.cudaAvailable, "Check availability of the optional CUDA matmul backend."),
     pyz.noArgs("memory_stats", memory.stats, "Return process-wide byte counts and cache statistics for owned CPU Tensor storage."),
     pyz.noArgs("reset_peak_memory_stats", memory.resetPeak, "Reset both CPU storage peaks to their current values."),
@@ -59,5 +59,6 @@ export fn PyInit__native() callconv(.c) pyz.Object {
         pyz.decref(module);
         return pyz.fail(py.PyExc_RuntimeError, "could not register native resource cleanup");
     }
+    cuda.discoverWheelSites();
     return module;
 }

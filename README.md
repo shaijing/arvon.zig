@@ -582,7 +582,7 @@ Linux x86_64 和 aarch64 可按需安装 CUDA 13 用户态库。默认安装不�
 | `uv sync --extra cudnn` | `cublas` 组及 cuDNN |
 | `uv sync --extra cuda` | `cudnn` 组及其余已绑定的 CUDA 用户态库，包括 cuFFT、cuSOLVER、NCCL 和 cuTENSOR |
 
-也可用 `python -m pip install '.[cuda]'` 从源码安装。在首次使用 CUDA 前，按[配置示例](docs/cuda.md#使用-nvidia-wheel-或独立目录)指定当前 Python 环境中的库目录。
+也可用 `python -m pip install '.[cuda]'` 从源码安装。Python 扩展自动发现当前环境中的 CUDA wheel，按库优先使用已加载的兼容版本和 wheel，缺少的组件再从系统查找。安装后即可调用 `zigo.cuda_available()` 或创建 CUDA 张量。使用自定义目录或仅使用系统库时，请参考[加载策略](docs/cuda.md#使用-nvidia-wheel-或独立目录)。
 
 通过 `@import("zigo").cuda` 创建流、记录事件、分配页锁定主机内存，或用 NVRTC 编译 CUDA C++ 并加载自定义内核。
 Linux 下按需加载 16 个 CUDA 动态库。Python 可用 `zigo.cuda_libraries("nvrtc", "cufft")` 检查指定组件，

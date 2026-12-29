@@ -34,29 +34,35 @@ for name, info in zigo.cuda_libraries("nvrtc", "cufft", "cudnn").items():
 
 在 Linux x86_64 或 aarch64 上，运行 `uv sync --extra cuda` 安装全部已绑定的 CUDA 13 用户态库。
 只用矩阵乘法可选 `--extra cublas`，还需要 cuDNN 可选 `--extra cudnn`。若同时使用 NumPy，追加 `--extra numpy`。
-安装后可用 `.venv/bin/python` 运行以下示例。默认使用系统动态链接器，安装可选依赖后仍需在新进程中先配置 wheel 目录，再调用 `cuda_available()`、查询用户态库或创建 CUDA 张量。
+安装后可直接用 `.venv/bin/python` 检查可用性或创建 CUDA 张量。
 
 ```python
-import sysconfig
-from pathlib import Path
-
 import zigo
 
-site = Path(sysconfig.get_path("purelib"))
-zigo.configure_cuda_libraries(
-    policy="prefer_wheel",
-    nvidia_root=str(site / "nvidia"),
-    directories=[str(site / "cutensor" / "lib")],
-)
+print(zigo.cuda_available())
 print(zigo.cuda_libraries("runtime", "cublas"))
 ```
 
-- `system` 使用系统搜索路径，按组件尝试 CUDA 13 和 12 的候选 SONAME，再尝试无版本号的文件名。
+Python 扩展默认使用 `prefer_wheel`。导入时按 `sys.path` 顺序记录以 `site-packages` 或 `dist-packages` 结尾的绝对目录。首次请求各组件时才查找其中的 `nvidia/cu13/lib`、`nvidia/<组件>/lib` 和 `cutensor/lib`。普通脚本目录和相对路径不参与自动搜索。仅安装部分 wheel 时，缺少的组件分别回退到系统。独立 Zig 程序默认使用 `system`。
+
+需要覆盖自动搜索时，请在新进程中先调用一次 `configure_cuda_libraries`，再使用 `cuda_available()`、查询用户态库或创建 CUDA 张量。显式配置替换自动发现的目录。
+
+```python
+import zigo
+
+zigo.configure_cuda_libraries(
+    policy="prefer_wheel",
+    nvidia_root="/opt/cuda-wheels/nvidia",
+    directories=["/opt/cuda-wheels/cutensor/lib"],
+)
+```
+
+- `zigo.configure_cuda_libraries(policy="system")` 只使用系统搜索路径，按组件尝试 CUDA 13 和 12 的候选 SONAME，再尝试无版本号的文件名。
 - `prefer_wheel` 优先复用进程里已加载的同名库，其次查找配置目录。找不到候选文件才回退到系统。已找到的文件损坏时会报告加载错误。
 - `wheel_only` 要求配置目录提供带版本号的组件及加载器管理的依赖。同名库已从其他文件加载时会报错。NVRTC 还需要与它的主次版本匹配的 `libnvrtc-builtins.so`。库自身的其他依赖仍由系统动态链接器解析。
 - Driver 始终走系统路径。仅查询 `driver` 不锁定配置。显式配置成功或首次请求任一用户态库后，搜索策略固定。各库的加载结果和错误在进程内缓存，变更安装或路径后需重启进程。
 
-两个 wheel 策略至少指定一个可信的绝对路径。`nvidia_root` 指向 `site-packages/nvidia`，自动展开 `cu13/lib` 和各组件的 `lib` 子目录。`directories` 直接列出存放 `.so` 的额外目录。Zig 调用方使用 `try cuda.loader.configure(.{ .policy = .prefer_wheel, .nvidia_root = "/opt/venv/site-packages/nvidia" });`。
+显式配置两个 wheel 策略时，至少指定一个可信的绝对路径。`nvidia_root` 指向 NVIDIA 包目录，自动展开 `cu13/lib` 和各组件的 `lib` 子目录。`directories` 直接列出存放 `.so` 的额外目录。Zig 调用方使用 `try cuda.loader.configure(.{ .policy = .prefer_wheel, .nvidia_root = "/opt/venv/site-packages/nvidia" });`。
 
 ### Zig 绑定与 NVRTC
 

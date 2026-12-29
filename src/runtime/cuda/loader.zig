@@ -167,29 +167,52 @@ var registry: Registry = .{};
 /// Install trusted absolute paths before the first user-space request.
 /// Copy all strings so temporary Zig slices and Python arguments may expire.
 pub fn configure(config: Config) ConfigError!void {
+    return install(config, null);
+}
+
+/// The host may provide package roots without consuming the caller's one
+/// explicit configuration. No files are probed until a library is requested.
+pub fn preferWheelSites(sites: []const []const u8) ConfigError!void {
+    if (sites.len == 0) return;
+    return install(.{ .policy = .prefer_wheel }, sites);
+}
+
+fn addNvidiaDirs(allocator: std.mem.Allocator, dirs: *std.ArrayList([]const u8), root: []const u8) !void {
+    const components = [_][]const u8{ "cu13", "cuda_runtime", "cublas", "cuda_nvrtc", "nvjitlink", "curand", "cufft", "cusparse", "cusolver", "cudnn", "nccl", "cutensor", "cuda_cupti", "cufile" };
+    for (components) |part| try dirs.append(allocator, try std.fmt.allocPrint(allocator, "{s}/{s}/lib", .{ root, part }));
+}
+
+fn install(config: Config, default_sites: ?[]const []const u8) ConfigError!void {
     if (!supported) return error.UnsupportedPlatform;
     _ = std.c.pthread_mutex_lock(&registry.config_mutex);
     defer _ = std.c.pthread_mutex_unlock(&registry.config_mutex);
-    if (registry.frozen) return error.AlreadyInitialized;
+    if (registry.frozen or (default_sites != null and registry.paths != null)) return error.AlreadyInitialized;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     errdefer arena.deinit();
     const allocator = arena.allocator();
     var dirs: std.ArrayList([]const u8) = .empty;
+    if (default_sites) |sites| {
+        for (sites) |site| {
+            validateDirectory(site) catch continue;
+            try addNvidiaDirs(allocator, &dirs, try std.fmt.allocPrint(allocator, "{s}/nvidia", .{site}));
+            try dirs.append(allocator, try std.fmt.allocPrint(allocator, "{s}/cutensor/lib", .{site}));
+        }
+    }
     if (config.nvidia_root) |root| {
         try validateDirectory(root);
-        const components = [_][]const u8{ "cu13", "cuda_runtime", "cublas", "cuda_nvrtc", "nvjitlink", "curand", "cufft", "cusparse", "cusolver", "cudnn", "nccl", "cutensor", "cuda_cupti", "cufile" };
-        for (components) |part| try dirs.append(allocator, try std.fmt.allocPrint(allocator, "{s}/{s}/lib", .{ root, part }));
+        try addNvidiaDirs(allocator, &dirs, root);
     }
     for (config.directories) |dir| {
         try validateDirectory(dir);
         try dirs.append(allocator, try allocator.dupe(u8, dir));
     }
     if (config.policy != .system and dirs.items.len == 0) return error.MissingDirectory;
-    // The configuration has the same process lifetime as the dlopen handles.
+    // No library can be reading the old paths until the registry is frozen.
+    if (registry.paths) |*old| old.deinit();
     registry.paths = arena;
     registry.dirs = dirs.items;
     registry.policy = config.policy;
-    registry.frozen = true;
+    registry.frozen = default_sites == null;
 }
 
 fn validateDirectory(dir: []const u8) ConfigError!void {

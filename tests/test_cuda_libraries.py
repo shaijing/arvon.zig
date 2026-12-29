@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,75 @@ def isolated(script, *args, env=None):
 
 
 class CudaLibraryTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux dynamic loading")
+    def test_automatic_wheels_and_per_library_system_fallback(self):
+        import _ctypes
+
+        with tempfile.TemporaryDirectory() as root:
+            site = Path(root, "site-packages")
+            dist = Path(root, "dist-packages")
+            for lib in (
+                site / "nvidia/cu13/lib/libcurand.so.10",
+                site / "nvidia/cu13/lib/libcublasLt.so.13",
+                site / "nvidia/nccl/lib/libnccl.so.2",
+                dist / "cutensor/lib/libcutensor.so.2",
+            ):
+                lib.parent.mkdir(parents=True, exist_ok=True)
+                lib.symlink_to(_ctypes.__file__)
+            # The system candidates must not share a loaded wheel's inode.
+            for name in ("libcupti.so.13", "libcurand.so.10"):
+                shutil.copyfile(_ctypes.__file__, Path(root, name))
+            # A script directory is not a package installation directory.
+            unrelated = Path(root, "nvidia/cu13/lib")
+            unrelated.mkdir(parents=True)
+            (unrelated / "libcupti.so.13").symlink_to("missing")
+            (site / "zigo").symlink_to(Path(zigo.__file__).parent)
+            result = isolated(
+                """
+                import json, sys
+                # Isolate the fixture from any wheels in the actual interpreter.
+                sys.path[:] = [*sys.argv[1:], *(p for p in sys.path if not
+                    p.rstrip("/").endswith(("/site-packages", "/dist-packages")))]
+                import zigo as z
+                assert (z.Tensor([1]) + 1).tolist() == [2]
+                info = z.cuda_libraries("curand", "nccl", "cutensor", "cupti")
+                try:
+                    z.configure_cuda_libraries(policy="system")
+                except RuntimeError:
+                    print(json.dumps(info))
+                """,
+                root,
+                site,
+                dist,
+                env={**os.environ, "LD_LIBRARY_PATH": root},
+            )
+        for name in ("curand", "nccl", "cutensor"):
+            self.assertEqual(result[name]["source"], "directory", result[name])
+        self.assertEqual(result["cupti"]["source"], "system")
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux dynamic loading")
+    def test_automatic_paths_can_be_overridden_before_first_use(self):
+        with tempfile.TemporaryDirectory() as root:
+            site = Path(root, "site-packages")
+            lib = site / "nvidia/cuda_runtime/lib/libcudart.so.13"
+            lib.parent.mkdir(parents=True)
+            lib.symlink_to("missing")
+            script = """
+                import json, sys
+                sys.path.insert(0, sys.argv[1])
+                import zigo as z
+                z.cuda_libraries("driver")
+                if sys.argv[2] == "system":
+                    z.configure_cuda_libraries(policy="system")
+                z.cuda_available()
+                print(json.dumps(z.cuda_libraries("runtime")["runtime"]))
+            """
+            automatic = isolated(script, site, "automatic")
+            explicit = isolated(script, site, "system")
+        self.assertIn(str(lib), automatic["error"])
+        self.assertIn(explicit["source"], ("system", None))
+        self.assertNotIn(str(lib), explicit["error"] or "")
+
     def test_selective_diagnostics(self):
         info = zigo.cuda_libraries("nvrtc", "curand", "nvrtc")
         self.assertEqual(set(info), {"nvrtc", "curand"})

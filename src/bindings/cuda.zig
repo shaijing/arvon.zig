@@ -1,4 +1,4 @@
-//! Explicit probes and one-time path selection. No loading at Python import.
+//! Python wheel discovery, explicit overrides and CUDA library diagnostics.
 const std = @import("std");
 const py = @import("py");
 const pyz = @import("../python.zig");
@@ -16,6 +16,34 @@ fn text(obj: Obj) ?[]const u8 {
     const ptr = py.PyUnicode_AsUTF8AndSize(obj, &n);
     if (ptr == null) return null;
     return ptr[0..@intCast(n)];
+}
+
+/// Snapshot active installation directories in Python search order. In
+/// particular, don't implicitly load shared objects from the working directory
+/// or the directory containing the user's script.
+pub fn discoverWheelSites() void {
+    if (@import("builtin").os.tag != .linux) return;
+    const path = py.PySys_GetObject("path");
+    if (path == null or path.*.ob_type != &py.PyList_Type) return;
+    const allocator = std.heap.c_allocator;
+    var sites: std.ArrayList([]const u8) = .empty;
+    defer sites.deinit(allocator);
+    for (0..@intCast(py.PyList_Size(path))) |i| {
+        const item = py.PyList_GetItem(path, @intCast(i));
+        if (item.*.ob_type != &py.PyUnicode_Type) continue;
+        const entry = text(item) orelse {
+            // An unencodable sys.path entry must not break CPU-only imports.
+            py.PyErr_Clear();
+            continue;
+        };
+        const site = std.mem.trimEnd(u8, entry, "/");
+        if (site.len == 0 or site[0] != '/') continue;
+        if (!std.mem.endsWith(u8, site, "/site-packages") and !std.mem.endsWith(u8, site, "/dist-packages")) continue;
+        sites.append(allocator, site) catch return;
+    }
+    // The registry copies the strings. A previous interpreter or an explicit
+    // configuration can already own the process-wide loader.
+    loader.preferWheelSites(sites.items) catch return;
 }
 
 pub fn configure(_: Obj, args: Obj, kwargs: Obj) callconv(.c) Obj {
