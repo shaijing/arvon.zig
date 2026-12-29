@@ -39,13 +39,10 @@ class ExtensionTests(unittest.TestCase):
 
     def test_buffer_errors(self):
         for fn in [zigo.sum_i64, zigo.sum_squares]:
-            for bad in [[], memoryview(bytearray(8)).cast("q", shape=[1, 1])]:
-                with self.assertRaises(TypeError):
-                    fn(bad)
-            with self.assertRaises(BufferError):
-                fn(memoryview(array("q", range(4)))[::2])
             with self.assertRaises(TypeError):
-                fn(memoryview(bytearray(32)).cast("q", shape=[2, 2]))
+                fn([])
+            self.assertEqual(fn(memoryview(array("q", range(4)))[::2]), fn(array("q", [0, 2])))
+            self.assertEqual(fn(memoryview(bytearray(32)).cast("q", shape=[2, 2])), 0)
 
     def test_reduction_overflow(self):
         maximum = 2**63 - 1
@@ -312,7 +309,7 @@ class TensorTests(unittest.TestCase):
             self.assertEqual(a[0], 1)
 
     def test_invalid_input(self):
-        for value in [1, None, [object()], ["3"], iter([1, None])]:
+        for value in [None, [object()], ["3"], iter([1, None])]:
             with self.assertRaises(TypeError):
                 zigo.Tensor(value)
         with self.assertRaises(OverflowError):
@@ -366,7 +363,7 @@ class TensorTests(unittest.TestCase):
     def test_op_errors(self):
         a = zigo.Tensor([1, 0])
         with self.assertRaises(ValueError):
-            a + zigo.Tensor([1])
+            a + zigo.Tensor([1, 2, 3])
         with self.assertRaises(TypeError):
             a * object()
         with self.assertRaises(ZeroDivisionError):
@@ -390,6 +387,157 @@ class TensorTests(unittest.TestCase):
         for method in [empty.min, empty.max, empty.mean]:
             with self.assertRaises(ValueError):
                 method()
+
+
+class MultiDimensionalTests(unittest.TestCase):
+    def test_constructor_and_indexing(self):
+        a = zigo.Tensor([[1, 2.5, 3], (4, 5, 6)])
+        self.assertEqual((a.dtype, a.shape, a.strides), ("float64", (2, 3), (24, 8)))
+        self.assertEqual((len(a), a.ndim, a.dim(), a.numel(), a.nbytes), (2, 2, 2, 6, 48))
+        self.assertEqual((a.size(), a.size(-1), a.stride(), a.stride(0)), ((2, 3), 3, (3, 1), 3))
+        self.assertEqual(a[0, -2], 2.5)
+        self.assertIs(a[1].base, a)
+        self.assertEqual([row.tolist() for row in a], a.tolist())
+        self.assertEqual(a[None, ..., 1, None].shape, (1, 2, 1))
+        self.assertEqual(a[::-1, ::-2].tolist(), [[6, 4], [3, 1]])
+        self.assertEqual(memoryview(a.T).tolist(), a.T.tolist())
+        self.assertEqual(a[:, :0].tolist(), [[], []])
+        self.assertEqual(zigo.Tensor([[], []]).shape, (2, 0))
+        self.assertEqual(zigo.Tensor(range(2) for _ in range(3)).shape, (3, 2))
+        for bad in [[[1, 2], [3]], [[1], 2], [[], [[]]], [1, [2]]]:
+            with self.assertRaises(ValueError):
+                zigo.Tensor(bad)
+        for key in [(0, 1, 1), (1, 3), (Ellipsis, Ellipsis)]:
+            with self.assertRaises(IndexError):
+                a[key]
+
+    def test_scalar(self):
+        a = zigo.Tensor(4)
+        self.assertEqual((a.shape, a.stride(), a.numel(), a.item()), ((), (), 1, 4))
+        self.assertEqual(a.tolist(), 4)
+        self.assertEqual(memoryview(a).ndim, 0)
+        a[()] = 6
+        self.assertEqual(a[()], 6)
+        self.assertEqual(a.unsqueeze(0).tolist(), [6])
+        self.assertEqual(a.flatten().shape, (1,))
+        self.assertEqual((a + 2).shape, ())
+        with self.assertRaises(TypeError):
+            len(a)
+        with self.assertRaises(IndexError):
+            a[0]
+        with self.assertRaises(ValueError):
+            zigo.Tensor([1, 2]).item()
+
+    def test_layout_transforms(self):
+        root = zigo.Tensor(range(24))
+        a = root.view(2, -1, 4)
+        self.assertEqual(a.shape, (2, 3, 4))
+        self.assertTrue(a.is_contiguous())
+        self.assertIs(a.contiguous(), a)
+        v = a.transpose(-2, -1)
+        self.assertIs(v.base, root)
+        self.assertEqual(v.shape, (2, 4, 3))
+        self.assertEqual(v.stride(), (12, 1, 4))
+        self.assertEqual(v.tolist(), a.permute((0, -1, 1)).tolist())
+        self.assertEqual(v.flatten(1).shape, (2, 12))
+        self.assertFalse(v.is_contiguous())
+        self.assertTrue(v.contiguous().is_contiguous())
+        with self.assertRaises(ValueError):
+            v.view(-1)
+        c = v.reshape(-1)
+        self.assertEqual(c.tolist(), [a[i, k, j] for i in range(2) for j in range(4) for k in range(3)])
+        c[0] = 100
+        self.assertEqual(a[0, 0, 0], 0)
+        a[:, :, ::2].view(-1)[1] = 101
+        self.assertEqual(root[2], 101)
+        self.assertEqual(a.unsqueeze(0).unsqueeze(-1).squeeze().shape, a.shape)
+        self.assertEqual(a.unsqueeze(0).squeeze(dim=1).shape, (1, 2, 3, 4))
+        self.assertEqual(a.view("uint8").shape, (2, 3, 32))
+        self.assertEqual(a.view("uint8").view("int64").tolist(), a.tolist())
+        for bad in [(2, 13), (-1, -1), (-2,), (1,) * 33, (2**62, 8)]:
+            with self.assertRaises(ValueError):
+                a.reshape(bad)
+        with self.assertRaises(ValueError):
+            a.permute(0, 1, 1)
+        with self.assertRaises(IndexError):
+            a.transpose(0, 3)
+        with self.assertRaises(ValueError):
+            zigo.Tensor([]).reshape(0, -1)
+
+    def test_broadcast_and_write(self):
+        a = zigo.Tensor([[1], [2]])
+        b = zigo.Tensor([3, 4, 5])
+        self.assertEqual((a + b).tolist(), [[4, 5, 6], [5, 6, 7]])
+        self.assertEqual((b - a).tolist(), [[2, 3, 4], [1, 2, 3]])
+        v = a.expand(-1, 3)
+        self.assertEqual(v.strides, (8, 0))
+        self.assertFalse(v.writable)
+        with self.assertRaises(ValueError):
+            v.fill_(0)
+        with self.assertRaises(ValueError):
+            a += b
+        t = zigo.Tensor(range(12)).reshape(2, 2, 3)
+        t[:, 1] = b
+        t[..., 0] += 1
+        self.assertEqual(t[:, 1].tolist(), [[4, 4, 5], [4, 4, 5]])
+        t.copy_(a)
+        self.assertEqual(t[0].tolist(), [[1] * 3, [2] * 3])
+        t[:, :, 1:] = [[7, 8], [9, 10]]
+        self.assertEqual(t[1].tolist(), [[1, 7, 8], [2, 9, 10]])
+        t += t[:, :, :1]
+        self.assertEqual(t[1].tolist(), [[2, 8, 9], [4, 11, 12]])
+        x = zigo.Tensor([[1, 2], [3, 4]])
+        x[:] = x.T
+        self.assertEqual(x.tolist(), [[1, 3], [2, 4]])
+        self.assertEqual((zigo.Tensor([[], []]) + a).shape, (2, 0))
+
+    def test_reductions(self):
+        t = zigo.Tensor(range(24), "int16").reshape(2, 3, 4)
+        self.assertEqual(t.sum(), 276)
+        self.assertEqual(t.sum(dim=0).dtype, "int64")
+        self.assertEqual(t.sum(-1).tolist(), [[6, 22, 38], [54, 70, 86]])
+        self.assertEqual(t[..., ::-1].mean((0, 2), keepdim=True).tolist(), [[[7.5], [11.5], [15.5]]])
+        self.assertEqual(t.T.max(1).tolist(), [[8, 20], [9, 21], [10, 22], [11, 23]])
+        self.assertEqual(t.sum_squares((0, 1, 2)).item(), sum(i*i for i in range(24)))
+        self.assertEqual(t.min(keepdim=True).shape, (1, 1, 1))
+        self.assertEqual(zigo.Tensor([[], []]).sum(1).tolist(), [0, 0])
+        with self.assertRaises(ValueError):
+            t.sum((0, -3))
+        with self.assertRaises(IndexError):
+            t.mean(dim=3)
+
+    def test_matmul(self):
+        a = zigo.Tensor([[1, 2, 3], [4, 5, 6]])
+        b = zigo.Tensor([1, 2, 3])
+        self.assertEqual((b @ b).item(), 14)
+        self.assertEqual((a @ b).tolist(), [14, 32])
+        self.assertEqual((b @ a.T).tolist(), [14, 32])
+        self.assertEqual(a.matmul(a.T).tolist(), [[14, 32], [32, 77]])
+        self.assertEqual((a.expand(3, 2, 3) @ a.T).shape, (3, 2, 2))
+        empty = zigo.Tensor([[], []])
+        self.assertEqual((empty @ empty.T).tolist(), [[0, 0], [0, 0]])
+        with self.assertRaises(ValueError):
+            a @ a
+        with self.assertRaises(OverflowError):
+            zigo.Tensor([127], "int8") @ zigo.Tensor([2], "int8")
+
+    def test_torch(self):
+        try:
+            import torch
+        except ModuleNotFoundError:
+            self.skipTest("install PyTorch for multidimensional DLPack tests")
+        x = torch.arange(24, dtype=torch.bfloat16).reshape(2, 3, 4).transpose(1, 2)
+        t = zigo.Tensor.from_dlpack(x)
+        self.assertEqual(t.stride(), x.stride())
+        self.assertEqual(t.tolist(), x.tolist())
+        self.assertEqual((t @ t.transpose(-1, -2)).tolist(), (x @ x.transpose(-1, -2)).tolist())
+        self.assertEqual(t.mean(1).tolist(), x.mean(1).tolist())
+        out = torch.from_dlpack(t)
+        self.assertEqual(out.shape, x.shape)
+        if t.writable:
+            self.assertEqual(out.data_ptr(), x.data_ptr())
+            t[:, 1, 0] = -1
+            self.assertEqual(x[1, 1, 0].item(), -1)
 
 
 class MutationTests(unittest.TestCase):
@@ -498,7 +646,7 @@ class MutationTests(unittest.TestCase):
             (operator.itruediv, 2, TypeError),
             (operator.iadd, 1.5, TypeError),
             (operator.iadd, zigo.Tensor([2, 1], "int16"), OverflowError),
-            (operator.iadd, zigo.Tensor([2]), ValueError),
+            (operator.iadd, zigo.Tensor([2, 3, 4]), ValueError),
         ]:
             with self.assertRaises(error):
                 op(a, value)
@@ -749,8 +897,9 @@ class BorrowTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             zigo.Tensor.from_buffer([1, 2])
         wrong = array("d", [1.0])
-        with self.assertRaises(TypeError):
-            zigo.Tensor.from_buffer(memoryview(wrong).cast("B").cast("d", shape=[1, 1]))
+        view = zigo.Tensor.from_buffer(memoryview(wrong).cast("B").cast("d", shape=[1, 1]))
+        self.assertEqual(view.shape, (1, 1))
+        del view
         wrong.append(2.0)
         a = zigo.Tensor.from_buffer(array("q"))
         self.assertEqual(a.tolist(), [])
@@ -759,6 +908,27 @@ class BorrowTests(unittest.TestCase):
 
 @unittest.skipIf(np is None, "install zigo[numpy] for NumPy interoperability tests")
 class NumPyTests(unittest.TestCase):
+    def test_multidimensional_layouts(self):
+        x = np.arange(120).reshape(2, 3, 4, 5)
+        for raw in [x, x.T, x[::-1, :, 1::2, ::-2], x[:0], np.array(3)]:
+            for load in [zigo.Tensor, zigo.Tensor.from_buffer, zigo.Tensor.from_dlpack]:
+                t = load(raw)
+                self.assertEqual(t.shape, raw.shape)
+                self.assertEqual(t.tolist(), raw.tolist())
+                self.assertEqual(t.copy().shape, raw.shape)
+                self.assertEqual(t.astype("float32").shape, raw.shape)
+                if raw.size and load != zigo.Tensor:
+                    self.assertEqual(t.strides, raw.strides)
+                    self.assertTrue(np.shares_memory(raw, np.asarray(t)))
+                    self.assertTrue(np.shares_memory(raw, np.from_dlpack(t, copy=False)))
+        raw = x[::-1, :, ::-1, ::2]
+        t = zigo.Tensor.from_buffer(raw)
+        t[1, :, :, 1] += 10
+        np.testing.assert_array_equal(raw, t.tolist())
+        np.testing.assert_array_equal(t.sum((0, 2)), raw.sum((0, 2)))
+        np.testing.assert_array_equal(t @ t.transpose(-1, -2), raw @ raw.swapaxes(-1, -2))
+        self.assertEqual(zigo.Tensor.from_buffer(x, dtype="uint8").shape, (x.nbytes,))
+
     def test_write_through(self):
         raw = np.arange(5, dtype=np.int64)
         a = zigo.Tensor.from_buffer(raw)
@@ -813,8 +983,7 @@ class NumPyTests(unittest.TestCase):
         del a
         gc.collect()
         self.assertIsNone(ref())
-        with self.assertRaises(BufferError):
-            zigo.Tensor.from_dlpack(np.zeros((2, 2)))
+        self.assertEqual(zigo.Tensor.from_dlpack(np.zeros((2, 2))).shape, (2, 2))
         self.assertEqual(np.from_dlpack(zigo.Tensor([]), copy=False).size, 0)
 
     def test_bfloat16_raw_numpy(self):
@@ -950,11 +1119,11 @@ class NumPyTests(unittest.TestCase):
         for dtype in [np.dtype("i8").newbyteorder("S"), np.dtype("c8").newbyteorder("S")]:
             with self.subTest(dtype=dtype), self.assertRaises(TypeError):
                 zigo.Tensor.from_buffer(np.arange(4, dtype=dtype))
-        with self.assertRaises(TypeError):
-            zigo.Tensor.from_buffer(np.zeros((2, 3), dtype=np.int64))
+        self.assertEqual(zigo.Tensor.from_buffer(np.zeros((2, 3), dtype=np.int64)).shape, (2, 3))
         strided = np.arange(6, dtype=np.int64)[::2]
+        self.assertEqual(zigo.Tensor.from_buffer(strided).strides, strided.strides)
         with self.assertRaises(BufferError):
-            zigo.Tensor.from_buffer(strided)
+            zigo.Tensor.from_buffer(strided, count=1)
         self.assertEqual(zigo.Tensor(strided).tolist(), [0, 2, 4])
 
 

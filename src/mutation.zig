@@ -6,7 +6,7 @@ const View = core.TensorView;
 
 pub fn sameLayout(a: View, b: View) bool {
     return a.dtype == b.dtype and a.first() == b.first() and
-        a.len() == b.len() and a.strides[0] == b.strides[0];
+        std.mem.eql(isize, a.dims(), b.dims()) and std.mem.eql(isize, a.strides[0..a.ndim], b.strides[0..b.ndim]);
 }
 
 pub fn fill(dst: View, value: anytype) void {

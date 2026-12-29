@@ -32,7 +32,7 @@ zig build test
 
 ## Zig 原生张量
 
-`zigo.Tensor` 是一维、定长、默认可写的数值张量。它接受列表、元组、
+`zigo.Tensor` 是支持多维、默认可写的数值张量。它接受列表、元组、
 `range`、生成器和其他数值可迭代对象。无参数构造得到空张量。
 
 ```python
@@ -55,17 +55,78 @@ assert not view.readonly and view.format == "q"
 独立的 `Storage` 管理。切片共享存储，读取时无需复制。
 反复计算时请复用同一个张量，避免每次都从列表重新构造。
 
-- `+`、`-`、`*`、`/`、`//` 支持等长张量之间的逐元素运算和双向标量运算。
+- `+`、`-`、`*`、`/`、`//` 支持可广播张量之间的逐元素运算和双向标量运算。
   算术运算返回独立张量。`//` 向下取整，复数不支持此运算。`/` 返回浮点或复数张量。
-- 张量长度不等抛出 ValueError，整数越界抛出 OverflowError，除零抛出 ZeroDivisionError。
+- 形状无法广播时抛出 ValueError，整数越界抛出 OverflowError，除零抛出 ZeroDivisionError。
 - 空张量求和、平方和得到 0，求最小值、最大值或平均值抛出 ValueError。
   `mean()` 返回 Python 浮点数或复数。
+
+## 多维张量
+
+支持标量（0 维）到 32 维。嵌套列表和元组需要形状规整，构造时自动推断形状和
+元素类型。`Tensor(5)` 是标量，`Tensor([5])` 是长度为 1 的向量。
+
+```python
+from zigo import Tensor
+
+a = Tensor([[1, 2, 3], [4, 5, 6]])
+assert a.shape == a.size() == (2, 3)
+assert a.ndim == a.dim() == 2
+assert len(a) == 2 and a.numel() == 6
+assert a.strides == (24, 8)   # 字节
+assert a.stride() == (3, 1)   # 元素
+assert a[1, -1] == 6
+assert a[:, 1].tolist() == [2, 5]
+assert a[None, ..., 1:].shape == (1, 2, 2)
+
+b = a.transpose(0, 1)
+b[1, 0] = 20
+assert a[0, 1] == 20
+assert b.T.tolist() == a.tolist()
+assert not b.is_contiguous()
+assert b.contiguous().is_contiguous()
+```
+
+- `len(t)` 返回第一个维度的大小，标量不支持 `len()`。迭代多维张量会沿第一维
+  产生共享存储的子张量。完整整数索引返回 Python 标量，`item()` 提取唯一元素。
+- 支持整数、步长切片、`...` 和 `None` 的组合。不支持布尔掩码或索引数组。
+- `view(2, -1)` 和 `view((2, -1))` 只修改形状和步长，不能共享内存时抛出
+  ValueError。`reshape()` 允许在必要时复制。形状中至多一个 `-1` 用于推断维度。
+  传入类型时，`view("float32")` 仍然按位重解释数据。
+- `transpose(dim0, dim1)` 交换两个轴，`permute(*dims)` 指定轴顺序，`.T`
+  反转所有轴。`squeeze()` 移除大小为 1 的维度，`unsqueeze(dim)` 插入新维度。
+  `flatten(start_dim=0, end_dim=-1)` 合并连续的一组轴。
+
+### 广播、按轴归约和矩阵乘法
+
+```python
+from zigo import Tensor
+
+x = Tensor(range(24)).reshape(2, 3, 4)
+y = x + Tensor([10, 20, 30, 40])
+assert y[0, 0].tolist() == [10, 21, 32, 43]
+assert x.sum(dim=-1).tolist() == [[6, 22, 38], [54, 70, 86]]
+assert x.mean(dim=(0, 2), keepdim=True).shape == (1, 3, 1)
+assert (x @ x.transpose(-2, -1)).shape == (2, 3, 3)
+assert (Tensor([1, 2]) @ Tensor([3, 4])).item() == 11
+```
+
+从末尾对齐各轴，大小相同或其中一方为 1 时可以广播。原地操作和赋值不能扩大目标
+形状。`expand()` 通过零步长共享内存，多位置指向同一元素时视图只读。
+要独立修改每个位置，先调用 `copy()`。
+
+`sum`、`sum_squares`、`mean`、`min` 和 `max` 无参数时仍返回 Python 标量。
+指定 `dim` 或 `keepdim=True` 时返回张量。`dim` 可以是负数或多个轴的元组。
+`min` 和 `max` 只返回值。整数求和使用 64 位输出，整数均值返回 float64。
+
+`@` 和 `matmul()` 支持向量点积、矩阵与向量相乘、矩阵乘法和批次维广播。
+向量点积得到 0 维张量。整数使用溢出检查，float16 和 BF16 使用 float32 累加。
 
 ## 修改张量与写权限
 
 `Tensor(data)`、`copy()`、`astype()` 和普通算术结果拥有独立的可写内存。
-索引和切片赋值直接写回原存储。切片的右侧可以是标量、等长序列或张量，
-长度为 1 的序列或张量会广播到整个目标。张量长度固定，不能删除元素。
+索引和切片赋值直接写回原存储。切片的右侧可以是标量、序列或张量，
+形状需要能广播到目标视图。不能删除元素。
 
 ```python
 from zigo import Tensor
@@ -94,7 +155,7 @@ a.writable = True
   已有视图或已导出缓冲区的写权限。通过 `readonly()` 创建的视图不能解除只读。
   需要独立快照时用 `a.copy()`。
 - `+=`、`-=`、`*=`、`/=`、`//=` 及对应的 `add_()`、`sub_()`、`mul_()`、
-  `div_()`、`floor_div_()` 支持标量和等长张量。原地运算保留目标的类型和存储，
+  `div_()`、`floor_div_()` 支持标量和可广播张量。原地运算保留目标的类型和存储，
   下划线方法返回自身。`fill_()` 填入标量，`zero_()` 清零，`copy_()` 写入新值。
 - 原地算术拒绝将浮点结果写回整数、复数结果写回实数等不兼容转换。
   例如整数张量可用 `//=`，使用 `/=` 会抛出 TypeError。整数溢出、除零或赋值
@@ -167,7 +228,7 @@ assert (a + a.astype("float16")).dtype == "float32"
 Python 的标准缓冲区格式没有 BF16 编码，直接调用 `memoryview(a)` 会抛出
 BufferError。使用 `bf16_bits()` 可获得共享内存的 uint16 视图，保留所有
 原始位，包括 NaN 载荷。反向使用 `Tensor.from_bf16_bits(raw)`，可传入 uint16
-的 zigo 张量或一维连续、原生字节序的 uint16 缓冲区。这两个接口只改变解释方式。
+的 zigo 张量或原生字节序的 uint16 缓冲区。这两个接口只改变解释方式。
 需要按数值转换时使用 `astype()`。
 
 ```python
@@ -188,8 +249,8 @@ assert not memoryview(a.bf16_bits()).readonly
 ### 按位查看和借用原始字节
 
 `a.view(dtype)` 共享内存，`a.astype(dtype)` 按数值转换并分配新张量。
-元素宽度相同时，视图保留原有的偏移和步长，包括负步长。改变宽度要求数据
-连续，且总字节数能被新元素宽度整除。
+元素宽度相同时，视图保留原有的偏移和步长，包括负步长。改变宽度要求最后一维
+连续，最后一维的字节数和其他维度的步长都能被新元素宽度整除。
 
 `Tensor.from_buffer(source, dtype=None, count=-1, offset=0)` 显式指定
 `dtype` 时，按本机字节序解释 C 连续的原始字节，忽略源类型和形状。
@@ -213,7 +274,7 @@ assert a[0] == 3.0
 
 ### DLPack 与 PyTorch
 
-`Tensor.from_dlpack(source)` 接受一维 CPU 张量或只能消费一次的 DLPack
+`Tensor.from_dlpack(source)` 接受多维 CPU 张量或只能消费一次的 DLPack
 胶囊。zigo 直接借用张量的内存，保留步长，最后一个视图销毁时释放借用。
 支持 BF16，无需经过 NumPy 或转换为 float32。PyTorch 和 NumPy 都是可选的。
 
@@ -291,8 +352,8 @@ assert c.base is None and c.strides == (8,)
 ```
 
 切片和 `view(dtype)` 的 `base` 指向根张量。通过缓冲区借用的根张量，其 `base` 指向缓冲区导出对象。自有内存和外部 DLPack 导入的根张量的 `base` 为 `None`。
-`offset` 相对于底层存储的起始地址。第 i 个元素的字节位置为
-`offset + i * strides[0]`。当前 `ndim` 为 1，`itemsize` 由 `dtype` 决定。上述属性只读。
+`offset` 相对于底层存储的起始地址。索引 `idx` 的字节位置为
+`offset + sum(i * s for i, s in zip(idx, strides))`。`itemsize` 由 `dtype` 决定。上述属性只读。
 
 切片会保留整块底层内存。若只想长期保留一个小片段，使用 `a[start:stop].copy()`
 创建独立连续张量。只要仍有视图引用借用的存储，源数据的修改就能被视图看到。
@@ -324,10 +385,10 @@ view[1] = 42
 assert source[1] == a[1] == 42
 ```
 
-未指定 `dtype` 时，`Tensor.from_buffer()` 对外部输入只接受一维、C 连续、原生字节序且类型受支持的缓冲区，
-也支持标准库的 `array("q")` 和兼容的 `memoryview`。类型、维度或字节序不符
-会抛出 TypeError，非连续输入会抛出 BufferError。需要转换时可先显式调用
-`np.ascontiguousarray(data)`，这一步可能复制数据。
+默认情况下，`Tensor.from_buffer(source)` 保留源形状和字节步长，支持转置、
+反向切片等非连续布局。源必须提供受支持的原生字节序数值格式。指定 `dtype`、
+非默认 `count` 或非零 `offset` 时按一维字节范围借用，要求 C 连续。
+无法确认元素互不重叠的布局会保守地设为只读。
 
 借用期间，张量会持有源缓冲区，删除源变量不会使视图失效。源数组仍可修改，
 共享内存时请避免并发读写，不要用 `resize(refcheck=False)` 强制重新分配源内存。
@@ -348,7 +409,7 @@ assert zigo.sum_squares(values) == 25
 
 `sum_i64` 仅接受 `int64`。`sum_squares` 和张量方法 `a.sum()`、`a.sum_squares()`
 支持所有已列出的类型。两个模块函数都接受带步长的 `zigo.Tensor` 视图，
-外部缓冲区需为一维、连续、原生字节序。空张量的求和与平方和为 0。
+外部缓冲区可使用多维步长，需为原生字节序。空张量的求和与平方和为 0。
 
 ```sh
 uv sync --reinstall-package zigo
@@ -389,7 +450,9 @@ uv build
 - `src/scalar.zig` 处理 Python 标量与 Zig 数值之间的转换。
 - `src/storage.zig` 管理自有内存和借用缓冲区的生命周期。
 - `src/dlpack.zig` 处理 CPU 张量与 DLPack 胶囊之间的导入和导出。
-- `src/tensor_view.zig` 负责一维布局、切片组合和元素寻址。
+- `src/tensor_view.zig` 负责多维布局、广播、切片组合和元素寻址。
+- `src/dimensions.zig` 解析嵌套序列、维度参数和多维索引。
+- `src/matmul.zig` 实现向量、矩阵和批量矩阵乘法。
 - `src/tensor.zig` 定义原生张量类型、序列接口、运算符和视图权限。
 - `src/mutation.zig` 实现填充、复制和原地算术。
 - `src/root.zig` 实现数值运算和统计计算。

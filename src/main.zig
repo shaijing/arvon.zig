@@ -5,8 +5,8 @@ const Buffer = @import("buffer.zig").Buffer;
 const zigo = @import("zigo");
 
 const native = pyz.Module("zigo._native", &.{
-    pyz.unaryMethod("sum_i64", sum, "Sum a Tensor view or contiguous int64 buffer."),
-    pyz.unaryMethod("sum_squares", sumSquares, "Sum squares of a Tensor view or contiguous numeric buffer."),
+    pyz.unaryMethod("sum_i64", sum, "Sum a Tensor view or strided int64 buffer."),
+    pyz.unaryMethod("sum_squares", sumSquares, "Sum squares of a Tensor view or strided numeric buffer."),
 });
 
 export fn PyInit__native() callconv(.c) pyz.Object {
@@ -32,7 +32,7 @@ fn reduce(obj: pyz.Object, comptime operation: zigo.Reduction) pyz.Object {
     const native_view = tensor.tensorView(obj);
     const view = native_view orelse blk: {
         if (!buffer.acquire(obj, null)) return null;
-        break :blk zigo.TensorView.fromBytes(buffer.bytes(), buffer.dtype);
+        break :blk buffer.layout() orelse return null;
     };
     defer if (native_view == null) buffer.release();
     if (operation == .sum and view.dtype != .int64) return pyz.fail(py.PyExc_TypeError, "sum_i64 requires int64");

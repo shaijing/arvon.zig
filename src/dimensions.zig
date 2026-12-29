@@ -1,0 +1,166 @@
+//! Python shape arguments, rectangular input sequences and basic indexing.
+const std = @import("std");
+const py = @import("py");
+const pyz = @import("python.zig");
+const View = @import("zigo").TensorView;
+const Object = pyz.Object;
+
+pub fn tuple(values: []const isize) Object {
+    const result = py.PyTuple_New(@intCast(values.len));
+    if (result == null) return null;
+    for (values, 0..) |v, i| {
+        const value = py.PyLong_FromSsize_t(v);
+        if (value == null or py.PyTuple_SetItem(result, @intCast(i), value) != 0) {
+            pyz.decref(result);
+            return null;
+        }
+    }
+    return result;
+}
+
+pub fn axis(value: isize, rank: usize) ?usize {
+    const n: isize = @intCast(rank);
+    if (value < -n or value >= n) {
+        py.PyErr_SetString(py.PyExc_IndexError, "dimension out of range");
+        return null;
+    }
+    return @intCast(if (value < 0) n + value else value);
+}
+
+pub fn integer(obj: Object) ?isize {
+    const v = py.PyNumber_AsSsize_t(obj, py.PyExc_OverflowError);
+    if (v == -1 and py.PyErr_Occurred() != null) return null;
+    return v;
+}
+
+pub fn sequence(obj: Object) bool {
+    const t = obj.*.ob_type;
+    return t == &py.PyList_Type or t == &py.PyTuple_Type or t == &py.PyRange_Type;
+}
+
+pub fn parse(args: Object, buf: *View.Axes) ?[]isize {
+    var seq = args;
+    if (py.PyTuple_Size(args) == 1) {
+        const arg = py.PyTuple_GetItem(args, 0);
+        if (sequence(arg)) seq = arg;
+    }
+    const n = py.PyObject_Size(seq);
+    if (n < 0) return null;
+    if (n > View.max_rank) {
+        py.PyErr_SetString(py.PyExc_ValueError, "at most 32 dimensions are supported");
+        return null;
+    }
+    for (0..@intCast(n)) |i| {
+        const item = py.PySequence_GetItem(seq, @intCast(i));
+        if (item == null) return null;
+        defer pyz.decref(item);
+        buf[i] = integer(item) orelse return null;
+    }
+    return buf[0..@intCast(n)];
+}
+
+pub fn infer(shape: []isize, view: View) bool {
+    var unknown: ?usize = null;
+    for (shape, 0..) |d, i| {
+        if (d == -1) {
+            if (unknown != null) return false;
+            unknown = i;
+            shape[i] = 1;
+        }
+    }
+    const n = View.count(shape, view.dtype.width()) orelse return false;
+    if (unknown) |k| {
+        if (n == 0 or view.len() % n != 0) return false;
+        shape[k] = @intCast(view.len() / n);
+    }
+    return (View.count(shape, view.dtype.width()) orelse return false) == view.len();
+}
+
+pub const Nested = struct {
+    shape: View.Axes = View.zeros,
+    rank: usize = 0,
+    leaves: ?usize = null,
+
+    pub fn flatten(self: *Nested, obj: Object, depth: usize, flat: Object) bool {
+        if (!sequence(obj)) {
+            if (depth != self.rank or (self.leaves != null and self.leaves.? != depth)) return ragged();
+            self.leaves = depth;
+            return py.PyList_Append(flat, obj) == 0;
+        }
+        if (depth == View.max_rank or (self.leaves != null and depth >= self.leaves.?)) return ragged();
+        const n = py.PyObject_Size(obj);
+        if (n < 0) return false;
+        if (depth == self.rank) {
+            self.shape[depth] = n;
+            self.rank += 1;
+        } else if (self.shape[depth] != n) return ragged();
+        for (0..@intCast(n)) |i| {
+            const child = py.PySequence_GetItem(obj, @intCast(i));
+            if (child == null) return false;
+            defer pyz.decref(child);
+            if (!self.flatten(child, depth + 1, flat)) return false;
+        }
+        return true;
+    }
+
+    fn ragged() bool {
+        py.PyErr_SetString(py.PyExc_ValueError, "expected rectangular input with at most 32 dimensions");
+        return false;
+    }
+};
+
+fn keyAt(key: Object, i: isize) Object {
+    return if (key.*.ob_type == &py.PyTuple_Type) py.PyTuple_GetItem(key, i) else key;
+}
+
+pub fn selected(src: View, key: Object) ?View {
+    const n = if (key.*.ob_type == &py.PyTuple_Type) py.PyTuple_Size(key) else 1;
+    var consumed: usize = 0;
+    var ellipsis = false;
+    for (0..@intCast(n)) |i| {
+        const k = keyAt(key, @intCast(i));
+        if (k == &py._Py_EllipsisObject) {
+            if (ellipsis) {
+                py.PyErr_SetString(py.PyExc_IndexError, "only one ellipsis is allowed");
+                return null;
+            }
+            ellipsis = true;
+        } else if (k != &py._Py_NoneStruct) consumed += 1;
+    }
+    if (consumed > src.ndim) {
+        py.PyErr_SetString(py.PyExc_IndexError, "too many indices for Tensor");
+        return null;
+    }
+    var v = src;
+    var dim: usize = 0;
+    for (0..@intCast(n)) |i| {
+        const k = keyAt(key, @intCast(i));
+        if (k == &py._Py_EllipsisObject) {
+            dim += src.ndim - consumed;
+        } else if (k == &py._Py_NoneStruct) {
+            v = v.insert(dim) orelse {
+                py.PyErr_SetString(py.PyExc_IndexError, "too many dimensions");
+                return null;
+            };
+            dim += 1;
+        } else if (k.*.ob_type == &py.PySlice_Type) {
+            var start: isize = undefined;
+            var stop: isize = undefined;
+            var step: isize = undefined;
+            if (py.PySlice_Unpack(k, &start, &stop, &step) != 0) return null;
+            const size = py.PySlice_AdjustIndices(v.shape[dim], &start, &stop, step);
+            v = v.sliceAxis(dim, start, size, step);
+            dim += 1;
+        } else {
+            var pos = py.PyNumber_AsSsize_t(k, py.PyExc_IndexError);
+            if (pos == -1 and py.PyErr_Occurred() != null) return null;
+            if (pos < 0) pos += v.shape[dim];
+            if (pos < 0 or pos >= v.shape[dim]) {
+                py.PyErr_SetString(py.PyExc_IndexError, "Tensor index out of range");
+                return null;
+            }
+            v = v.select(dim, pos);
+        }
+    }
+    return v;
+}

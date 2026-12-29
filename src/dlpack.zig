@@ -90,8 +90,8 @@ fn Export(comptime T: type) type {
     return struct {
         managed: T,
         owner: Object,
-        shape: i64,
-        stride: i64,
+        shape: [core.TensorView.max_rank]i64,
+        stride: [core.TensorView.max_rank]i64,
 
         fn destroy(ptr: *T) callconv(.c) void {
             const box: *@This() = @ptrCast(@alignCast(ptr.manager_ctx.?));
@@ -107,14 +107,16 @@ fn Export(comptime T: type) type {
             const box = allocator.create(@This()) catch return py.PyErr_NoMemory();
             py.Py_IncRef(owner);
             box.owner = owner;
-            box.shape = view.shape[0];
-            box.stride = @divExact(view.strides[0], @as(isize, @intCast(view.dtype.width())));
+            for (view.dims(), 0..) |d, i| {
+                box.shape[i] = d;
+                box.stride[i] = @divExact(view.strides[i], @as(isize, @intCast(view.dtype.width())));
+            }
             box.managed.manager_ctx = box;
             box.managed.deleter = destroy;
             box.managed.dl_tensor = .{
                 .data = if (view.len() == 0) null else @constCast(view.first()),
                 .device = .{ .kind = 1, .id = 0 },
-                .ndim = 1,
+                .ndim = @intCast(view.ndim),
                 .dtype = DataType.encode(view.dtype),
                 .shape = &box.shape,
                 .strides = &box.stride,
@@ -168,7 +170,12 @@ pub const Request = struct {
         const versioned = version != none and (pair(version) orelse return null)[0] >= 1;
         // Default to snapshots for read-only or reversed data. Some consumers
         // ignore READ_ONLY or cannot represent negative strides.
-        const want_copy = if (copy == none) !view.writable or view.strides[0] < 0 else py.PyObject_IsTrue(copy) != 0;
+        var aligned = true;
+        for (view.strides[0..view.ndim]) |stride| {
+            if (@rem(stride, @as(isize, @intCast(view.dtype.width()))) != 0) aligned = false;
+        }
+        const want_copy = if (copy == none) !view.writable or view.hasNegativeStride() or !aligned else py.PyObject_IsTrue(copy) != 0;
+        if (!want_copy and !aligned) return failure(Request, "DLPack requires whole-element strides");
         if (!versioned and !want_copy and !view.writable) return failure(Request, "read-only sharing requires DLPack 1.0");
         return .{ .versioned = versioned, .copy = want_copy };
     }
@@ -232,27 +239,19 @@ pub fn consume(source: Object) ?Import {
         },
     };
     if (tensor.device.kind != 1 or tensor.device.id != 0) return failure(Import, "expected a CPU tensor");
-    if (tensor.ndim != 1 or tensor.shape == null) return failure(Import, "expected a one-dimensional tensor");
+    if (tensor.ndim < 0 or tensor.ndim > core.TensorView.max_rank or (tensor.ndim > 0 and tensor.shape == null))
+        return failure(Import, "invalid DLPack rank or shape");
     const dtype = tensor.dtype.decode() orelse return failure(Import, "unsupported DLPack dtype");
-    const width: isize = @intCast(dtype.width());
-    const n = std.math.cast(isize, tensor.shape[0]) orelse return failure(Import, "invalid DLPack length");
-    if (n < 0 or n > @divTrunc(std.math.maxInt(isize), width)) return failure(Import, "invalid DLPack length");
-    const step = if (tensor.strides == null) 1 else tensor.strides[0];
-    const stride = std.math.cast(isize, @as(i128, step) * width) orelse return failure(Import, "invalid DLPack stride");
-    const delta = @as(i128, stride) * @max(0, n - 1);
-    // Use the lowest address as the storage origin, even for reversed slices.
-    const first = @as(i128, @intFromPtr(tensor.data)) + tensor.byte_offset;
-    const low = first + @min(delta, 0);
-    if (@abs(delta) + dtype.width() > std.math.maxInt(isize) or
-        (n > 0 and (tensor.data == null or low <= 0 or first + @max(delta, 0) + width - 1 > std.math.maxInt(usize))))
-        return failure(Import, "invalid DLPack address range");
-    const view: core.TensorView = .{
-        .data = if (n == 0) (&[_]u8{}).ptr else @ptrFromInt(@as(usize, @intCast(low))),
-        .offset = @intCast(first - low),
-        .shape = .{n},
-        .strides = .{stride},
-        .dtype = dtype,
-    };
+    const rank: usize = @intCast(tensor.ndim);
+    var shape: core.TensorView.Axes = undefined;
+    var strides: core.TensorView.Axes = undefined;
+    for (0..rank) |i| {
+        shape[i] = std.math.cast(isize, tensor.shape[i]) orelse return failure(Import, "invalid DLPack dimension");
+        if (tensor.strides != null) strides[i] = std.math.cast(isize, @as(i128, tensor.strides[i]) * dtype.width()) orelse return failure(Import, "invalid DLPack stride");
+    }
+    const first = if (tensor.data == null) 0 else @as(i128, @intFromPtr(tensor.data)) + tensor.byte_offset;
+    const view = core.TensorView.external(dtype, first, shape[0..rank], if (tensor.strides == null) &.{} else strides[0..rank]) orelse
+        return failure(Import, "invalid DLPack layout");
     const used = if (managed == .legacy) "used_dltensor" else "used_dltensor_versioned";
     if (py.PyCapsule_SetName(capsule, used) != 0) return null;
     return .{ .managed = managed, .view = view };
