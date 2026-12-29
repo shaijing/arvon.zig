@@ -1,9 +1,9 @@
 //! CPU subset of the DLPack 1.0 ABI, including legacy capsules.
 const std = @import("std");
-const c = @import("py");
-const py = @import("python.zig");
+const py = @import("py");
+const pyz = @import("python.zig");
 const core = @import("zigo");
-const Object = py.Object;
+const Object = pyz.Object;
 const allocator = std.heap.c_allocator;
 
 const Device = extern struct { kind: c_int, id: i32 };
@@ -60,10 +60,10 @@ pub const Managed = union(enum) {
     versioned: *Versioned,
 
     fn get(capsule: Object) ?Managed {
-        if (c.PyCapsule_IsValid(capsule, "dltensor_versioned") != 0)
-            return .{ .versioned = @ptrCast(@alignCast(c.PyCapsule_GetPointer(capsule, "dltensor_versioned").?)) };
-        if (c.PyCapsule_IsValid(capsule, "dltensor") != 0)
-            return .{ .legacy = @ptrCast(@alignCast(c.PyCapsule_GetPointer(capsule, "dltensor").?)) };
+        if (py.PyCapsule_IsValid(capsule, "dltensor_versioned") != 0)
+            return .{ .versioned = @ptrCast(@alignCast(py.PyCapsule_GetPointer(capsule, "dltensor_versioned").?)) };
+        if (py.PyCapsule_IsValid(capsule, "dltensor") != 0)
+            return .{ .legacy = @ptrCast(@alignCast(py.PyCapsule_GetPointer(capsule, "dltensor").?)) };
         return null;
     }
 
@@ -90,15 +90,15 @@ fn Export(comptime T: type) type {
             const box: *@This() = @ptrCast(@alignCast(ptr.manager_ctx.?));
             const owner = box.owner;
             allocator.destroy(box);
-            if (c.Py_IsInitialized() == 0 or c.Py_IsFinalizing() != 0) return;
-            const state = c.PyGILState_Ensure();
-            defer c.PyGILState_Release(state);
-            py.decref(owner);
+            if (py.Py_IsInitialized() == 0 or py.Py_IsFinalizing() != 0) return;
+            const state = py.PyGILState_Ensure();
+            defer py.PyGILState_Release(state);
+            pyz.decref(owner);
         }
 
         fn create(owner: Object, view: core.TensorView, copied: bool) Object {
-            const box = allocator.create(@This()) catch return c.PyErr_NoMemory();
-            c.Py_IncRef(owner);
+            const box = allocator.create(@This()) catch return py.PyErr_NoMemory();
+            py.Py_IncRef(owner);
             box.owner = owner;
             box.shape = view.shape[0];
             box.stride = @divExact(view.strides[0], @as(isize, @intCast(view.dtype.width())));
@@ -117,7 +117,7 @@ fn Export(comptime T: type) type {
                 box.managed.version = .{ .major = 1, .minor = 0 };
                 box.managed.flags = if (copied) is_copied else read_only;
             }
-            const result = c.PyCapsule_New(&box.managed, if (T == Legacy) "dltensor" else "dltensor_versioned", discard);
+            const result = py.PyCapsule_New(&box.managed, if (T == Legacy) "dltensor" else "dltensor_versioned", discard);
             if (result == null) destroy(&box.managed);
             return result;
         }
@@ -125,17 +125,17 @@ fn Export(comptime T: type) type {
 }
 
 pub fn device(_: Object, _: Object) callconv(.c) Object {
-    return c.Py_BuildValue("(ii)", @as(c_int, 1), @as(c_int, 0));
+    return py.Py_BuildValue("(ii)", @as(c_int, 1), @as(c_int, 0));
 }
 
 fn pair(obj: Object) ?[2]c_int {
-    if (c.PyType_IsSubtype(obj.*.ob_type, &c.PyTuple_Type) == 0) {
-        _ = py.fail(c.PyExc_TypeError, "expected a pair of integers");
+    if (py.PyType_IsSubtype(obj.*.ob_type, &py.PyTuple_Type) == 0) {
+        _ = pyz.fail(py.PyExc_TypeError, "expected a pair of integers");
         return null;
     }
     var a: c_int = 0;
     var b: c_int = 0;
-    if (c.PyArg_ParseTuple(obj, "ii", &a, &b) == 0) return null;
+    if (py.PyArg_ParseTuple(obj, "ii", &a, &b) == 0) return null;
     return .{ a, b };
 }
 
@@ -144,22 +144,22 @@ pub const Request = struct {
     copy: bool,
 
     pub fn parse(args: Object, kwargs: Object) ?Request {
-        const names = py.keywordNames(&.{ "stream", "max_version", "dl_device", "copy" });
-        const none = &c._Py_NoneStruct;
+        const names = pyz.keywordNames(&.{ "stream", "max_version", "dl_device", "copy" });
+        const none = &py._Py_NoneStruct;
         var stream: Object = none;
         var version: Object = none;
         var target: Object = none;
         var copy: Object = none;
-        if (c.PyArg_ParseTupleAndKeywords(args, kwargs, "|O$OOO:__dlpack__", &names, &stream, &version, &target, &copy) == 0) return null;
+        if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "|O$OOO:__dlpack__", &names, &stream, &version, &target, &copy) == 0) return null;
         if (stream != none or (target != none and !std.meta.eql(pair(target) orelse return null, [2]c_int{ 1, 0 }))) {
             return failure(Request, "only CPU device (1, 0) with stream=None is supported");
         }
-        if (copy != none and copy.*.ob_type != &c.PyBool_Type) {
-            _ = py.fail(c.PyExc_TypeError, "copy must be True, False or None");
+        if (copy != none and copy.*.ob_type != &py.PyBool_Type) {
+            _ = pyz.fail(py.PyExc_TypeError, "copy must be True, False or None");
             return null;
         }
         const versioned = version != none and (pair(version) orelse return null)[0] >= 1;
-        const want_copy = copy == none or c.PyObject_IsTrue(copy) != 0;
+        const want_copy = copy == none or py.PyObject_IsTrue(copy) != 0;
         if (!versioned and !want_copy) return failure(Request, "read-only sharing requires DLPack 1.0");
         return .{ .versioned = versioned, .copy = want_copy };
     }
@@ -171,36 +171,36 @@ pub const Request = struct {
 };
 
 fn failure(comptime T: type, message: [:0]const u8) ?T {
-    _ = py.fail(c.PyExc_BufferError, message);
+    _ = pyz.fail(py.PyExc_BufferError, message);
     return null;
 }
 
 fn requestCapsule(source: Object) Object {
-    if (source.*.ob_type == &c.PyCapsule_Type) {
-        c.Py_IncRef(source);
+    if (source.*.ob_type == &py.PyCapsule_Type) {
+        py.Py_IncRef(source);
         return source;
     }
-    const method = c.PyObject_GetAttrString(source, "__dlpack__");
+    const method = py.PyObject_GetAttrString(source, "__dlpack__");
     if (method == null) {
-        if (c.PyErr_ExceptionMatches(c.PyExc_AttributeError) != 0)
-            return py.fail(c.PyExc_TypeError, "expected a DLPack producer or capsule");
+        if (py.PyErr_ExceptionMatches(py.PyExc_AttributeError) != 0)
+            return pyz.fail(py.PyExc_TypeError, "expected a DLPack producer or capsule");
         return null;
     }
-    defer py.decref(method);
-    const args = c.PyTuple_New(0);
+    defer pyz.decref(method);
+    const args = py.PyTuple_New(0);
     if (args == null) return null;
-    defer py.decref(args);
-    const kwargs = c.Py_BuildValue("{s:(ii)}", "max_version", @as(c_int, 1), @as(c_int, 0));
+    defer pyz.decref(args);
+    const kwargs = py.Py_BuildValue("{s:(ii)}", "max_version", @as(c_int, 1), @as(c_int, 0));
     if (kwargs == null) return null;
-    defer py.decref(kwargs);
-    const no_copy = c.PyBool_FromLong(0);
+    defer pyz.decref(kwargs);
+    const no_copy = py.PyBool_FromLong(0);
     if (no_copy == null) return null;
-    defer py.decref(no_copy);
-    if (c.PyDict_SetItemString(kwargs, "copy", no_copy) != 0) return null;
-    const capsule = c.PyObject_Call(method, args, kwargs);
-    if (capsule == null and c.PyErr_ExceptionMatches(c.PyExc_TypeError) != 0) {
-        c.PyErr_Clear();
-        return c.PyObject_CallNoArgs(method);
+    defer pyz.decref(no_copy);
+    if (py.PyDict_SetItemString(kwargs, "copy", no_copy) != 0) return null;
+    const capsule = py.PyObject_Call(method, args, kwargs);
+    if (capsule == null and py.PyErr_ExceptionMatches(py.PyExc_TypeError) != 0) {
+        py.PyErr_Clear();
+        return py.PyObject_CallNoArgs(method);
     }
     return capsule;
 }
@@ -213,7 +213,7 @@ pub const Import = struct {
 pub fn consume(source: Object) ?Import {
     const capsule = requestCapsule(source);
     if (capsule == null) return null;
-    defer py.decref(capsule);
+    defer pyz.decref(capsule);
     const managed = Managed.get(capsule) orelse return failure(Import, "invalid or already consumed DLPack capsule");
     const tensor = switch (managed) {
         .legacy => |ptr| ptr.dl_tensor,
@@ -245,6 +245,6 @@ pub fn consume(source: Object) ?Import {
         .dtype = dtype,
     };
     const used = if (managed == .legacy) "used_dltensor" else "used_dltensor_versioned";
-    if (c.PyCapsule_SetName(capsule, used) != 0) return null;
+    if (py.PyCapsule_SetName(capsule, used) != 0) return null;
     return .{ .managed = managed, .view = view };
 }

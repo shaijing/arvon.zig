@@ -1,13 +1,13 @@
 //! Exactly one root Tensor owns each Storage. Derived tensors keep that root
 //! alive through a Python reference, so GC sees each exporter edge just once.
 const std = @import("std");
-const py = @import("python.zig");
-const c = @import("py");
+const py = @import("py");
+const pyz = @import("python.zig");
 const allocator = std.heap.c_allocator;
 
 pub const Storage = union(enum) {
     owned: []u8,
-    borrowed: py.Buffer,
+    borrowed: pyz.Buffer,
     dlpack: @import("dlpack.zig").Managed,
 
     pub fn allocate(n: usize) ?*Storage {
@@ -20,9 +20,9 @@ pub const Storage = union(enum) {
         return self;
     }
 
-    pub fn borrow(obj: py.Object, raw: ?@import("zigo").DType) ?*Storage {
+    pub fn borrow(obj: pyz.Object, raw: ?@import("zigo").DType) ?*Storage {
         const self = allocator.create(Storage) catch {
-            _ = c.PyErr_NoMemory();
+            _ = py.PyErr_NoMemory();
             return null;
         };
         // Some exporters keep shape and strides inside the acquired Py_buffer.
@@ -44,7 +44,7 @@ pub const Storage = union(enum) {
         return storage;
     }
 
-    pub fn exporter(self: *const Storage) py.Object {
+    pub fn exporter(self: *const Storage) pyz.Object {
         return switch (self.*) {
             .owned, .dlpack => null,
             .borrowed => |*buffer| buffer.view.obj,
