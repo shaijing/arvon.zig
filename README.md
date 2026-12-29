@@ -146,6 +146,56 @@ assert memoryview(a.bf16_bits()).readonly
 与 NumPy 交换原始位时使用 `np.asarray(a.bf16_bits(), copy=False)`。
 需要浮点数值时可先显式转换为 `a.astype("float32")`。
 
+### 按位查看和借用原始字节
+
+`a.view(dtype)` 共享内存，`a.astype(dtype)` 按数值转换并分配新数组。
+元素宽度相同时，视图保留原有的偏移和步长，包括负步长。改变宽度要求数据
+连续，且总字节数能被新元素宽度整除。
+
+`Array.from_buffer(source, dtype=None, count=-1, offset=0)` 显式指定
+`dtype` 时，按本机字节序解释 C 连续的原始字节，忽略源类型和形状。
+`offset` 以字节为单位，`count` 以目标元素为单位，默认读取剩余的全部字节。
+省略 `dtype` 时从源缓冲区推断类型。
+
+```python
+from array import array
+from zigo import Array
+
+raw = array("H", [0, 0x3F80, 0x4000])
+a = Array.from_buffer(raw, dtype="bf16", offset=2, count=2)
+assert a.tolist() == [1.0, 2.0]
+assert a.view("uint16").tolist() == [0x3F80, 0x4000]
+assert a.astype("uint16").tolist() == [1, 2]
+raw[1] = 0x4040
+assert a[0] == 3.0
+```
+
+### DLPack 与 PyTorch
+
+`Array.from_dlpack(source)` 接受一维 CPU 张量或只能消费一次的 DLPack
+胶囊。zigo 直接借用张量的内存，保留步长，最后一个视图销毁时释放借用。
+支持 BF16，无需经过 NumPy 或转换为 float32。PyTorch 和 NumPy 都是可选的。
+
+```python
+import torch
+from zigo import Array
+
+t = torch.tensor([1, 2, 3], dtype=torch.bfloat16)
+a = Array.from_dlpack(t[::2])
+t[0] = 4
+assert a.tolist() == [4.0, 3.0]
+out = torch.from_dlpack(a)
+assert out.dtype == torch.bfloat16
+out[0] = 0
+assert a[0] == 4.0
+```
+
+zigo 数组只读，DLPack 导出默认创建独立副本，避免可写的消费者修改源内存。
+对遵守 DLPack 1.0 只读标记的消费者，可以显式请求零拷贝。
+例如 `np.from_dlpack(a.view("uint16"), copy=False)` 会共享 BF16 原始位。
+旧版胶囊无法表达只读，显式请求共享时会抛出 `BufferError`。
+PyTorch 2.10 可通过共享地址写入数据，请使用默认导出方式。
+
 ### 半精度和复数
 
 ```python
@@ -227,7 +277,7 @@ assert snapshot[0] == 0
 assert a.sum() == sum_i64(source) == 20
 ```
 
-对外部输入，`Array.from_buffer()` 只接受一维、C 连续、原生字节序且类型受支持的缓冲区，
+未指定 `dtype` 时，`Array.from_buffer()` 对外部输入只接受一维、C 连续、原生字节序且类型受支持的缓冲区，
 也支持标准库的 `array("q")` 和兼容的 `memoryview`。类型、维度或字节序不符
 会抛出 TypeError，非连续输入会抛出 BufferError。需要转换时可先显式调用
 `np.ascontiguousarray(data)`，这一步可能复制数据。

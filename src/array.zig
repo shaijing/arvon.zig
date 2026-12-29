@@ -4,6 +4,7 @@ const c = @import("py");
 const py = @import("python.zig");
 const core = @import("zigo");
 const DType = core.DType;
+const dlpack = @import("dlpack.zig");
 const scalar = @import("scalar.zig");
 const Object = py.Object;
 const Type = [*c]c.PyTypeObject;
@@ -19,7 +20,7 @@ const Header = extern struct {
     owner: Object,
 };
 
-fn wrap(t: Type, storage: *Storage, dtype: DType) Object {
+fn wrap(t: Type, storage: *Storage, view: ArrayView) Object {
     const obj = c.PyType_GenericAlloc(t, 0);
     if (obj == null) {
         storage.destroy();
@@ -27,14 +28,15 @@ fn wrap(t: Type, storage: *Storage, dtype: DType) Object {
     }
     const h = header(obj);
     h.storage = storage;
-    h.view = ArrayView.fromBytes(storage.bytes(), dtype);
+    h.view = view;
     h.owner = null;
     return obj;
 }
 
 fn allocate(t: Type, n: usize, dtype: DType) Object {
     if (n > std.math.maxInt(Count) / dtype.width()) return c.PyErr_NoMemory();
-    return wrap(t, Storage.allocate(n * dtype.width()) orelse return c.PyErr_NoMemory(), dtype);
+    const storage = Storage.allocate(n * dtype.width()) orelse return c.PyErr_NoMemory();
+    return wrap(t, storage, ArrayView.fromBytes(storage.owned, dtype));
 }
 
 fn header(obj: Object) *Header {
@@ -45,30 +47,77 @@ fn length(obj: Object) callconv(.c) Count {
     return header(obj).view.shape[0];
 }
 
-fn fromBuffer(cls: Object, source: Object) callconv(.c) Object {
-    if (source.*.ob_type == @as(Type, @ptrCast(cls))) {
+fn fromDLPack(cls: Object, source: Object) callconv(.c) Object {
+    if (source.*.ob_type == @as(Type, @ptrCast(cls))) return share(source, header(source).view);
+    const imported = dlpack.consume(source) orelse return null;
+    const storage = Storage.adopt(imported.managed) orelse return c.PyErr_NoMemory();
+    return wrap(@ptrCast(cls), storage, imported.view);
+}
+
+fn toDLPack(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
+    const request = dlpack.Request.parse(args, kwargs) orelse return null;
+    if (!request.copy) return request.pack(obj, header(obj).view);
+    const snapshot = copyArray(obj, null);
+    if (snapshot == null) return null;
+    defer py.decref(snapshot);
+    return request.pack(snapshot, header(snapshot).view);
+}
+
+fn fromBuffer(cls: Object, args: Object, kwargs: Object) callconv(.c) Object {
+    const names = py.keywordNames(&.{ "source", "dtype", "count", "offset" });
+    var source: Object = null;
+    var arg: Object = &c._Py_NoneStruct;
+    var count: Count = -1;
+    var offset: Count = 0;
+    if (c.PyArg_ParseTupleAndKeywords(args, kwargs, "O|Onn:from_buffer", &names, &source, &arg, &count, &offset) == 0) return null;
+    const dtype: ?DType = if (arg == &c._Py_NoneStruct) null else scalar.dtype(arg) orelse return null;
+    return borrowBuffer(cls, source, dtype, count, offset);
+}
+
+fn borrowBuffer(cls: Object, source: Object, raw: ?DType, count: Count, offset: Count) Object {
+    if (count < -1 or offset < 0) return py.fail(c.PyExc_ValueError, "count must be >= -1 and offset must be nonnegative");
+    if (source.*.ob_type == @as(Type, @ptrCast(cls)) and raw == null and count == -1 and offset == 0) {
         c.Py_IncRef(source);
         return source;
     }
-    const storage = Storage.borrow(source) orelse return null;
-    return wrap(@ptrCast(cls), storage, storage.borrowed.dtype);
+    const storage = Storage.borrow(source, raw) orelse return null;
+    const dtype = storage.borrowed.dtype;
+    const width: Count = @intCast(dtype.width());
+    const remaining = storage.borrowed.view.len - offset;
+    if (remaining < 0 or count > @divTrunc(remaining, width) or (count == -1 and @rem(remaining, width) != 0)) {
+        storage.destroy();
+        return py.fail(c.PyExc_ValueError, "buffer range does not fit a whole number of requested elements");
+    }
+    const size: usize = @intCast(if (count == -1) remaining else count * width);
+    var view = ArrayView.fromBytes(storage.borrowed.bytes()[0..size], dtype);
+    view.offset = offset;
+    return wrap(@ptrCast(cls), storage, view);
 }
 
-fn bf16Bits(obj: Object, _: Object) callconv(.c) Object {
-    var view = header(obj).view;
-    if (view.dtype != .bfloat16) return py.fail(c.PyExc_TypeError, "bf16_bits requires a bfloat16 Array");
-    view.dtype = .uint16;
+fn reinterpret(obj: Object, dtype: DType) Object {
+    const view = header(obj).view.reinterpret(dtype) orelse
+        return py.fail(c.PyExc_ValueError, "changing itemsize requires contiguous data and a whole number of elements");
     return share(obj, view);
 }
 
+fn viewAs(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
+    const names = py.keywordNames(&.{"dtype"});
+    var arg: Object = null;
+    if (c.PyArg_ParseTupleAndKeywords(args, kwargs, "O:view", &names, &arg) == 0) return null;
+    return reinterpret(obj, scalar.dtype(arg) orelse return null);
+}
+
+fn bf16Bits(obj: Object, _: Object) callconv(.c) Object {
+    if (header(obj).view.dtype != .bfloat16) return py.fail(c.PyExc_TypeError, "bf16_bits requires a bfloat16 Array");
+    return reinterpret(obj, .uint16);
+}
+
 fn fromBf16Bits(cls: Object, source: Object) callconv(.c) Object {
-    const raw = fromBuffer(cls, source);
+    const raw = borrowBuffer(cls, source, null, -1, 0);
     if (raw == null) return null;
     defer py.decref(raw);
-    var view = header(raw).view;
-    if (view.dtype != .uint16) return py.fail(c.PyExc_TypeError, "expected native uint16 storage for bfloat16 bits");
-    view.dtype = .bfloat16;
-    return share(raw, view);
+    if (header(raw).view.dtype != .uint16) return py.fail(c.PyExc_TypeError, "expected native uint16 storage for bfloat16 bits");
+    return reinterpret(raw, .bfloat16);
 }
 
 fn traverse(obj: Object, visit: c.visitproc, arg: ?*anyopaque) callconv(.c) c_int {
@@ -446,12 +495,11 @@ fn toList(obj: Object, _: Object) callconv(.c) Object {
 }
 
 var methods = [_]c.PyMethodDef{
-    .{
-        .ml_name = "from_buffer",
-        .ml_meth = fromBuffer,
-        .ml_flags = c.METH_CLASS | c.METH_O,
-        .ml_doc = "Borrow a contiguous 1-D native numeric buffer without copying.",
-    },
+    .{ .ml_name = "from_dlpack", .ml_meth = fromDLPack, .ml_flags = c.METH_CLASS | c.METH_O, .ml_doc = "Consume a one-dimensional CPU DLPack object or capsule." },
+    py.noArgs("__dlpack_device__", dlpack.device, "Return the DLPack CPU device."),
+    py.keywords("__dlpack__", toDLPack, 0, "Export a snapshot or request read-only DLPack 1.0 sharing with copy=False."),
+    py.keywords("from_buffer", fromBuffer, c.METH_CLASS, "Borrow a contiguous buffer, optionally interpreting raw bytes as dtype with count and byte offset."),
+    py.keywords("view", viewAs, 0, "Reinterpret the same bytes as a new dtype."),
     .{
         .ml_name = "from_bf16_bits",
         .ml_meth = fromBf16Bits,

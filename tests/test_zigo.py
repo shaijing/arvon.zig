@@ -460,6 +460,102 @@ class ArrayViewTests(unittest.TestCase):
         self.assertIsNone(ref())
 
 
+class InteropTests(unittest.TestCase):
+    def test_view_reinterprets_bits(self):
+        source = array("H", [0x3F80, 0x4000, 0x7FC1])
+        raw = zigo.Array.from_buffer(source)
+        a = raw[::-1].view(dtype="bf16")
+        self.assertIs(a.base, raw)
+        self.assertEqual(a.strides, (-2,))
+        self.assertTrue(math.isnan(a[0]))
+        self.assertEqual(a.view("uint16").tolist(), list(reversed(source)))
+        source[0] = 0x4040
+        self.assertEqual(a[-1], 3.0)
+        self.assertEqual(a[-1:].astype("uint16")[0], 3)
+        with self.assertRaises(ValueError):
+            a.view("uint8")
+
+    def test_view_resize(self):
+        a = zigo.Array([1, 2, 3], "uint32")
+        b = a[1:].view("uint8")
+        self.assertEqual((b.offset, b.strides, b.shape), (4, (1,), (8,)))
+        self.assertEqual(b.view("uint32").tolist(), [2, 3])
+        self.assertEqual(b[:0].view("complex128").shape, (0,))
+        with self.assertRaises(ValueError):
+            b[1:].view("uint16")
+
+    def test_raw_range_and_pin(self):
+        raw = bytearray(b"x" + array("H", [0x3F80, 0x4000]).tobytes() + b"y")
+        a = zigo.Array.from_buffer(raw, dtype="bf16", offset=1, count=2)
+        self.assertEqual(a.tolist(), [1, 2])
+        self.assertEqual(a.offset, 1)
+        self.assertEqual(zigo.Array.from_buffer(a, "uint16")[1], 0x4000)
+        raw[1:3] = array("H", [0x4040]).tobytes()
+        self.assertEqual(a[0], 3)
+        with self.assertRaises(BufferError):
+            raw.append(0)
+        del a
+        raw.append(0)
+        for count, offset in [(-2, 0), (1, -1), (0, 8), (4, 0), (-1, 0)]:
+            with self.assertRaises(ValueError):
+                zigo.Array.from_buffer(raw, "bf16", count=count, offset=offset)
+        raw.append(0)
+        with self.assertRaises(BufferError):
+            zigo.Array.from_buffer(memoryview(raw)[::2], "bf16")
+
+    def test_dlpack_capsule_ownership(self):
+        raw = array("H", [0x7FC1, 0x4000])
+        a = zigo.Array.from_buffer(raw, "bf16")
+        self.assertEqual(a.__dlpack_device__(), (1, 0))
+        unused = a.__dlpack__(max_version=(1, 0), copy=False)
+        del unused
+        snapshot = zigo.Array.from_dlpack(a.__dlpack__())
+        capsule = a.__dlpack__(max_version=(1, 0), copy=False)
+        b = zigo.Array.from_dlpack(capsule)[::-1]
+        with self.assertRaises(BufferError):
+            zigo.Array.from_dlpack(capsule)
+        del a, capsule
+        gc.collect()
+        raw[1] = 0x4040
+        self.assertEqual(snapshot[1], 2)
+        self.assertEqual(b.view("uint16").tolist(), [0x4040, 0x7FC1])
+        with self.assertRaises(BufferError):
+            raw.append(0)
+        del b
+        raw.append(0)
+
+    def test_dlpack_legacy_and_errors(self):
+        class Legacy:
+            def __dlpack__(self):
+                return zigo.Array([1, 2]).__dlpack__()
+
+        self.assertEqual(zigo.Array.from_dlpack(Legacy()).tolist(), [1, 2])
+        a = zigo.Array([])
+        self.assertEqual(zigo.Array.from_dlpack(a.__dlpack__()).tolist(), [])
+        for kwargs in [{"copy": False}, {"stream": 1}, {"dl_device": (2, 0)}]:
+            with self.assertRaises(BufferError):
+                a.__dlpack__(**kwargs)
+        with self.assertRaises(TypeError):
+            a.__dlpack__(max_version=1)
+
+    def test_torch_bfloat16(self):
+        try:
+            import torch
+        except ModuleNotFoundError:
+            self.skipTest("install PyTorch for BF16 DLPack tests")
+        t = torch.tensor([1, 2, 3], dtype=torch.bfloat16)
+        a = zigo.Array.from_dlpack(t[::2])
+        t[0] = 4
+        self.assertEqual(a.tolist(), [4, 3])
+        out = torch.from_dlpack(a)
+        self.assertEqual(out.dtype, torch.bfloat16)
+        out[0] = 9
+        self.assertEqual(a[0], 4)
+        del t
+        gc.collect()
+        self.assertEqual(a.sum(), 7)
+
+
 class BorrowTests(unittest.TestCase):
     def test_pin_until_last_view_released(self):
         data = array("q", [1, 2])
@@ -498,6 +594,35 @@ class BorrowTests(unittest.TestCase):
 
 @unittest.skipIf(np is None, "install zigo[numpy] for NumPy interoperability tests")
 class NumPyTests(unittest.TestCase):
+    def test_dlpack_sharing(self):
+        for dtype in DTYPES:
+            with self.subTest(dtype=dtype):
+                raw = np.arange(6).astype(dtype)
+                a = zigo.Array.from_dlpack(raw[::-2])
+                self.assertEqual(a.dtype, dtype)
+                b = np.from_dlpack(a, copy=False)
+                self.assertTrue(np.shares_memory(raw, b))
+                self.assertFalse(b.flags.writeable)
+                self.assertEqual(b.strides, raw[::-2].strides)
+                raw[5] = 0
+                del a
+                self.assertEqual(b.tolist(), raw[::-2].tolist())
+
+    def test_dlpack_numpy_lifetime(self):
+        raw = np.arange(6)
+        raw.flags.writeable = False
+        ref = weakref.ref(raw)
+        a = zigo.Array.from_dlpack(raw)
+        del raw
+        self.assertIsNotNone(ref())
+        self.assertEqual(a.tolist(), list(range(6)))
+        del a
+        gc.collect()
+        self.assertIsNone(ref())
+        with self.assertRaises(BufferError):
+            zigo.Array.from_dlpack(np.zeros((2, 2)))
+        self.assertEqual(np.from_dlpack(zigo.Array([]), copy=False).size, 0)
+
     def test_bfloat16_raw_numpy(self):
         raw = np.array([0x3f80, 0x4000, 0x4040], dtype=np.uint16)
         a = zigo.Array.from_bf16_bits(raw)

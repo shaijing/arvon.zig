@@ -37,6 +37,18 @@ pub const ArrayView = extern struct {
         return self.shape[0] <= 1 or self.strides[0] == self.dtype.width();
     }
 
+    pub fn reinterpret(self: ArrayView, dtype: DType) ?ArrayView {
+        var result = self;
+        result.dtype = dtype;
+        const width = dtype.width();
+        if (width != self.dtype.width()) {
+            if (!self.isContiguous() or self.nbytes() % width != 0) return null;
+            result.shape[0] = @intCast(self.nbytes() / width);
+            result.strides[0] = @intCast(width);
+        }
+        return result;
+    }
+
     pub fn first(self: ArrayView) [*]const u8 {
         return self.data + @as(usize, @intCast(self.offset));
     }

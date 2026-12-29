@@ -40,6 +40,17 @@ pub fn Module(comptime name: [:0]const u8, comptime methods: []const c.PyMethodD
 
 pub const Count = c.Py_ssize_t;
 
+pub fn keywords(name: [:0]const u8, callback: c.PyCFunctionWithKeywords, flags: c_int, doc: [:0]const u8) c.PyMethodDef {
+    return .{ .ml_name = name, .ml_meth = @ptrCast(callback), .ml_flags = flags | c.METH_VARARGS | c.METH_KEYWORDS, .ml_doc = doc };
+}
+
+pub fn keywordNames(comptime names: []const [:0]const u8) [names.len + 1][*c]u8 {
+    var result: [names.len + 1][*c]u8 = undefined;
+    inline for (names, 0..) |name, i| result[i] = @constCast(name.ptr);
+    result[names.len] = null;
+    return result;
+}
+
 pub fn unaryMethod(name: [:0]const u8, callback: c.PyCFunction, doc: [:0]const u8) c.PyMethodDef {
     return .{ .ml_name = name, .ml_meth = callback, .ml_flags = c.METH_O, .ml_doc = doc };
 }
@@ -66,7 +77,17 @@ pub const Buffer = struct {
         return true;
     }
 
-    pub fn acquire(self: *Buffer, obj: Object) bool {
+    pub fn acquire(self: *Buffer, obj: Object, raw: ?DType) bool {
+        if (raw) |dtype| {
+            if (c.PyObject_GetBuffer(obj, &self.view, c.PyBUF_SIMPLE) != 0) return false;
+            if (self.view.len < 0 or (self.view.len > 0 and self.view.buf == null)) {
+                self.release();
+                c.PyErr_SetString(c.PyExc_BufferError, "invalid raw buffer");
+                return false;
+            }
+            self.dtype = dtype;
+            return true;
+        }
         if (!self.acquireStrided(obj)) return false;
         if (c.PyBuffer_IsContiguous(&self.view, 'C') == 0) {
             self.release();

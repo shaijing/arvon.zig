@@ -8,6 +8,7 @@ const allocator = std.heap.c_allocator;
 pub const Storage = union(enum) {
     owned: []u8,
     borrowed: py.Buffer,
+    dlpack: @import("dlpack.zig").Managed,
 
     pub fn allocate(n: usize) ?*Storage {
         const self = allocator.create(Storage) catch return null;
@@ -19,7 +20,7 @@ pub const Storage = union(enum) {
         return self;
     }
 
-    pub fn borrow(obj: py.Object) ?*Storage {
+    pub fn borrow(obj: py.Object, raw: ?@import("zigo").DType) ?*Storage {
         const self = allocator.create(Storage) catch {
             _ = c.PyErr_NoMemory();
             return null;
@@ -27,23 +28,25 @@ pub const Storage = union(enum) {
         // Some exporters keep shape and strides inside the acquired Py_buffer.
         // Acquire in place and never move the descriptor.
         self.* = .{ .borrowed = undefined };
-        if (!self.borrowed.acquire(obj)) {
+        if (!self.borrowed.acquire(obj, raw)) {
             allocator.destroy(self);
             return null;
         }
         return self;
     }
 
-    pub fn bytes(self: *const Storage) []const u8 {
-        return switch (self.*) {
-            .owned => |data| data,
-            .borrowed => |*buffer| buffer.bytes(),
+    pub fn adopt(managed: @import("dlpack.zig").Managed) ?*Storage {
+        const storage = allocator.create(Storage) catch {
+            managed.release();
+            return null;
         };
+        storage.* = .{ .dlpack = managed };
+        return storage;
     }
 
     pub fn exporter(self: *const Storage) py.Object {
         return switch (self.*) {
-            .owned => null,
+            .owned, .dlpack => null,
             .borrowed => |*buffer| buffer.view.obj,
         };
     }
@@ -51,6 +54,7 @@ pub const Storage = union(enum) {
     pub fn destroy(self: *Storage) void {
         switch (self.*) {
             .owned => |data| allocator.free(data),
+            .dlpack => |managed| managed.release(),
             .borrowed => |*buffer| buffer.release(),
         }
         allocator.destroy(self);

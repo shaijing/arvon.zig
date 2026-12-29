@@ -29,7 +29,7 @@ fn reduce(obj: py.Object, comptime operation: zigo.Reduction) py.Object {
     var buffer: py.Buffer = undefined;
     const native_view = array.arrayView(obj);
     const view = native_view orelse blk: {
-        if (!buffer.acquire(obj)) return null;
+        if (!buffer.acquire(obj, null)) return null;
         break :blk zigo.ArrayView.fromBytes(buffer.bytes(), buffer.dtype);
     };
     defer if (native_view == null) buffer.release();
