@@ -1,6 +1,7 @@
 //! Native-endian scalar types shared by array storage and the buffer protocol.
 const std = @import("std");
 
+pub const BFloat16 = @import("bfloat16.zig").BFloat16;
 const cm = @import("complex.zig");
 
 pub const DType = enum(u8) {
@@ -13,6 +14,7 @@ pub const DType = enum(u8) {
     uint16,
     uint32,
     uint64,
+    bfloat16,
     float16,
     float32,
     float64,
@@ -30,6 +32,7 @@ pub const DType = enum(u8) {
             .uint16 => u16,
             .uint32 => u32,
             .uint64 => u64,
+            .bfloat16 => BFloat16,
             .float16 => f16,
             .float32 => f32,
             .float64 => f64,
@@ -48,7 +51,7 @@ pub const DType = enum(u8) {
         };
     }
 
-    pub fn format(self: DType) [:0]const u8 {
+    pub fn format(self: DType) ?[:0]const u8 {
         return switch (self) {
             .boolean => "?",
             .int8 => "b",
@@ -59,6 +62,7 @@ pub const DType = enum(u8) {
             .uint16 => "H",
             .uint32 => "I",
             .uint64 => "Q",
+            .bfloat16 => null, // PEP 3118 has no BF16 format.
             .float16 => "e",
             .float32 => "f",
             .float64 => "d",
@@ -68,6 +72,7 @@ pub const DType = enum(u8) {
     }
 
     pub fn parse(s: []const u8) ?DType {
+        if (std.mem.eql(u8, s, "bf16")) return .bfloat16;
         if (std.mem.eql(u8, s, "int")) return .int64;
         if (std.mem.eql(u8, s, "complex")) return .complex128;
         if (std.mem.eql(u8, s, "float")) return .float64;
@@ -96,13 +101,15 @@ pub const DType = enum(u8) {
             else => null,
         };
         inline for (std.meta.tags(DType)) |d| {
-            if (std.mem.eql(u8, code, d.format()) and size == d.width()) return d;
+            if (d.format()) |fmt| {
+                if (std.mem.eql(u8, code, fmt) and size == d.width()) return d;
+            }
         }
         return null;
     }
 
     pub fn isFloat(self: DType) bool {
-        return self == .float16 or self == .float32 or self == .float64;
+        return self == .bfloat16 or self == .float16 or self == .float32 or self == .float64;
     }
 
     pub fn isComplex(self: DType) bool {
@@ -128,6 +135,7 @@ pub const DType = enum(u8) {
         if (a.isFloat() or b.isFloat()) {
             if (a.isFloat() and b.isFloat()) return .float32;
             const integer = if (a.isFloat()) b else a;
+            if ((a == .bfloat16 or b == .bfloat16) and integer.width() == 1) return .bfloat16;
             if ((a == .float16 or b == .float16) and integer.width() == 1) return .float16;
             return if (integer.width() <= 2) .float32 else .float64;
         }
@@ -147,6 +155,7 @@ pub const DType = enum(u8) {
 
 pub fn cast(comptime T: type, x: anytype) error{Overflow}!T {
     if (T == @TypeOf(x)) return x;
+    if (@TypeOf(x) == BFloat16) return cast(T, x.toF32());
     if (comptime cm.isComplex(T)) {
         if (comptime cm.isComplex(@TypeOf(x))) return .{ .re = @floatCast(x.re), .im = @floatCast(x.im) };
         return .{ .re = try cast(T.Component, x), .im = 0 };
@@ -157,6 +166,11 @@ pub fn cast(comptime T: type, x: anytype) error{Overflow}!T {
     }
     if (T == bool) return x != 0;
     if (@TypeOf(x) == bool) return cast(T, @as(u8, @intFromBool(x)));
+    if (T == BFloat16) {
+        if (@TypeOf(x) == f64) return BFloat16.fromF64(x);
+        if (@typeInfo(@TypeOf(x)) == .float) return BFloat16.fromF32(x);
+        return BFloat16.fromInt(x);
+    }
     if (@typeInfo(T) == .float) {
         return if (@typeInfo(@TypeOf(x)) == .float) @floatCast(x) else @floatFromInt(x);
     }

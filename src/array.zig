@@ -54,6 +54,23 @@ fn fromBuffer(cls: Object, source: Object) callconv(.c) Object {
     return wrap(@ptrCast(cls), storage, storage.borrowed.dtype);
 }
 
+fn bf16Bits(obj: Object, _: Object) callconv(.c) Object {
+    var view = header(obj).view;
+    if (view.dtype != .bfloat16) return py.fail(c.PyExc_TypeError, "bf16_bits requires a bfloat16 Array");
+    view.dtype = .uint16;
+    return share(obj, view);
+}
+
+fn fromBf16Bits(cls: Object, source: Object) callconv(.c) Object {
+    const raw = fromBuffer(cls, source);
+    if (raw == null) return null;
+    defer py.decref(raw);
+    var view = header(raw).view;
+    if (view.dtype != .uint16) return py.fail(c.PyExc_TypeError, "expected native uint16 storage for bfloat16 bits");
+    view.dtype = .bfloat16;
+    return share(raw, view);
+}
+
 fn traverse(obj: Object, visit: c.visitproc, arg: ?*anyopaque) callconv(.c) c_int {
     const status = visit.?(@ptrCast(obj.*.ob_type), arg);
     if (status != 0) return status;
@@ -251,6 +268,10 @@ fn repr(obj: Object) callconv(.c) Object {
 
 fn getBuffer(obj: Object, view: [*c]c.Py_buffer, flags: c_int) callconv(.c) c_int {
     const layout = &header(obj).view;
+    if (flags & c.PyBUF_FORMAT != 0 and layout.dtype.format() == null) {
+        c.PyErr_SetString(c.PyExc_BufferError, "no BF16 buffer format; use bf16_bits() or astype('float32')");
+        return -1;
+    }
     const wants_strides = flags & c.PyBUF_STRIDES == c.PyBUF_STRIDES;
     const contiguous_flags = (c.PyBUF_C_CONTIGUOUS | c.PyBUF_F_CONTIGUOUS | c.PyBUF_ANY_CONTIGUOUS) & ~c.PyBUF_STRIDES;
     if (!layout.isContiguous() and (!wants_strides or flags & contiguous_flags != 0)) {
@@ -259,7 +280,7 @@ fn getBuffer(obj: Object, view: [*c]c.Py_buffer, flags: c_int) callconv(.c) c_in
     }
     if (c.PyBuffer_FillInfo(view, obj, @constCast(layout.first()), @intCast(layout.nbytes()), 1, flags) != 0) return -1;
     view.*.itemsize = @intCast(layout.dtype.width());
-    if (flags & c.PyBUF_FORMAT != 0) view.*.format = @constCast(layout.dtype.format().ptr);
+    if (flags & c.PyBUF_FORMAT != 0) view.*.format = @constCast(layout.dtype.format().?.ptr);
     if (flags & c.PyBUF_ND != 0) view.*.shape = &layout.shape;
     if (wants_strides) view.*.strides = &layout.strides;
     return 0;
@@ -279,7 +300,7 @@ fn resultType(comptime op: core.Op, a: ?ArrayView, b: ?ArrayView, other: Object)
         const kind = scalar.infer(other) orelse return null;
         if (dtype == .boolean) dtype = kind;
         if (kind.isComplex() and !dtype.isComplex()) {
-            dtype = if (dtype == .float16 or dtype == .float32) .complex64 else .complex128;
+            dtype = if (dtype == .bfloat16 or dtype == .float16 or dtype == .float32) .complex64 else .complex128;
         }
         if (kind.isFloat() and !dtype.isFloat() and !dtype.isComplex()) dtype = .float64;
     }
@@ -431,6 +452,13 @@ var methods = [_]c.PyMethodDef{
         .ml_flags = c.METH_CLASS | c.METH_O,
         .ml_doc = "Borrow a contiguous 1-D native numeric buffer without copying.",
     },
+    .{
+        .ml_name = "from_bf16_bits",
+        .ml_meth = fromBf16Bits,
+        .ml_flags = c.METH_CLASS | c.METH_O,
+        .ml_doc = "Interpret native uint16 storage as bfloat16 without copying.",
+    },
+    py.noArgs("bf16_bits", bf16Bits, "View bfloat16 storage as raw uint16 bits without copying."),
     py.noArgs("sum", reduce(.sum), "Return the checked sum."),
     py.noArgs("sum_squares", reduce(.squares), "Return the checked sum of squares."),
     py.noArgs("mean", reduce(.mean), "Return the arithmetic mean."),

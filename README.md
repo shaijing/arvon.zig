@@ -72,7 +72,7 @@ assert view.readonly and view.format == "q"
 | 布尔 | `bool` | 1 |
 | 有符号整数 | `int8`、`int16`、`int32`、`int64` | 1、2、4、8 |
 | 无符号整数 | `uint8`、`uint16`、`uint32`、`uint64` | 1、2、4、8 |
-| 浮点数 | `float16`、`float32`、`float64` | 2、4、8 |
+| 浮点数 | `float16`、`bfloat16`、`float32`、`float64` | 2、2、4、8 |
 | 复数 | `complex64`、`complex128` | 8、16 |
 
 ```python
@@ -101,6 +101,50 @@ Python 整数标量通常保留数组类型，整数数组和 Python 浮点标�
 整数运算保留越界检查，不会自动回绕。整数求和和平方和的结果按有符号或
 无符号 64 位检查，布尔求和返回真值个数。浮点求和及平方和用 `float64` 累加。
 本项目的溢出、除零和累加规则与 NumPy 部分默认行为不同。
+
+### BFloat16
+
+`dtype="bfloat16"` 和 `dtype="bf16"` 都使用 16 位 BF16，`.dtype` 返回
+`"bfloat16"`。它有 8 位指数和 7 位显式尾数，指数范围接近 float32，精度低于
+float16。实现完全使用 Zig，无需 Rust、NumPy 或专用 CPU 指令。
+
+```python
+from zigo import Array
+
+a = Array([1.0, 1.5, -2.0], dtype="bf16")
+assert a.nbytes == 6
+assert a.bf16_bits().tolist() == [0x3f80, 0x3fc0, 0xc000]
+assert (a * 2).tolist() == [2.0, 3.0, -4.0]
+assert a.astype("float32").tolist() == a.tolist()
+assert (a + a.astype("float16")).dtype == "float32"
+```
+
+从 float32 和 float64 转换时直接按最近值舍入，恰好在中点时选择尾数最低位
+为偶数的结果。过大值变为带符号无穷，极小值可变为次正规数或带符号零。
+数值转换将信号 NaN 静默化。BF16 算术使用 float32 计算后舍入，求和、平方和
+及均值使用 float64 累加。与 8 位整数数组混算保留 BF16，与 float16、float32
+或 16 位整数数组混算提升为 float32，与 32/64 位整数或 float64 数组混算提升为 float64。
+
+Python 的标准缓冲区格式没有 BF16 编码，直接调用 `memoryview(a)` 会抛出
+BufferError。使用 `bf16_bits()` 可获得共享内存的只读 uint16 视图，保留所有
+原始位，包括 NaN 载荷。反向使用 `Array.from_bf16_bits(raw)`，可传入 uint16
+的 zigo 数组或一维连续、原生字节序的 uint16 缓冲区。这两个接口只改变解释方式。
+需要按数值转换时使用 `astype()`。
+
+```python
+from array import array
+from zigo import Array
+
+raw = array("H", [0x3f80, 0x4000])
+a = Array.from_bf16_bits(raw)
+assert a.tolist() == [1.0, 2.0]
+raw[0] = 0x4040
+assert a[0] == 3.0
+assert memoryview(a.bf16_bits()).readonly
+```
+
+与 NumPy 交换原始位时使用 `np.asarray(a.bf16_bits(), copy=False)`。
+需要浮点数值时可先显式转换为 `a.astype("float32")`。
 
 ### 半精度和复数
 
@@ -190,7 +234,7 @@ assert a.sum() == sum_i64(source) == 20
 
 借用期间，数组会持有源缓冲区，删除源变量不会使视图失效。源数组仍可修改，
 读取时请避免并发写入，不要用 `resize(refcheck=False)` 强制重新分配源内存。
-`np.asarray(a, copy=False)` 同样适用于拥有独立内存的 `Array`。带步长的切片也可零拷贝导出给支持步长的消费者。
+对具有标准缓冲区格式的类型，`np.asarray(a, copy=False)` 同样适用于拥有独立内存的 `Array`。带步长的切片也可零拷贝导出给支持步长的消费者。
 
 运行包含 NumPy 的测试可用 `uv run --extra numpy python tests/test_zigo.py`。
 
@@ -241,6 +285,7 @@ uv build
 - `build.zig` 从 sysconfig 读取头文件路径和扩展后缀，用 translate-c 导入 Python.h。
 - `src/python.zig` 封装 CPython 宏的等价实现、参数解析、返回值和异常转换。
 - `src/main.zig` 注册方法并导出 C 调用约定的 `PyInit__native` 入口。
+- `src/bfloat16.zig` 实现 BF16 位布局与舍入转换。
 - `src/complex.zig` 定义复数内存布局和算术运算。
 - `src/dtype.zig` 定义类型、格式、类型提升及数值转换规则。
 - `src/scalar.zig` 处理 Python 标量与 Zig 数值之间的转换。

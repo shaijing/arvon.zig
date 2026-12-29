@@ -1,6 +1,7 @@
 const std = @import("std");
 pub const Complex = @import("complex.zig").Complex;
 pub const isComplex = @import("complex.zig").isComplex;
+pub const BFloat16 = @import("dtype.zig").BFloat16;
 pub const DType = @import("dtype.zig").DType;
 pub const cast = @import("dtype.zig").cast;
 pub const ArrayView = @import("array_view.zig").ArrayView;
@@ -40,6 +41,7 @@ pub fn arithmetic(comptime T: type, op: Op, a: T, b: T) error{ Overflow, Divisio
         .div => a.div(b),
         .floor_div => error.InvalidOperation,
     };
+    if (T == BFloat16) return BFloat16.fromF32(try arithmetic(f32, op, a.toF32(), b.toF32()));
     if (T == f16) return @floatCast(try arithmetic(f32, op, a, b));
     if (T == bool) return switch (op) {
         .add => a or b,
@@ -95,6 +97,21 @@ fn reduceTyped(comptime d: DType, view: ArrayView, op: Reduction) error{Overflow
         }
         return .{ .complex = total };
     }
+    if (comptime d.isFloat()) {
+        var total: f64 = 0;
+        for (0..view.len()) |i| {
+            const v = try cast(f64, view.read(T, i));
+            switch (op) {
+                .min, .max => {
+                    if (std.math.isNan(v)) return .{ .float = v };
+                    if (i == 0 or (if (op == .min) v < total else v > total)) total = v;
+                },
+                .squares => total += v * v,
+                .sum, .mean => total += v,
+            }
+        }
+        return .{ .float = if (op == .mean) total / @as(f64, @floatFromInt(view.len())) else total };
+    }
     if (op == .min or op == .max) {
         var best = view.read(T, 0);
         for (1..view.len()) |i| {
@@ -102,22 +119,12 @@ fn reduceTyped(comptime d: DType, view: ArrayView, op: Reduction) error{Overflow
             if (T == bool) {
                 best = if (op == .min) best and v else best or v;
             } else {
-                if (@typeInfo(T) == .float and std.math.isNan(v)) return .{ .float = v };
                 if (if (op == .min) v < best else v > best) best = v;
             }
         }
         if (T == bool) return .{ .boolean = best };
-        if (comptime d.isFloat()) return .{ .float = best };
         if (comptime d.unsigned()) return .{ .unsigned = best };
         return .{ .signed = best };
-    }
-    if (comptime d.isFloat()) {
-        var total: f64 = 0;
-        for (0..view.len()) |i| {
-            const v: f64 = view.read(T, i);
-            total += if (op == .squares) v * v else v;
-        }
-        return .{ .float = if (op == .mean) total / @as(f64, @floatFromInt(view.len())) else total };
     }
     // Preserve the contiguous int64 fast path.
     if (d == .int64) return switch (op) {

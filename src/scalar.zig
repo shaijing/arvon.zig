@@ -59,6 +59,7 @@ pub fn infer(obj: Object) ?DType {
 
 pub fn box(value: anytype) Object {
     const T = @TypeOf(value);
+    if (T == core.BFloat16) return c.PyFloat_FromDouble(value.toF64());
     if (comptime core.isComplex(T)) return c.PyComplex_FromDoubles(value.re, value.im);
     if (T == bool) return c.PyBool_FromLong(@intFromBool(value));
     if (@typeInfo(T) == .float) return c.PyFloat_FromDouble(value);
@@ -76,7 +77,20 @@ pub fn unbox(comptime T: type, obj: Object) ?T {
         const truth = c.PyObject_IsTrue(obj);
         return if (truth < 0) null else truth != 0;
     }
-    if (@typeInfo(T) == .float or c.PyIndex_Check(obj) == 0) {
+    if (T == core.BFloat16 and obj.*.ob_type == &c.PyLong_Type) {
+        // Avoid intermediate binary64 rounding for the full int64/uint64 range.
+        var overflow: c_int = 0;
+        const signed = c.PyLong_AsLongLongAndOverflow(obj, &overflow);
+        if (c.PyErr_Occurred() != null) return null;
+        if (overflow == 0) return T.fromInt(signed);
+        if (overflow > 0) {
+            const unsigned = c.PyLong_AsUnsignedLongLong(obj);
+            if (c.PyErr_Occurred() == null) return T.fromInt(unsigned);
+            if (c.PyErr_ExceptionMatches(c.PyExc_OverflowError) == 0) return null;
+            c.PyErr_Clear();
+        }
+    }
+    if (T == core.BFloat16 or @typeInfo(T) == .float or c.PyIndex_Check(obj) == 0) {
         const value = c.PyFloat_AsDouble(obj);
         if (value == -1 and c.PyErr_Occurred() != null) return null;
         return checked(T, value);

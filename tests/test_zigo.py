@@ -221,6 +221,79 @@ class DTypeTests(unittest.TestCase):
             a - a
 
 
+class BFloat16Tests(unittest.TestCase):
+    def test_rounding_and_range(self):
+        midpoint = 1 + 2**-8
+        a = zigo.Array([1, midpoint, midpoint + 2**-52, 1 + 3 * 2**-8, -0.0], "bf16")
+        self.assertEqual((a.dtype, a.itemsize, a.nbytes), ("bfloat16", 2, 10))
+        self.assertEqual(a.bf16_bits().tolist(), [0x3f80, 0x3f80, 0x3f81, 0x3f82, 0x8000])
+        self.assertEqual(a.tolist(), [1, 1, 1 + 2**-7, 1 + 2**-6, -0.0])
+        self.assertEqual(math.copysign(1, a[-1]), -1)
+        limits = zigo.Array([2**-134, 2**-133, 2**-126, 1e30, 1e39, -math.inf, math.nan], "bfloat16")
+        self.assertEqual(limits.bf16_bits()[:3].tolist(), [0, 1, 128])
+        self.assertTrue(math.isfinite(limits[3]))
+        self.assertEqual(limits[4:6].tolist(), [math.inf, -math.inf])
+        self.assertTrue(math.isnan(limits[6]))
+        self.assertEqual(zigo.Array([2**63 + 2**55 + 1], "bf16").bf16_bits()[0], 0x5f01)
+
+    def test_ops_and_reductions(self):
+        a = zigo.Array([1.5, -2.0, 4.0], "bfloat16")
+        self.assertEqual((a + 0.5).dtype, "bfloat16")
+        self.assertEqual((a - 1).tolist(), [0.5, -3.0, 3.0])
+        self.assertEqual((a * a[::-1]).tolist(), [6, 4, 6])
+        self.assertEqual((6 / a).tolist(), [4, -3, 1.5])
+        self.assertEqual((a // 1.5).tolist(), [1, -2, 2])
+        self.assertEqual((a.min(), a.max(), a.sum()), (-2, 4, 3.5))
+        self.assertEqual(a.mean(), 3.5 / 3)
+        self.assertEqual(a.sum_squares(), 22.25)
+        self.assertEqual(zigo.sum_squares(a[::-1]), 22.25)
+        self.assertEqual(zigo.Array([256, 1, -256], "bf16").sum(), 1)
+        self.assertEqual(zigo.Array(dtype="bf16").sum(), 0.0)
+        self.assertTrue(math.isnan(zigo.Array([1, math.nan], "bf16").max()))
+        with self.assertRaises(ZeroDivisionError):
+            a / 0
+
+    def test_cast_and_promotion(self):
+        a = zigo.Array([1.5, 2], "bf16")
+        for dtype, result in [
+            ("bool", "bfloat16"), ("int8", "bfloat16"), ("uint16", "float32"),
+            ("int32", "float64"), ("float16", "float32"), ("float32", "float32"),
+            ("float64", "float64"), ("complex64", "complex64"), ("complex128", "complex128"),
+        ]:
+            other = zigo.Array([1, 1], dtype)
+            self.assertEqual((a + other).dtype, result)
+            self.assertEqual((other + a).tolist(), [2.5, 3])
+        self.assertEqual((a + 1j).dtype, "complex64")
+        self.assertEqual(a.astype("int8").tolist(), [1, 2])
+        self.assertEqual(a.astype("float16").astype("bf16").tolist(), a.tolist())
+        self.assertEqual(a.astype("float32").tolist(), a.tolist())
+        with self.assertRaises(OverflowError):
+            zigo.Array([math.inf], "bf16").astype("int64")
+
+    def test_raw_views(self):
+        raw = array("H", [0x3f80, 0x7f81, 0x8000])
+        a = zigo.Array.from_bf16_bits(raw)
+        self.assertEqual(a[0], 1)
+        self.assertTrue(math.isnan(a[1]))
+        self.assertEqual(a.copy().bf16_bits().tolist(), list(raw))
+        self.assertEqual(a[::-1].bf16_bits().tolist(), list(reversed(raw)))
+        view = memoryview(a.bf16_bits())
+        self.assertTrue(view.readonly)
+        raw[0] = 0x4000
+        self.assertEqual(a[0], 2)
+        with self.assertRaises(BufferError):
+            memoryview(a)
+        with self.assertRaises(TypeError):
+            zigo.Array.from_bf16_bits(array("h", [0]))
+        with self.assertRaises(TypeError):
+            zigo.Array([1]).bf16_bits()
+        del a
+        with self.assertRaises(BufferError):
+            raw.append(0)
+        view.release()
+        raw.append(0)
+
+
 class ArrayTests(unittest.TestCase):
     def test_constructor(self):
         for data in [[1, 2], (1, 2), range(1, 3), iter([1, 2]), array("q", [1, 2]),
@@ -425,6 +498,19 @@ class BorrowTests(unittest.TestCase):
 
 @unittest.skipIf(np is None, "install zigo[numpy] for NumPy interoperability tests")
 class NumPyTests(unittest.TestCase):
+    def test_bfloat16_raw_numpy(self):
+        raw = np.array([0x3f80, 0x4000, 0x4040], dtype=np.uint16)
+        a = zigo.Array.from_bf16_bits(raw)
+        view = np.asarray(a[::-1].bf16_bits(), copy=False)
+        self.assertTrue(np.shares_memory(view, raw))
+        self.assertFalse(view.flags.writeable)
+        self.assertEqual(view.strides, (-2,))
+        self.assertEqual(a.astype("float32").tolist(), [1, 2, 3])
+        raw[2] = 0x4080
+        self.assertEqual(a[-1], 4)
+        self.assertEqual(view[0], 0x4080)
+        self.assertEqual(zigo.Array.from_buffer(raw).dtype, "uint16")
+
     def test_numpy_components(self):
         for dtype in [np.complex64, np.complex128]:
             source = np.array([1+2j, -3+4j, 5-6j], dtype=dtype)
