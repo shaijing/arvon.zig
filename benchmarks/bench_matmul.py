@@ -1,0 +1,144 @@
+"""Compare CPU matmul on shared, contiguous inputs with or without output reuse."""
+
+import argparse
+import math
+import os
+import platform
+from statistics import median
+from timeit import Timer
+
+
+def shape(value):
+    try:
+        dims = tuple(int(n) for n in value.lower().split("x"))
+    except ValueError:
+        dims = ()
+    if len(dims) not in (1, 3, 4) or min(dims) < 1:
+        raise argparse.ArgumentTypeError("expected positive N, MxKxN or BxMxKxN")
+    return dims * 3 if len(dims) == 1 else dims
+
+
+def measure(timers, repeat):
+    counts = {}
+    samples = {name: [] for name in timers}
+    for name, timer in timers.items():
+        # Calibrate independently so fast BLAS calls also get a full timing window.
+        calls = 1
+        while (elapsed := timer.timeit(calls)) < 0.01:
+            calls *= min(100, max(2, math.ceil(0.01 / max(elapsed, 1e-9))))
+        counts[name] = calls
+
+    order = list(timers)
+    for _ in range(repeat):
+        for name in order:
+            calls = counts[name]
+            samples[name].append(timers[name].timeit(calls) / calls)
+        order = order[1:] + order[:1]
+    return {name: median(times) for name, times in samples.items()}
+
+
+def bench(dims, args, np, torch, zigo):
+    *batch, m, k, n = dims
+    rng = np.random.default_rng(42)
+
+    # Binary fractions keep dot products exact for typical benchmark sizes.
+    def matrix(dims):
+        return rng.integers(-16, 17, size=dims).astype(args.dtype) / 16
+
+    left = matrix((*batch, m, k))
+    right = matrix((*batch, k, n))
+    expected = left.astype("float64") @ right.astype("float64")
+    implementations = [
+        ("zigo", zigo.matmul, zigo.Tensor.from_buffer),
+        ("NumPy", np.matmul, np.asarray),
+        ("PyTorch", torch.matmul, torch.from_numpy),
+    ]
+    timers = {}
+    for name, matmul, wrap in implementations:
+        a, b = wrap(left), wrap(right)
+        scope = {"matmul": matmul, "a": a, "b": b}
+        if args.mode == "out":
+            out = wrap(np.full(expected.shape, np.nan, dtype=args.dtype))
+            scope["out"] = out
+            statement = "matmul(a, b, out=out)"
+            matmul(a, b, out=out)
+            actual = out
+        else:
+            statement = "matmul(a, b)"
+            actual = matmul(a, b)
+        result = np.asarray(actual)
+        if result.dtype != left.dtype or result.shape != expected.shape:
+            raise ValueError(f"{name} returned {result.dtype} {result.shape}")
+        np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-5, err_msg=name)
+        timers[name] = Timer(statement, globals=scope)
+        timers[name].timeit(3)
+
+    times = measure(timers, args.repeat)
+    flops = 2 * math.prod(dims)
+    label = "x".join(map(str, dims))
+    for name, seconds in times.items():
+        print(
+            f"{label:>20}  {name:<8} {seconds * 1e6:12.3f} "
+            f"{flops / seconds / 1e9:12.3f} {times['zigo'] / seconds:10.2f}x",
+            flush=True,
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--sizes",
+        type=shape,
+        nargs="+",
+        default=[
+            shape(s)
+            for s in ("8", "32", "64", "128", "256", "512", "128x256x64", "8x64x64x64")
+        ],
+        help="N for square matrices, MxKxN or BxMxKxN",
+    )
+    parser.add_argument("--dtype", choices=("float32", "float64"), default="float32")
+    parser.add_argument("--mode", choices=("out", "alloc"), default="out")
+    parser.add_argument(
+        "--threads", type=int, default=1, help="BLAS and PyTorch CPU threads"
+    )
+    parser.add_argument("-r", "--repeat", type=int, default=7)
+    args = parser.parse_args()
+    if args.repeat < 1 or args.threads < 1:
+        parser.error("repeat and threads must be positive")
+
+    # BLAS libraries may read their thread limits at import time.
+    for key in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "BLIS_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+        "ZIGO_NUM_THREADS",
+    ):
+        os.environ[key] = str(args.threads)
+    import numpy as np
+    import torch
+    import zigo
+
+    torch.set_num_threads(args.threads)
+    torch.set_num_interop_threads(1)
+    torch.set_float32_matmul_precision("highest")
+    print(
+        f"{platform.machine()}  Python {platform.python_version()}  "
+        f"NumPy {np.__version__}  PyTorch {torch.__version__}"
+    )
+    print(
+        f"CPU  {args.dtype}  mode={args.mode}  median of {args.repeat} rounds  "
+        f"BLAS threads requested={args.threads}  PyTorch={torch.get_num_threads()}  zigo=1"
+    )
+    print(
+        f"{'[B x] M x K x N':>20}  {'library':<8} {'us/call':>12} "
+        f"{'GFLOP/s':>12} {'vs zigo':>11}"
+    )
+    with torch.inference_mode():
+        for dims in args.sizes:
+            bench(dims, args, np, torch, zigo)
+
+
+if __name__ == "__main__":
+    main()

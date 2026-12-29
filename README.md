@@ -505,6 +505,38 @@ uv run python benchmarks/bench_batch.py --sizes 8 1024 1000000 -r 3
 `ns/call` 是每次调用的纳秒数，`ns/item` 是平均每个元素的纳秒数。
 `speedup` 为首行耗时除以当前行耗时，大于 1 表示比首行快。
 
+## CPU 矩阵乘法基准
+
+同类型的 float32 和 float64 矩阵乘法使用纯 Zig 分块内核，不依赖外部 BLAS。
+内核沿行和归约轴分块，把右矩阵整理成连续的小块。左矩阵沿归约轴连续时直接读取，
+否则将当前用到的行收集到临时缓冲区。两个缓冲区都在栈上。
+
+每次计算最多 6 行、每行两个 SIMD 向量。AVX2 上对应 float32 的 6×16
+或 float64 的 6×8。启用 FMA 的 x86 和支持 NEON 的 AArch64 使用融合乘加，
+舍入结果可能与分开乘加略有差异。列数不足一个向量、无合适 SIMD 向量宽度、
+混合类型及其他 dtype 会使用通用内核。构建时按目标 CPU 选择指令集。
+
+`benchmarks/bench_matmul.py` 比较 zigo、NumPy 和 PyTorch 的 CPU 矩阵乘法。
+在 Linux x86_64 上可以用以下命令临时加载对照库，项目依赖保持不变。
+
+```sh
+zig build -Doptimize=ReleaseFast
+PYTHONPATH=python uv run --no-project --python .venv/bin/python \
+    --with numpy==2.5.5 --with torch==2.10.0+cpu \
+    --index https://download.pytorch.org/whl/cpu \
+    python benchmarks/bench_matmul.py
+```
+
+默认运行 float32、单线程、复用输出的测试。三个库共享同一组连续输入，
+分别预热并校验结果，计时排除输入构造和转换。每轮轮换执行顺序，报告
+7 轮耗时的中位数、按 `2 × B × M × K × N` 估算的 GFLOP/s 和相对 zigo 的加速比。
+
+- `--sizes 128 128x256x64 8x64x64x64` 分别指定方阵边长、`MxKxN` 和 `BxMxKxN`。
+  左矩阵为 `M×K`，右矩阵为 `K×N`，`B` 表示批大小。
+- `--mode out` 复用输出，`--mode alloc` 将每次分配结果的开销计入耗时。
+- `--dtype float64` 切换到双精度，`-r 5` 设置为 5 轮。
+- `--threads 4` 为 BLAS 和 PyTorch 请求 4 个线程。当前 zigo CPU 矩阵乘法始终单线程。
+
 ## 打包与安装
 
 setuptools 根据 `MANIFEST.in` 将 Zig 源码打入源码包，再通过 `setup.py` 调用 Zig 构建原生 wheel。
