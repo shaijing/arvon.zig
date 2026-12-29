@@ -15,7 +15,7 @@ pub fn run(plan: anytype, dst: View) !void {
         inline else => |d| {
             const out: [*]align(1) d.Type() = @ptrCast(@constCast(dst.first()));
             if (plan.left.dtype == d and plan.right.dtype == d) {
-                if ((d == .float32 or d == .float64) and gemm.run(d.Type(), plan, out)) return;
+                if ((comptime d.isFloat()) and gemm.run(d.Type(), plan, out)) return;
                 try multiply(plan, d, false, out);
             } else {
                 try multiply(plan, d, true, out);

@@ -40,10 +40,12 @@ def measure(timers, repeat):
 def bench(dims, args, np, torch, zigo):
     *batch, m, k, n = dims
     rng = np.random.default_rng(42)
+    bf16 = args.dtype == "bfloat16"
+    dtype = "float32" if bf16 else args.dtype
 
     # Binary fractions keep dot products exact for typical benchmark sizes.
     def matrix(dims):
-        return rng.integers(-16, 17, size=dims).astype(args.dtype) / 16
+        return rng.integers(-16, 17, size=dims).astype(dtype) / 16
 
     left = matrix((*batch, m, k))
     right = matrix((*batch, k, n))
@@ -53,12 +55,26 @@ def bench(dims, args, np, torch, zigo):
         ("NumPy", np.matmul, np.asarray),
         ("PyTorch", torch.matmul, torch.from_numpy),
     ]
+    if bf16:
+        # Binary fractions are exactly representable in BF16. Only the
+        # final output needs to be rounded in the float64 reference.
+        expected = torch.from_numpy(expected).bfloat16().float().numpy()
+        implementations = [
+            (
+                "zigo",
+                zigo.matmul,
+                lambda x: zigo.Tensor.from_buffer(x).astype("bfloat16"),
+            ),
+            ("PyTorch", torch.matmul, lambda x: torch.from_numpy(x).bfloat16()),
+        ]
+    elif dtype == "float16":
+        expected = expected.astype(dtype)
     timers = {}
     for name, matmul, wrap in implementations:
         a, b = wrap(left), wrap(right)
         scope = {"matmul": matmul, "a": a, "b": b}
         if args.mode == "out":
-            out = wrap(np.full(expected.shape, np.nan, dtype=args.dtype))
+            out = wrap(np.full(expected.shape, np.nan, dtype=dtype))
             scope["out"] = out
             statement = "matmul(a, b, out=out)"
             matmul(a, b, out=out)
@@ -66,6 +82,10 @@ def bench(dims, args, np, torch, zigo):
         else:
             statement = "matmul(a, b)"
             actual = matmul(a, b)
+        if bf16:
+            if str(actual.dtype) not in ("bfloat16", "torch.bfloat16"):
+                raise ValueError(f"{name} returned {actual.dtype}")
+            actual = actual.astype("float32") if name == "zigo" else actual.float()
         result = np.asarray(actual)
         if result.dtype != left.dtype or result.shape != expected.shape:
             raise ValueError(f"{name} returned {result.dtype} {result.shape}")
@@ -96,10 +116,14 @@ def main():
         ],
         help="N for square matrices, MxKxN or BxMxKxN",
     )
-    parser.add_argument("--dtype", choices=("float32", "float64"), default="float32")
+    parser.add_argument(
+        "--dtype",
+        choices=("float16", "bfloat16", "float32", "float64"),
+        default="float32",
+    )
     parser.add_argument("--mode", choices=("out", "alloc"), default="out")
     parser.add_argument(
-        "--threads", type=int, default=1, help="BLAS and PyTorch CPU threads"
+        "--threads", type=int, default=1, help="CPU thread limit for all libraries"
     )
     parser.add_argument("-r", "--repeat", type=int, default=7)
     args = parser.parse_args()
@@ -129,12 +153,14 @@ def main():
     )
     print(
         f"CPU  {args.dtype}  mode={args.mode}  median of {args.repeat} rounds  "
-        f"BLAS threads requested={args.threads}  PyTorch={torch.get_num_threads()}  zigo=1"
+        f"BLAS threads requested={args.threads}  PyTorch={torch.get_num_threads()}  zigo cap={min(args.threads, 32)}"
     )
     print(
         f"{'[B x] M x K x N':>20}  {'library':<8} {'us/call':>12} "
         f"{'GFLOP/s':>12} {'vs zigo':>11}"
     )
+    if args.dtype == "bfloat16":
+        print("Skipping NumPy (no built-in bfloat16 dtype)")
     with torch.inference_mode():
         for dims in args.sizes:
             bench(dims, args, np, torch, zigo)

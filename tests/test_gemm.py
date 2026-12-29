@@ -1,6 +1,8 @@
 """CPU matmul block boundaries, strided operands and destination safety."""
 
+import os
 import unittest
+from unittest.mock import patch
 
 import zigo
 from zigo import Tensor
@@ -72,3 +74,45 @@ class GemmTests(unittest.TestCase):
             zigo.matmul(Tensor.from_buffer(x), Tensor.from_buffer(y), out=out)
             tol = 4e-5 if dtype == "float32" else 1e-12
             np.testing.assert_allclose(result, expected, rtol=tol, atol=tol)
+
+    def test_half_rounds_only_after_last_depth_block(self):
+        for dtype, large in (("float16", 2048), ("bfloat16", 256)):
+            # At the K=256 boundary, rounding large+1 to the output
+            # precision would lose the unit before the cancellation.
+            a = Tensor([large, 1] + [0] * 254 + [-large], dtype).expand(7, 257)
+            b = Tensor([1], dtype).expand(257, 35)
+            self.assertEqual((a @ b).tolist(), [[1] * 35] * 7)
+
+    def test_half_strides_and_output_tails(self):
+        for dtype in ("float16", "bfloat16"):
+            a = Tensor([i % 13 - 6 for i in range(7 * 271)], dtype).reshape(7, 271)
+            b = Tensor([i % 7 - 3 for i in range(271 * 269)], dtype).reshape(271, 269)
+            for x, y in ((a, b), (a[::-1, ::-1], b[::-1, ::-1])):
+                expected = (x.astype("float32") @ y.astype("float32")).astype(dtype)
+                out = Tensor([0], dtype).expand(269, 7).copy().T
+                self.assertIs(zigo.matmul(x, y, out=out), out)
+                self.assertEqual(out.tolist(), expected.tolist())
+
+    def test_thread_partitions(self):
+        # Cross the work threshold for row, column and batch partitioning.
+        cases = [
+            ("float32", 1, 391, 257, 269),
+            ("float16", 1, 125, 259, 805),
+            ("bfloat16", 5, 131, 265, 153),
+            ("float64", 2, 153, 201, 213),
+        ]
+        for dtype, batch, m, k, n in cases:
+            with self.subTest(dtype=dtype):
+                a = Tensor(range(m), dtype).reshape(m, 1).expand(m, k)
+                b = (
+                    Tensor(range(batch * n), dtype)
+                    .reshape(batch, 1, n)
+                    .expand(batch, k, n)
+                )
+                a = (a.copy() / 512).astype(dtype)
+                b = (b.copy() / 512).astype(dtype)
+                with patch.dict(os.environ, ZIGO_NUM_THREADS="1"):
+                    expected = a @ b
+                with patch.dict(os.environ, ZIGO_NUM_THREADS="4"):
+                    actual = a @ b
+                self.assertEqual(actual.tolist(), expected.tolist())

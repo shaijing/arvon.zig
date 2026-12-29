@@ -37,7 +37,7 @@ fn Kernel(comptime T: type, comptime op: core.Op) type {
         mixed: bool,
         check: bool,
 
-        fn execute(raw: *const anyopaque, start: usize, end: usize) Error!void {
+        fn execute(raw: *const anyopaque, _: usize, start: usize, end: usize) Error!void {
             const self: *const @This() = @ptrCast(@alignCast(raw));
             var cursor = self.it.range(start, end);
             while (cursor.next()) |s| {

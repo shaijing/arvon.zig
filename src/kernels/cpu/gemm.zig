@@ -1,45 +1,145 @@
-//! Single-threaded row-major GEMM. Pack one K x NR panel of B at a time,
-//! then reuse it across rows of A. Output storage is dense and independent.
+//! CPU GEMM. Each worker owns complete output tiles, including the entire
+//! reduction over K. No shared partial sums or cross-thread reductions.
 const std = @import("std");
 const builtin = @import("builtin");
+const cache = @import("cache.zig");
+const half = @import("half.zig");
+const parallel = @import("parallel.zig");
+const Plan = @import("../../ops/matmul.zig").Plan;
 
-// Six rows by two vectors leave room for both B vectors and a broadcast
-// scalar alongside the twelve accumulators on AVX2.
-const mr = 6;
-const kc = 256;
-const mc = 384;
+const mr = cache.mr;
+const max_kc = cache.max_kc;
+const max_mc = cache.max_mc;
 
-pub fn run(comptime T: type, plan: anytype, out: [*]align(1) T) bool {
-    const lanes = comptime std.simd.suggestVectorLength(T) orelse return false;
+const Matrix = struct {
+    data: [*]const u8,
+    row_step: isize,
+    left_step: isize,
+    cols: usize,
+};
+
+pub fn run(comptime T: type, plan: *const Plan, out: [*]align(1) T) bool {
+    const low = @sizeOf(T) == 2;
+    const Acc = if (low) f32 else T;
+    const lanes = comptime std.simd.suggestVectorLength(Acc) orelse return false;
     if (plan.cols < lanes) return false;
-    const K = Kernel(T, lanes);
-    const left = &plan.left;
-    const right = &plan.right;
-    for (0..plan.left.len()) |batch| {
-        const c = out + batch * plan.rows * plan.cols;
-        const a = left.position(batch);
-        const b = right.position(batch);
-        var depth: usize = 0;
-        while (depth < plan.inner) : (depth += kc) {
-            const size = @min(kc, plan.inner - depth);
-            // Limit the A working set when each panel would otherwise
-            // stream a large matrix from memory again.
-            var first: usize = 0;
-            while (first < plan.rows) : (first += mc) {
-                const end = @min(first + mc, plan.rows);
-                var j: usize = 0;
-                while (j < plan.cols) : (j += K.nr) {
-                    const width = @min(K.nr, plan.cols - j);
-                    const offset = b + @as(isize, @intCast(depth)) * plan.right_step +
-                        @as(isize, @intCast(j)) * plan.col_step;
-                    var panel: [kc * K.nr]T align(64) = undefined;
-                    K.pack(&panel, right.data, offset, plan.right_step, plan.col_step, size, width);
-                    K.update(plan, a, &panel, c + j, first, end, depth, size, width);
+    const K = Kernel(Acc, lanes);
+    const batches = plan.left.len();
+    const work = batches * plan.rows * plan.cols *| plan.inner;
+    // Spawn/join overhead dominates smaller products. f64 has half as
+    // many lanes as f32 for the same SIMD register width.
+    const workers = parallel.workerCount(work, if (Acc == f64) 6 << 20 else 12 << 20);
+    const blocks = cache.blocks(K.nr * @sizeOf(Acc), @sizeOf(Acc));
+    const mc = @min(if (low) blocks.halfRows() else blocks.mc, plan.rows);
+    const nc = if (low) @min(256, plan.cols) else plan.cols;
+    const kc = @min(blocks.kc, plan.inner);
+    // Prefer whole batches, then split tall matrices by rows or wide ones
+    // by complete column panels. Never subdivide a microkernel.
+    const by_col = plan.cols / 2 > plan.rows;
+    const length = if (by_col) plan.cols else plan.rows;
+    const grain = if (batches >= workers or workers == 1) length else if (by_col) K.nr else mr;
+    const stripes = (length - 1) / grain + 1;
+    const units = batches * stripes;
+    const count = @min(workers, units);
+    const scratch_len = if (low) mc * (kc + nc) else 0;
+    const allocator = if (builtin.is_test) std.testing.allocator else if (builtin.link_libc) std.heap.c_allocator else std.heap.page_allocator;
+    // Reserve per-worker storage before any writes. Allocation failure can
+    // still safely fall back to the scalar implementation.
+    const scratch = allocator.alloc(f32, count * scratch_len) catch return false;
+    defer allocator.free(scratch);
+    const job = Job(T, K){
+        .plan = plan,
+        .out = out,
+        .mc = mc,
+        .nc = nc,
+        .kc = kc,
+        .stripes = stripes,
+        .by_col = by_col,
+        .grain = grain,
+        .scratch = scratch,
+        .scratch_len = scratch_len,
+    };
+    parallel.partition(units, count, &job, Job(T, K).execute) catch unreachable;
+    return true;
+}
+
+fn Job(comptime T: type, comptime K: type) type {
+    const low = @sizeOf(T) == 2;
+    const Acc = if (low) f32 else T;
+    return struct {
+        plan: *const Plan,
+        out: [*]align(1) T,
+        mc: usize,
+        nc: usize,
+        kc: usize,
+        stripes: usize,
+        by_col: bool,
+        grain: usize,
+        scratch: []f32,
+        scratch_len: usize,
+
+        fn execute(raw: *const anyopaque, worker: usize, first: usize, stop: usize) parallel.Error!void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            const p = self.plan;
+            var unit = first;
+            const scratch = self.scratch[worker * self.scratch_len ..][0..self.scratch_len];
+            while (unit < stop) {
+                const batch = unit / self.stripes;
+                const offset = unit % self.stripes;
+                const take = @min(stop - unit, self.stripes - offset);
+                const start = offset * self.grain;
+                const end = (offset + take) * self.grain;
+                const row_end = if (self.by_col) p.rows else @min(end, p.rows);
+                const col_end = if (self.by_col) @min(end, p.cols) else p.cols;
+                var row: usize = if (self.by_col) 0 else start;
+                while (row < row_end) : (row += self.mc) {
+                    var col: usize = if (self.by_col) start else 0;
+                    while (col < col_end) : (col += self.nc) {
+                        self.block(batch, row, col, @min(self.mc, row_end - row), @min(self.nc, col_end - col), scratch);
+                    }
                 }
+                unit += take;
             }
         }
-    }
-    return true;
+
+        fn block(
+            self: *const @This(),
+            batch: usize,
+            row: usize,
+            col: usize,
+            m: usize,
+            n: usize,
+            scratch: []f32,
+        ) void {
+            const p = self.plan;
+            const a = p.left.position(batch) + @as(isize, @intCast(row)) * p.row_step;
+            const b = p.right.position(batch) + @as(isize, @intCast(col)) * p.col_step;
+            const dst = self.out + (batch * p.rows + row) * p.cols + col;
+            // Scratch holds a packed A block followed by the f32 output
+            // block. Keep C alive across every depth slice.
+            const c = if (low) scratch[m * self.kc ..].ptr else dst;
+            var depth: usize = 0;
+            while (depth < p.inner) : (depth += self.kc) {
+                const size = @min(self.kc, p.inner - depth);
+                const base = a + @as(isize, @intCast(depth)) * p.left_step;
+                const mat = if (low) blk: {
+                    for (0..m) |i| {
+                        half.widen(T, scratch[i * size ..][0..size], p.left.data, base + @as(isize, @intCast(i)) * p.row_step, p.left_step);
+                    }
+                    break :blk Matrix{ .data = @ptrCast(scratch.ptr), .row_step = @intCast(size * 4), .left_step = 4, .cols = n };
+                } else Matrix{ .data = p.left.data, .row_step = p.row_step, .left_step = p.left_step, .cols = p.cols };
+                var j: usize = 0;
+                while (j < n) : (j += K.nr) {
+                    const width = @min(K.nr, n - j);
+                    const offset = b + @as(isize, @intCast(depth)) * p.right_step + @as(isize, @intCast(j)) * p.col_step;
+                    var panel: [max_kc * K.nr]Acc align(64) = undefined;
+                    K.pack(T, &panel, p.right.data, offset, p.right_step, p.col_step, size, width);
+                    K.update(mat, if (low) 0 else base, &panel, c + j, m, depth != 0, size, width);
+                }
+            }
+            if (low) for (0..m) |i| half.narrow(T, dst + i * p.cols, c[i * n ..][0..n]);
+        }
+    };
 }
 
 fn Kernel(comptime T: type, comptime lanes: usize) type {
@@ -57,11 +157,13 @@ fn Kernel(comptime T: type, comptime lanes: usize) type {
             }
         }
 
-        fn pack(dst: [*]T, src: [*]const u8, offset: isize, rs: isize, cs: isize, size: usize, width: usize) void {
+        fn pack(comptime Input: type, dst: [*]T, src: [*]const u8, offset: isize, rs: isize, cs: isize, size: usize, width: usize) void {
             for (0..size) |k| {
                 const base = offset + @as(isize, @intCast(k)) * rs;
                 const row = dst[k * nr ..][0..nr];
-                if (cs == @sizeOf(T)) {
+                if (Input != T) {
+                    half.widen(Input, row[0..width], src, base, cs);
+                } else if (cs == @sizeOf(T)) {
                     const p: [*]align(1) const T = @ptrCast(src + @as(usize, @intCast(base)));
                     if (width == nr) {
                         @memcpy(row, p[0..nr]);
@@ -76,34 +178,32 @@ fn Kernel(comptime T: type, comptime lanes: usize) type {
         }
 
         fn update(
-            plan: anytype,
+            plan: Matrix,
             a: isize,
             panel: [*]align(64) const T,
             c: [*]align(1) T,
-            first: usize,
             end: usize,
-            depth: usize,
+            accumulate: bool,
             size: usize,
             width: usize,
         ) void {
-            var i = first;
+            var i: usize = 0;
             while (i < end) : (i += mr) {
                 var rows: [mr][*]align(1) const T = undefined;
-                var gathered: [mr][kc]T = undefined;
+                var gathered: [mr][max_kc]T = undefined;
                 const count = @min(mr, end - i);
                 for (0..count) |r| {
-                    const start = a + @as(isize, @intCast(i + r)) * plan.row_step +
-                        @as(isize, @intCast(depth)) * plan.left_step;
+                    const start = a + @as(isize, @intCast(i + r)) * plan.row_step;
                     if (plan.left_step == @sizeOf(T)) {
-                        rows[r] = @ptrCast(plan.left.data + @as(usize, @intCast(start)));
+                        rows[r] = @ptrCast(plan.data + @as(usize, @intCast(start)));
                     } else {
                         // Only gather when A cannot be streamed along K.
-                        gather(gathered[r][0..size], plan.left.data, start, plan.left_step);
+                        gather(gathered[r][0..size], plan.data, start, plan.left_step);
                         rows[r] = &gathered[r];
                     }
                 }
                 switch (count) {
-                    inline 1...mr => |n| tile(n, &rows, panel, c + i * plan.cols, plan.cols, size, width, depth != 0),
+                    inline 1...mr => |n| tile(n, &rows, panel, c + i * plan.cols, plan.cols, size, width, accumulate),
                     else => unreachable,
                 }
             }
@@ -153,18 +253,18 @@ test "packed GEMM covers row, depth and vector tails across blocks" {
         const lanes = comptime std.simd.suggestVectorLength(T) orelse return error.SkipZigTest;
         const n = 2 * lanes + 1;
         // Broadcast both inputs along K without allocating large fixtures.
-        var x: [mc + 1]T = undefined;
+        var x: [max_mc + 1]T = undefined;
         var y: [n]T = undefined;
         for (&x, 0..) |*v, i| v.* = @floatFromInt(i % 13);
         for (&y, 0..) |*v, i| v.* = @floatFromInt(i % 7);
         var left = core.TensorView.fromBytes(std.mem.sliceAsBytes(&x), dtype);
-        left.setContiguous(&.{ mc + 1, 1 });
+        left.setContiguous(&.{ max_mc + 1, 1 });
         const right = core.TensorView.fromBytes(std.mem.sliceAsBytes(&y), dtype);
-        const plan = try core.MatmulPlan.init(left.broadcastTo(&.{ mc + 1, kc + 1 }).?, right.broadcastTo(&.{ kc + 1, n }).?);
+        const plan = try core.MatmulPlan.init(left.broadcastTo(&.{ max_mc + 1, max_kc + 1 }).?, right.broadcastTo(&.{ max_kc + 1, n }).?);
         var out: [x.len * n]T = @splat(std.math.nan(T));
         try std.testing.expect(run(T, &plan, &out));
         for (x, 0..) |a, i| {
-            for (y, 0..) |b, j| try std.testing.expectEqual(a * b * (kc + 1), out[i * n + j]);
+            for (y, 0..) |b, j| try std.testing.expectEqual(a * b * (max_kc + 1), out[i * n + j]);
         }
     }
 }

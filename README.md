@@ -507,14 +507,22 @@ uv run python benchmarks/bench_batch.py --sizes 8 1024 1000000 -r 3
 
 ## CPU 矩阵乘法基准
 
-同类型的 float32 和 float64 矩阵乘法使用纯 Zig 分块内核，不依赖外部 BLAS。
-内核沿行和归约轴分块，把右矩阵整理成连续的小块。左矩阵沿归约轴连续时直接读取，
-否则将当前用到的行收集到临时缓冲区。两个缓冲区都在栈上。
+同类型的 float16、bfloat16、float32 和 float64 矩阵乘法使用纯 Zig 分块内核，
+无需外部 BLAS。归约轴上的连续数据直接读取或通过 SIMD 转换，其他步长按需收集。
+右矩阵按列分块打包。每个微内核计算最多 6 行、每行两个 SIMD 向量，
+在 AVX2 上对应 float32 的 6×16 或 float64 的 6×8。
 
-每次计算最多 6 行、每行两个 SIMD 向量。AVX2 上对应 float32 的 6×16
-或 float64 的 6×8。启用 FMA 的 x86 和支持 NEON 的 AArch64 使用融合乘加，
-舍入结果可能与分开乘加略有差异。列数不足一个向量、无合适 SIMD 向量宽度、
-混合类型及其他 dtype 会使用通用内核。构建时按目标 CPU 选择指令集。
+- float16 和 bfloat16 输入按块转换成 float32，在整个归约过程中保留 float32
+  累加值，写回时才舍入到原类型。每个工作线程复用一块临时内存，最多 384 KiB。
+- Linux 上首次使用时从 sysfs 读取 CPU 0 的 L1 数据缓存和 L2 容量。
+  根据缓存容量、向量宽度和累加类型选择分块大小，归约块最多 256 个元素，
+  行块最多 384 行。读不到时按 L1 为 32 KiB、L2 为 512 KiB 估算。
+- 小矩阵在调用线程运行。大矩阵优先按批次分配任务，批次数量不足时按行或列划分。
+  每个线程独立计算自己的输出区域。同一构建下调整线程数不会改变每个元素的累加顺序。
+  `ZIGO_NUM_THREADS` 控制线程上限，默认 8，最大 32，设为 1 关闭并行。
+- 构建时按目标 CPU 选择指令集。启用 FMA 的 x86 和支持 NEON 的 AArch64
+  使用融合乘加，舍入结果可能与分开乘加略有差异。列数不足一个向量、无合适 SIMD
+  向量宽度、混合类型及其他 dtype 会使用通用内核。
 
 `benchmarks/bench_matmul.py` 比较 zigo、NumPy 和 PyTorch 的 CPU 矩阵乘法。
 在 Linux x86_64 上可以用以下命令临时加载对照库，项目依赖保持不变。
@@ -527,15 +535,16 @@ PYTHONPATH=python uv run --no-project --python .venv/bin/python \
     python benchmarks/bench_matmul.py
 ```
 
-默认运行 float32、单线程、复用输出的测试。三个库共享同一组连续输入，
+默认运行 float32、单线程、复用输出的测试。各库使用数值相同的连续输入，
 分别预热并校验结果，计时排除输入构造和转换。每轮轮换执行顺序，报告
 7 轮耗时的中位数、按 `2 × B × M × K × N` 估算的 GFLOP/s 和相对 zigo 的加速比。
 
 - `--sizes 128 128x256x64 8x64x64x64` 分别指定方阵边长、`MxKxN` 和 `BxMxKxN`。
   左矩阵为 `M×K`，右矩阵为 `K×N`，`B` 表示批大小。
 - `--mode out` 复用输出，`--mode alloc` 将每次分配结果的开销计入耗时。
-- `--dtype float64` 切换到双精度，`-r 5` 设置为 5 轮。
-- `--threads 4` 为 BLAS 和 PyTorch 请求 4 个线程。当前 zigo CPU 矩阵乘法始终单线程。
+- `--dtype` 可选 `float16`、`bfloat16`、`float32` 或 `float64`。BF16 测试跳过
+  缺少内置 BF16 类型的 NumPy，比较 zigo 和 PyTorch。
+- `--threads 4` 为 zigo、BLAS 和 PyTorch 请求 4 个线程，`-r 5` 设置为 5 轮。
 
 ## 打包与安装
 
