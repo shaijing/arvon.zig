@@ -1,6 +1,6 @@
 //! Positive Taylor coefficients use ordinary powers. The caller handles
 //! derivative/factorial conversion once at the transform boundary.
-const Operator = @import("../dispatch/operator.zig").Operator;
+const Operator = @import("../dispatch/primitive.zig").Operator;
 
 pub inline fn push(node: anytype, parent: anytype, k: usize, dst: usize, src: usize, slope: f64) void {
     node.work.?[k * node.size + dst] += parent.term(k, src) * slope;

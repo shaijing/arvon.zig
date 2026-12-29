@@ -2,12 +2,15 @@
 //! pointers and device handles are handed to the selected implementation
 //! only for the duration of a synchronous execution.
 const std = @import("std");
-const core = @import("../root.zig");
+const DeviceView = @import("../core/view.zig").View;
+const MatmulPlan = @import("../ops/matmul.zig").Plan;
+const ReductionPlan = @import("../ops/reduction.zig").Plan;
+const Result = @import("../ops/reduction.zig").Result;
+const allocator = @import("../allocator.zig").allocator;
 const registry = @import("registry.zig");
-const device = @import("../core/device.zig");
-const Layout = core.Layout;
-pub const Operator = @import("operator.zig").Operator;
-pub const Backend = @import("operator.zig").Backend;
+const Layout = @import("../core/layout.zig").Layout;
+pub const Operator = @import("primitive.zig").Operator;
+pub const Backend = @import("primitive.zig").Backend;
 pub const Coverage = enum { full, partial, missing };
 pub const RejectReason = enum { dtype, layout, placement, precision, workspace, unsupported_isa };
 pub const Needs = struct { shared_bytes: usize = 0 };
@@ -26,31 +29,28 @@ pub const KernelError = error{
     MetalFailure,
     OutOfMemory,
 };
-pub const Resident = struct { a: device.Buffer, b: ?device.Buffer, dst: device.Buffer };
 
 pub const Workspace = struct {
     shared: []align(64) u8 = &.{},
 
     pub fn init(needs: Needs) !Workspace {
         if (needs.shared_bytes == 0) return .{};
-        return .{ .shared = try core.memory.allocator.alignedAlloc(u8, .@"64", needs.shared_bytes) };
+        return .{ .shared = try allocator.alignedAlloc(u8, .@"64", needs.shared_bytes) };
     }
 
     pub fn deinit(self: *Workspace) void {
-        if (self.shared.len != 0) core.memory.allocator.free(self.shared);
+        if (self.shared.len != 0) allocator.free(self.shared);
         self.* = undefined;
     }
 };
 
 pub fn Detail(comptime op: Operator) type {
     return switch (registry.get(op).kind) {
-        .matmul => core.MatmulPlan,
-        .reduction => core.ReductionPlan,
+        .matmul => MatmulPlan,
+        .reduction => ReductionPlan,
         else => void,
     };
 }
-
-const MatmulDims = struct { m: usize, n: usize, k: usize, batches: usize };
 
 pub fn Query(comptime op: Operator) type {
     return struct {
@@ -59,7 +59,7 @@ pub fn Query(comptime op: Operator) type {
         b: ?*const Layout,
         dst: ?*const Layout,
         resident: bool,
-        matrix: if (op == .matmul) MatmulDims else void,
+        detail: *const Detail(op),
         workspace_limit: usize = std.math.maxInt(usize),
 
         pub inline fn init(a: *const Layout, b: ?*const Layout, dst: ?*const Layout, detail: *const Detail(op), resident: bool) @This() {
@@ -68,7 +68,7 @@ pub fn Query(comptime op: Operator) type {
                 .b = b,
                 .dst = dst,
                 .resident = resident,
-                .matrix = if (op == .matmul) .{ .m = detail.rows, .n = detail.cols, .k = detail.inner, .batches = detail.left.len() } else {},
+                .detail = detail,
             };
         }
     };
@@ -76,8 +76,8 @@ pub fn Query(comptime op: Operator) type {
 
 // Only reductions can use the unrounded wide-scalar result path.
 pub fn Prepared(comptime op: Operator, comptime memory: Backend) type {
-    const V = core.View(memory);
-    const ReductionTarget = union(enum) { tensor: V, scalar: *core.Result };
+    const V = DeviceView(memory);
+    const ReductionTarget = union(enum) { tensor: V, scalar: *Result };
     return struct {
         pub const operator = op;
         pub const target = memory;

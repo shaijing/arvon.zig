@@ -51,7 +51,7 @@ pub const Storage = struct {
 
     const Borrowed = struct { storage: *Storage, layout: core.Layout };
 
-    pub fn borrow(obj: pyz.Object, raw: ?core.DType, count: pyz.Count, offset: pyz.Count) ?Borrowed {
+    pub fn borrow(obj: pyz.Object, raw: ?core.DType, count: pyz.Count, offset: pyz.Count, spill: ?*core.Layout.Spill) ?Borrowed {
         const self = allocator.create(Storage) catch {
             _ = py.PyErr_NoMemory();
             return null;
@@ -63,7 +63,7 @@ pub const Storage = struct {
             return null;
         }
         var origin: usize = undefined;
-        const layout = (if (raw == null and count == -1 and offset == 0) buffer.importLayout(&origin) else buffer.range(count, offset, &origin)) orelse {
+        const layout = (if (raw == null and count == -1 and offset == 0) buffer.importLayout(&origin, spill) else buffer.range(count, offset, &origin)) orelse {
             buffer.release();
             allocator.destroy(self);
             return null;

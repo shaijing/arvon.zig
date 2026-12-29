@@ -2,7 +2,10 @@
 //! (operator, backend) bucket is consulted for a call, without mutation,
 //! callbacks through erased pointers or any runtime name lookup.
 const std = @import("std");
-const core = @import("../root.zig");
+const DeviceView = @import("../core/view.zig").View;
+const MatmulPlan = @import("../ops/matmul.zig").Plan;
+const Result = @import("../ops/reduction.zig").Result;
+const memory = @import("../allocator.zig");
 const frontend = @import("registry.zig");
 const api = @import("kernel_api.zig");
 const cpu = @import("../kernels/cpu/registry.zig");
@@ -10,12 +13,13 @@ const cuda = @import("../kernels/cuda/registry.zig");
 const metal = @import("../kernels/metal/registry.zig");
 const Operator = api.Operator;
 const Backend = api.Backend;
-const View = core.CpuView;
-const Layout = core.Layout;
+const View = @import("../core/view.zig").View(.cpu);
+const Layout = @import("../core/layout.zig").Layout;
 const catalog = cpu.entries ++ cuda.entries ++ metal.entries;
 
 pub const cudaAvailable = cuda.available;
-pub const Resident = api.Resident;
+pub const clearIdleHandles = cuda.clearIdleHandles;
+const Buffer = @import("../core/view.zig").Buffer;
 pub const Detail = api.Detail;
 pub const Coverage = api.Coverage;
 pub const Rejection = struct { name: [:0]const u8, reason: api.RejectReason };
@@ -156,15 +160,6 @@ fn CandidateSet(comptime entries: anytype, comptime op: Operator, comptime backe
     };
 }
 
-pub fn explain(comptime op: Operator, backend: Backend, a: *const Layout, b: ?*const Layout, dst: *const Layout, detail: *const Detail(op), resident: bool) Report {
-    const q = api.Query(op).init(a, b, dst, detail, resident);
-    var result: Report = .{};
-    switch (backend) {
-        inline else => |target| _ = Bucket(op, target).select(&q, &result),
-    }
-    return result;
-}
-
 /// Retains only the typed candidate and its resource request. Query slices
 /// can be released immediately, before allocating a contiguous result.
 pub fn Selection(comptime op: Operator) type {
@@ -175,16 +170,23 @@ pub fn Selection(comptime op: Operator) type {
     };
 }
 
-pub inline fn select(comptime op: Operator, backend: Backend, a: *const Layout, b: ?*const Layout, dst: *const Layout, detail: *const Detail(op), resident: bool) api.KernelError!Selection(op) {
-    if (comptime frontend.get(op).arity() == 2) if (b == null) return error.InvalidOperation;
-    const q = api.Query(op).init(a, b, dst, detail, resident);
+/// Execution and diagnostics use exactly the same probe and workspace budget.
+pub inline fn select(comptime op: Operator, backend: Backend, q: *const api.Query(op), report: ?*Report) api.KernelError!Selection(op) {
+    if ((comptime frontend.get(op).arity() == 2) != (q.b != null)) return error.InvalidOperation;
+    if (report) |out| out.* = .{};
     switch (backend) {
         inline else => |target| {
             if (comptime !supports(op, target)) return error.UnsupportedBackend;
-            const choice = Bucket(op, target).select(&q, null) orelse return error.InvalidOperation;
+            const choice = Bucket(op, target).select(q, report) orelse return error.InvalidOperation;
             return @unionInit(Selection(op), @tagName(target), choice);
         },
     }
+}
+
+pub fn explain(comptime op: Operator, backend: Backend, q: *const api.Query(op)) Report {
+    var report: Report = .{};
+    _ = select(op, backend, q, &report) catch return report;
+    return report;
 }
 
 inline fn checkOutput(comptime op: Operator, dst: *const Layout, detail: *const Detail(op)) api.KernelError!void {
@@ -208,21 +210,22 @@ pub inline fn execute(comptime op: Operator, selection: Selection(op), a: View, 
 }
 
 /// Narrow opaque buffers to the selected device only after a successful probe.
-pub fn executeResident(comptime op: Operator, selection: Selection(op), a: *const Layout, b: ?*const Layout, dst: *const Layout, detail: *const Detail(op), buffers: Resident) api.KernelError!void {
-    if (!buffers.dst.writable) return error.InvalidOperation;
-    try checkOutput(op, dst, detail);
-    if (!buffers.a.location.eql(buffers.dst.location)) return error.DeviceMismatch;
-    if (b != null and (buffers.b == null or !buffers.b.?.location.eql(buffers.dst.location))) return error.DeviceMismatch;
+pub fn executeResident(comptime op: Operator, selection: Selection(op), q: *const api.Query(op), a: Buffer, b: ?Buffer, dst: Buffer) api.KernelError!void {
+    if (!q.resident or !dst.writable or q.dst == null) return error.InvalidOperation;
+    try checkOutput(op, q.dst.?, q.detail);
+    if (!a.location.eql(dst.location)) return error.DeviceMismatch;
+    if ((q.b != null) != (b != null)) return error.DeviceMismatch;
+    if (b) |rhs| if (!rhs.location.eql(dst.location)) return error.DeviceMismatch;
     switch (selection) {
         .cpu => return error.DeviceMismatch,
         inline else => |choice, target| {
             if (comptime !supports(op, target)) return error.UnsupportedBackend;
-            const V = core.View(target);
+            const V = DeviceView(target);
             const args = api.Prepared(op, target){
-                .a = try V.device(a, buffers.a, false),
-                .b = if (b) |rhs| try V.device(rhs, buffers.b.?, false) else null,
-                .detail = detail,
-                .output = try V.device(dst, buffers.dst, true),
+                .a = try V.device(q.a, a, false),
+                .b = if (b) |rhs| try V.device(q.b.?, rhs, false) else null,
+                .detail = q.detail,
+                .output = try V.device(q.dst.?, dst, true),
             };
             return Bucket(op, target).execute(choice, &args);
         },
@@ -230,20 +233,20 @@ pub fn executeResident(comptime op: Operator, selection: Selection(op), a: *cons
 }
 
 pub fn run(comptime op: Operator, backend: Backend, a: View, b: ?View, dst: View, detail: *const Detail(op)) api.KernelError!void {
-    const choice = try select(op, backend, a.layout, if (b) |v| v.layout else null, dst.layout, detail, false);
+    const q = api.Query(op).init(a.layout, if (b) |v| v.layout else null, dst.layout, detail, false);
+    const choice = try select(op, backend, &q, null);
     try execute(op, choice, a, b, dst, detail);
 }
 
 // Scalar reductions preserve the wide accumulator of the public Python
 // API while still selecting the same registered reduction implementation.
-pub fn scalar(comptime op: Operator, backend: Backend, a: View, detail: *const Detail(op)) api.KernelError!core.Result {
+pub fn scalar(comptime op: Operator, backend: Backend, a: View, detail: *const Detail(op)) api.KernelError!Result {
     if (backend != .cpu) return error.UnsupportedBackend;
     if (detail.outer.shape.rank != 0 or detail.inner.len() != a.len()) return error.InvalidOperation;
     const q = api.Query(op).init(a.layout, null, null, detail, false);
-    const B = Bucket(op, .cpu);
-    const choice = B.select(&q, null) orelse return error.InvalidOperation;
-    var value: core.Result = undefined;
-    try B.execute(choice, &api.Prepared(op, .cpu){ .a = a, .b = null, .detail = detail, .output = .{ .scalar = &value } });
+    const choice = try select(op, backend, &q, null);
+    var value: Result = undefined;
+    try Bucket(op, .cpu).execute(choice.cpu, &api.Prepared(op, .cpu){ .a = a, .b = null, .detail = detail, .output = .{ .scalar = &value } });
     return value;
 }
 
@@ -258,20 +261,20 @@ test "coverage is per frontend operator and backend" {
 }
 
 test "selection is metadata-only, residence-aware and explains rejected candidates" {
-    const a = Layout.vector(.float32, 2).slice(1, 2, -1);
-    const plan = try core.MatmulPlan.init(a, a);
-    const dst = Layout.dense(.float32, &.{});
-    const host = explain(.matmul, .cuda, &a, &a, &dst, &plan, false);
+    const a = Layout.vector(.float32, 2).slice(1, 2, -1, null);
+    const plan = try MatmulPlan.init(a, a, null);
+    const dst = Layout.dense(.float32, &.{}, null);
+    const host = explain(.matmul, .cuda, &api.Query(.matmul).init(&a, &a, &dst, &plan, false));
     try std.testing.expectEqualStrings("cuda.cublas.staged", host.name.?);
     try std.testing.expect(host.fallback);
     try std.testing.expectEqual(api.RejectReason.placement, host.rejected[0].reason);
     try std.testing.expectEqual(8, host.needs.shared_bytes);
-    const gpu = explain(.matmul, .cuda, &a, &a, &dst, &plan, true);
+    const gpu = explain(.matmul, .cuda, &api.Query(.matmul).init(&a, &a, &dst, &plan, true));
     try std.testing.expectEqualStrings("cuda.cublas.resident", gpu.name.?);
     try std.testing.expect(!gpu.fallback);
     try std.testing.expectEqual(0, gpu.needs.shared_bytes);
     const b = Layout.vector(.int64, 2);
-    const mixed = explain(.matmul, .cuda, &a, &b, &dst, &plan, true);
+    const mixed = explain(.matmul, .cuda, &api.Query(.matmul).init(&a, &b, &dst, &plan, true));
     try std.testing.expectEqual(null, mixed.name);
     try std.testing.expectEqual(api.RejectReason.dtype, mixed.rejected[0].reason);
 }
@@ -339,37 +342,41 @@ test "resident accelerator matmul covers strided input and empty contraction" {
 
     const input = [_]f32{ 1, 2, 3, 4, 5, 6 };
     const vector = [_]f32{ 0, 7, 8, 9 };
-    const host = Layout.dense(.float32, &.{ 2, 3 });
+    const host = Layout.dense(.float32, &.{ 2, 3 }, null);
     const rhs = Layout.vector(.float32, 4);
     var values = [_]f32{ 0, 0 };
     const dst = Layout.vector(.float32, 2);
     const target = try devices.Buffer.host(.{ .layout = &dst, .data = std.mem.sliceAsBytes(&values).ptr, .writable = true });
     var lhs_store = try dev.allocate(host.nbytes());
-    defer lhs_store.deinit(core.memory.allocator);
+    defer lhs_store.deinit(memory.allocator);
     var rhs_store = try dev.allocate(rhs.nbytes());
-    defer rhs_store.deinit(core.memory.allocator);
+    defer rhs_store.deinit(memory.allocator);
     var output_store = try dev.allocate(dst.nbytes());
-    defer output_store.deinit(core.memory.allocator);
-    const buffers = Resident{ .a = lhs_store.buffer().?, .b = rhs_store.buffer().?, .dst = output_store.buffer().? };
-    try dev.copy(buffers.a, &host, try devices.Buffer.host(.{ .layout = &host, .data = std.mem.sliceAsBytes(&input).ptr }), &host);
-    try dev.copy(buffers.b.?, &rhs, try devices.Buffer.host(.{ .layout = &rhs, .data = std.mem.sliceAsBytes(&vector).ptr }), &rhs);
-    var a = host.slice(1, 2, -1);
-    var b = rhs.slice(1, 3, 1);
-    const plan = try core.MatmulPlan.init(a, b);
-    const selected = try select(.matmul, backend, &a, &b, &dst, &plan, true);
+    defer output_store.deinit(memory.allocator);
+    const lhs_buf = lhs_store.buffer().?;
+    const rhs_buf = rhs_store.buffer().?;
+    const dst_buf = output_store.buffer().?;
+    try dev.copy(lhs_buf, &host, try devices.Buffer.host(.{ .layout = &host, .data = std.mem.sliceAsBytes(&input).ptr }), &host);
+    try dev.copy(rhs_buf, &rhs, try devices.Buffer.host(.{ .layout = &rhs, .data = std.mem.sliceAsBytes(&vector).ptr }), &rhs);
+    var a = host.slice(1, 2, -1, null);
+    var b = rhs.slice(1, 3, 1, null);
+    const plan = try MatmulPlan.init(a, b, null);
+    const q = api.Query(.matmul).init(&a, &b, &dst, &plan, true);
+    const selected = try select(.matmul, backend, &q, null);
     const bad_dst = Layout.vector(.int32, 2);
-    try std.testing.expectError(error.InvalidOperation, executeResident(.matmul, selected, &a, &b, &bad_dst, &plan, buffers));
-    try executeResident(.matmul, selected, &a, &b, &dst, &plan, buffers);
-    try dev.copy(target, &dst, buffers.dst, &dst);
+    try std.testing.expectError(error.InvalidOperation, executeResident(.matmul, selected, &api.Query(.matmul).init(&a, &b, &bad_dst, &plan, true), lhs_buf, rhs_buf, dst_buf));
+    try executeResident(.matmul, selected, &q, lhs_buf, rhs_buf, dst_buf);
+    try dev.copy(target, &dst, dst_buf, &dst);
     try std.testing.expectEqualSlices(f32, &.{ 122, 50 }, &values);
-    var wrong = buffers;
-    wrong.a.location = .cpu;
-    try std.testing.expectError(error.DeviceMismatch, executeResident(.matmul, selected, &a, &b, &dst, &plan, wrong));
-    a.setContiguous(&.{ 2, 0 });
-    b.setContiguous(&.{0});
-    const empty = try core.MatmulPlan.init(a, b);
-    try executeResident(.matmul, try select(.matmul, backend, &a, &b, &dst, &empty, true), &a, &b, &dst, &empty, buffers);
-    try dev.copy(target, &dst, buffers.dst, &dst);
+    var wrong = lhs_buf;
+    wrong.location = .cpu;
+    try std.testing.expectError(error.DeviceMismatch, executeResident(.matmul, selected, &q, wrong, rhs_buf, dst_buf));
+    a.setContiguous(&.{ 2, 0 }, null);
+    b.setContiguous(&.{0}, null);
+    const empty = try MatmulPlan.init(a, b, null);
+    const empty_query = api.Query(.matmul).init(&a, &b, &dst, &empty, true);
+    try executeResident(.matmul, try select(.matmul, backend, &empty_query, null), &empty_query, lhs_buf, rhs_buf, dst_buf);
+    try dev.copy(target, &dst, dst_buf, &dst);
     try std.testing.expectEqualSlices(f32, &.{ 0, 0 }, &values);
 }
 
@@ -378,15 +385,15 @@ test "unsupported accelerator calls never choose CPU or touch the destination" {
     const layout = Layout.vector(.int64, 2);
     const a = View{ .layout = &layout, .data = std.mem.sliceAsBytes(&data).ptr };
     var value = [_]i64{42};
-    const out = Layout.dense(.int64, &.{});
+    const out = Layout.dense(.int64, &.{}, null);
     const dst = View{ .layout = &out, .data = std.mem.sliceAsBytes(&value).ptr, .writable = true };
-    const detail = try core.MatmulPlan.init(layout, layout);
+    const detail = try MatmulPlan.init(layout, layout, null);
     for ([_]Backend{ .cuda, .metal }) |target| {
-        const absent = explain(.add, target, &layout, &layout, &out, &{}, false);
+        const absent = explain(.add, target, &api.Query(.add).init(&layout, &layout, &out, &{}, false));
         try std.testing.expectEqual(null, absent.name);
         try std.testing.expectEqual(0, absent.count);
         try std.testing.expectError(error.UnsupportedBackend, run(.add, target, a, a, dst, &{}));
-        const unsupported = explain(.matmul, target, &layout, &layout, &out, &detail, true);
+        const unsupported = explain(.matmul, target, &api.Query(.matmul).init(&layout, &layout, &out, &detail, true));
         try std.testing.expectEqual(null, unsupported.name);
         try std.testing.expectEqual(api.RejectReason.dtype, unsupported.rejected[0].reason);
         try std.testing.expectError(error.InvalidOperation, run(.matmul, target, a, a, dst, &detail));

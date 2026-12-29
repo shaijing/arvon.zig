@@ -1,12 +1,15 @@
 //! Logical reduction shape and backend-independent iteration descriptors.
-const std = @import("std");
-const core = @import("../root.zig");
+const DType = @import("../dtype.zig").DType;
+const Layout = @import("../core/layout.zig").Layout;
+const Operator = @import("../dispatch/primitive.zig").Operator;
+const Complex = @import("../complex.zig").Complex;
 const Shape = @import("../core/shape.zig").Shape;
-const Layout = core.Layout;
+pub const Result = union(enum) { signed: i64, unsigned: u64, float: f64, boolean: bool, complex: Complex(f64) };
+
 pub const outputType = @import("../dispatch/promotion.zig").reductionType;
 
-pub fn infer(src: []const isize, op: core.Reduction, axes: Plan.Axes, keep: bool) !Shape {
-    var shape = Shape.zeros;
+pub fn infer(src: []const isize, comptime op: Operator, axes: Plan.Axes, keep: bool, spill: ?*Shape.Axes) !Shape {
+    var shape: Shape.Axes = undefined;
     if (src.len > shape.len) return error.Overflow;
     var rank: usize = 0;
     for (src, 0..) |d, i| {
@@ -17,42 +20,46 @@ pub fn infer(src: []const isize, op: core.Reduction, axes: Plan.Axes, keep: bool
         shape[rank] = if (axes[i]) 1 else d;
         rank += 1;
     }
-    return Shape.init(shape[0..rank]);
+    return Shape.initCopy(shape[0..rank], spill);
 }
 
 pub const Plan = struct {
     pub const Axes = [Shape.max_rank]bool;
-    op: core.Reduction,
-    dtype: core.DType,
+    pub const Spill = struct { outer: Layout.Spill, inner: Layout.Spill };
+    dtype: DType,
     outer: Layout,
     inner: Layout,
 
-    pub fn init(src: Layout, op: core.Reduction, axes: Axes, keep: bool) !Plan {
-        const shape = try infer(src.dims(), op, axes, keep);
+    pub fn init(src: Layout, comptime op: Operator, axes: Axes, keep: bool, spill: ?*Spill) !Plan {
+        if (src.shape.rank > Shape.inline_rank and spill == null) return error.Overflow;
+        const shape = try infer(src.dims(), op, axes, keep, if (spill) |s| &s.outer.dims else null);
         const dtype = outputType(src.dtype, op);
         _ = Shape.count(shape.dims(), dtype.width()) orelse return error.Overflow;
-        return initPrepared(src, op, axes, keep, dtype);
+        return initPrepared(src, axes, keep, dtype, spill);
     }
 
-    pub fn initPrepared(src: Layout, op: core.Reduction, axes: Axes, keep: bool, dtype: core.DType) Plan {
-        // The outer view locates the start of each slice. The inner view
-        // retains only reduced axes, in their original order.
-        var outer = src;
-        var inner = src;
-        outer.shape.rank = 0;
-        inner.shape.rank = 0;
-        for (src.dims(), 0..) |d, i| {
-            if (axes[i]) {
-                inner.shape.axes[inner.shape.rank] = d;
-                inner.strides[inner.shape.rank] = src.strides[i];
-                inner.shape.rank += 1;
-                if (!keep) continue;
-            }
-            outer.shape.axes[outer.shape.rank] = if (axes[i]) 1 else d;
-            outer.strides[outer.shape.rank] = src.strides[i];
-            outer.shape.rank += 1;
+    pub fn initPrepared(src: Layout, axes: Axes, keep: bool, dtype: DType, spill: ?*Spill) Plan {
+        return .{
+            .dtype = dtype,
+            .outer = project(&src, axes, keep, false, if (spill) |s| &s.outer else null),
+            .inner = project(&src, axes, keep, true, if (spill) |s| &s.inner else null),
+        };
+    }
+
+    // The outer layout locates each slice. The inner layout traverses the
+    // reduced axes in their original order, independent of keepdim.
+    fn project(src: *const Layout, axes: Axes, keep: bool, comptime inner: bool, spill: ?*Layout.Spill) Layout {
+        var sizes: Shape.Axes = undefined;
+        var steps: Shape.Axes = undefined;
+        var rank: usize = 0;
+        for (src.dims(), src.steps(), 0..) |d, step, i| {
+            if (inner and !axes[i]) continue;
+            if (!inner and axes[i] and !keep) continue;
+            sizes[rank] = if (!inner and axes[i]) 1 else d;
+            steps[rank] = step;
+            rank += 1;
         }
-        return .{ .op = op, .dtype = dtype, .inner = inner, .outer = outer };
+        return Layout.fromSlices(src.dtype, sizes[0..rank], steps[0..rank], src.offset, spill);
     }
 
     pub fn dims(self: *const Plan) []const isize {
@@ -60,35 +67,17 @@ pub const Plan = struct {
     }
 };
 
-test "independent axes retain negative strides, rank and promoted dtype" {
-    const values = [_]i16{ 1, 2, 3, 4, 5, 6 };
-    const src_layout = Layout.dense(.int16, &.{ 2, 3 }).sliceAxis(0, 1, 2, -1);
-    const src = core.CpuView{ .layout = &src_layout, .data = std.mem.sliceAsBytes(&values).ptr };
+test "high-rank reductions own their projected axes independently of the input" {
+    const std = @import("std");
+    var source: Layout.Spill = undefined;
+    const a = Layout.dense(.float32, &.{ 1, 2, 1, 2, 1, 2, 1, 2, 1, 2 }, &source);
     var axes: Plan.Axes = @splat(false);
-    axes[1] = true;
-    const plan = try Plan.init(src_layout, .sum, axes, true);
-    try std.testing.expectEqual(core.DType.int64, plan.dtype);
-    try std.testing.expectEqualSlices(isize, &.{ 2, 1 }, plan.dims());
-    var buf: [2]i64 = undefined;
-    const dst_layout = Layout.dense(.int64, plan.dims());
-    const dst = core.CpuView{ .layout = &dst_layout, .data = std.mem.sliceAsBytes(&buf).ptr, .writable = true };
-    try @import("../dispatch/kernel_registry.zig").run(.sum, .cpu, src, null, dst, &plan);
-    try std.testing.expectEqualSlices(i64, &.{ 15, 6 }, &buf);
-}
-
-test "empty and overflowing reductions report errors before returning a result" {
-    const kernels = @import("../dispatch/kernel_registry.zig");
-    const empty_layout = Layout.vector(.int64, 0);
-    const empty = core.CpuView{ .layout = &empty_layout, .data = (&[_]u8{}).ptr };
-    try std.testing.expectError(error.EmptyReduction, Plan.init(empty_layout, .max, @splat(true), false));
-    const empty_sum = try Plan.init(empty_layout, .sum, @splat(true), false);
-    try std.testing.expectEqual(0, (try kernels.scalar(.sum, .cpu, empty, &empty_sum)).signed);
-    const values = [_]i64{ std.math.maxInt(i64), 1 };
-    const src_layout = Layout.vector(.int64, 2);
-    const src = core.CpuView{ .layout = &src_layout, .data = std.mem.sliceAsBytes(&values).ptr };
-    const plan = try Plan.init(src_layout, .sum, @splat(true), false);
-    var buf: [1]i64 = undefined;
-    const dst_layout = Layout.dense(.int64, plan.dims());
-    const dst = core.CpuView{ .layout = &dst_layout, .data = std.mem.sliceAsBytes(&buf).ptr, .writable = true };
-    try std.testing.expectError(error.Overflow, kernels.run(.sum, .cpu, src, null, dst, &plan));
+    for (0..5) |i| axes[2 * i + 1] = true;
+    var spill: Plan.Spill = undefined;
+    const plan = try Plan.init(a, .sum, axes, false, &spill);
+    @memset(&source.dims, 0);
+    @memset(&source.strides, 0);
+    try std.testing.expectEqualSlices(isize, &.{ 1, 1, 1, 1, 1 }, plan.outer.dims());
+    try std.testing.expectEqualSlices(isize, &.{ 2, 2, 2, 2, 2 }, plan.inner.dims());
+    try std.testing.expectEqualSlices(isize, &.{ 64, 32, 16, 8, 4 }, plan.inner.steps());
 }

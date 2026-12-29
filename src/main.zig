@@ -30,6 +30,7 @@ var cleanup: std.atomic.Value(Cleanup) = .init(.empty);
 
 fn releaseResources() callconv(.c) void {
     core.shutdownThreadPool();
+    core.dispatch.kernels.clearIdleHandles();
     core.storage_cache.emptyCache();
     cleanup.store(.empty, .release);
 }

@@ -7,7 +7,7 @@ const scalar = @import("../scalar.zig");
 const Buffer = @import("../buffer.zig").Buffer;
 const core = @import("zigo");
 const D = core.dispatch;
-const Op = D.Operator;
+const Operator = D.Operator;
 const View = core.CpuView;
 const Obj = pyz.Object;
 
@@ -86,19 +86,20 @@ pub fn scalarView(bytes: *[16]u8, layout: *const core.Layout, arg: Obj) ?View {
     return .{ .data = bytes, .layout = layout };
 }
 
-fn abstractInput(arg: Obj) ?D.AbstractValue {
+fn abstractInput(arg: Obj, axes: *core.Shape.Axes) ?D.AbstractValue {
     var data: Obj = null;
     if (py.PyObject_GetOptionalAttrString(arg, "__zigo_aval__", &data) <= 0) return null;
     defer pyz.decref(data);
-    return parseAbstract(data);
+    return parseAbstract(data, axes);
 }
 
 pub fn normalizeAbstract(_: Obj, data: Obj) callconv(.c) Obj {
-    const value = parseAbstract(data) orelse return null;
+    var sizes: core.Shape.Axes = undefined;
+    const value = parseAbstract(data, &sizes) orelse return null;
     return py.PyUnicode_FromString(value.dtype.name().ptr);
 }
 
-fn parseAbstract(data: Obj) ?D.AbstractValue {
+fn parseAbstract(data: Obj, sizes: *core.Shape.Axes) ?D.AbstractValue {
     var dims: Obj = null;
     var dtype: Obj = null;
     var weak: c_int = 0;
@@ -111,7 +112,6 @@ fn parseAbstract(data: Obj) ?D.AbstractValue {
         _ = pyz.fail(py.PyExc_TypeError, "expected a shape tuple and a scalar shape for weak types");
         return null;
     }
-    var sizes: core.Shape.Axes = undefined;
     const rank = py.PyTuple_Size(dims);
     if (rank < 0 or rank > core.Shape.max_rank) {
         _ = pyz.fail(py.PyExc_ValueError, "invalid abstract shape rank");
@@ -133,8 +133,8 @@ fn parseAbstract(data: Obj) ?D.AbstractValue {
     return a;
 }
 
-fn diagnostic(comptime op: Op, plan: *const D.Plan(op), dst: *const core.Layout, staged: bool, acc: core.DType) Obj {
-    const report = D.kernels.explain(op, plan.target.backend, plan.left(), plan.right(), dst, &plan.detail, plan.target.resident());
+fn diagnostic(comptime op: Operator, plan: *const D.Call(op), dst: *const core.Layout, mode: D.OutputMode) Obj {
+    const report = D.kernels.explain(op, plan.target.backend, &plan.query(dst));
     const rejected = py.PyList_New(0);
     if (rejected == null) return null;
     defer pyz.decref(rejected);
@@ -148,7 +148,7 @@ fn diagnostic(comptime op: Op, plan: *const D.Plan(op), dst: *const core.Layout,
     if (shape == null) return null;
     defer pyz.decref(shape);
     const kernel: [*c]const u8 = if (report.name) |name| name.ptr else null;
-    return py.Py_BuildValue("{s:s,s:s,s:O,s:s,s:s,s:z,s:O,s:O,s:O,s:K}", "operator", D.registry.get(op).name.ptr, "backend", @tagName(plan.target.backend).ptr, "shape", shape, "dtype", plan.output.dtype.name().ptr, "accumulator", acc.name().ptr, "kernel", kernel, "rejected", rejected, "staged", if (staged) &py._Py_TrueStruct else &py._Py_FalseStruct, "fallback", if (report.fallback) &py._Py_TrueStruct else &py._Py_FalseStruct, "workspace_bytes", @as(c_ulonglong, report.needs.shared_bytes));
+    return py.Py_BuildValue("{s:s,s:s,s:O,s:s,s:s,s:z,s:O,s:O,s:O,s:K}", "operator", D.registry.get(op).name.ptr, "backend", @tagName(plan.target.backend).ptr, "shape", shape, "dtype", plan.output.dtype.name().ptr, "accumulator", plan.types.accumulator.name().ptr, "kernel", kernel, "rejected", rejected, "staged", if (mode == .temporary) &py._Py_TrueStruct else &py._Py_FalseStruct, "fallback", if (report.fallback) &py._Py_TrueStruct else &py._Py_FalseStruct, "workspace_bytes", @as(c_ulonglong, report.needs.shared_bytes));
 }
 
 const Params = struct {
@@ -167,7 +167,7 @@ const Params = struct {
 // No CPython type object or Python reference is cached across interpreters.
 pub fn Api(comptime T: type) type {
     return struct {
-        fn execute(comptime op: Op, p: Params) Obj {
+        fn execute(comptime op: Operator, p: Params) Obj {
             const schema = comptime D.registry.get(op);
             const kind = schema.kind;
             const out = if (p.mode == .inplace) p.left else if (p.out == &py._Py_NoneStruct) null else p.out;
@@ -193,20 +193,23 @@ pub fn Api(comptime T: type) type {
             var borrowed = false;
             defer if (borrowed) buf.release();
             var temporary: core.Layout = undefined;
+            var imported: core.Layout.Spill = undefined;
             var origin: usize = undefined;
             if (kind == .reduction and !lhs and py.PyObject_CheckBuffer(p.left) != 0) {
                 if (!buf.acquireStrided(p.left)) return null;
                 borrowed = true;
-                temporary = buf.importLayout(&origin) orelse return null;
+                temporary = buf.importLayout(&origin, &imported) orelse return null;
             }
             const owner = if (lhs) p.left else if (rhs) p.right else null;
             if (out != null and !T.isTensor(out)) return pyz.fail(py.PyExc_TypeError, "out must be a Tensor");
             var av: ?D.AbstractValue = if (lhs) T.header(p.left).layout.abstractify() else if (borrowed) temporary.abstractify() else null;
             var bv: ?D.AbstractValue = if (rhs) T.header(p.right).layout.abstractify() else null;
+            var lhs_axes: core.Shape.Axes = undefined;
+            var rhs_axes: core.Shape.Axes = undefined;
             if (options.backend == .meta) {
-                if (av == null) av = abstractInput(p.left);
+                if (av == null) av = abstractInput(p.left, &lhs_axes);
                 if (py.PyErr_Occurred() != null) return null;
-                if (bv == null and p.right != null) bv = abstractInput(p.right);
+                if (bv == null and p.right != null) bv = abstractInput(p.right, &rhs_axes);
                 if (py.PyErr_Occurred() != null) return null;
             }
             if ((av == null and bv == null) or (kind != .binary and (av == null or (schema.arity() == 2 and bv == null)))) {
@@ -224,7 +227,8 @@ pub fn Api(comptime T: type) type {
             }
             if (options.backend == .meta) {
                 if (p.explain) return pyz.fail(py.PyExc_ValueError, "meta does not select kernels");
-                const inferred = D.infer(op, av.?, bv, options) catch |err| return failure(err);
+                var axes: core.Shape.Axes = undefined;
+                const inferred = D.infer(op, av.?, bv, options, &axes) catch |err| return failure(err);
                 return metaResult(inferred.result);
             }
             if (lhs) options.lhs = T.header(p.left).storage.backing.location();
@@ -243,7 +247,7 @@ pub fn Api(comptime T: type) type {
                 if (lhs) a = T.header(p.left).view() else if (borrowed) a = .{ .data = @ptrFromInt(origin), .layout = &temporary };
                 if (rhs) b = T.header(p.right).view();
                 if (kind == .binary and (!lhs or !rhs)) {
-                    temporary = core.Layout.dense(if (!lhs) call.output.types.lhs else call.output.types.rhs.?, &.{});
+                    temporary = core.Layout.dense(if (!lhs) call.types.lhs else call.types.rhs.?, &.{}, null);
                     const sv = scalarView(&bytes, &temporary, if (!lhs) p.left else p.right) orelse return null;
                     if (!lhs) a = sv else b = sv;
                 }
@@ -251,25 +255,38 @@ pub fn Api(comptime T: type) type {
             if (out != null and !T.checkWritable(out)) return null;
             const left = if (resident) &T.header(p.left).layout else a.?.layout;
             const right = if (resident and rhs) &T.header(p.right).layout else if (b) |v| v.layout else null;
-            const plan = call.prepare(op, left, right) catch |err| return failure(err);
+            call.prepare(left, right) catch |err| return failure(err);
             if (kind == .reduction and !p.explain and (p.dim == null or p.dim == &py._Py_NoneStruct) and !options.keep and out == null and !call.recording.tracking()) {
-                const value = plan.scalar(a.?) catch |err| return failure(err);
+                const value = call.scalar(a.?) catch |err| return failure(err);
                 return switch (value) {
                     inline else => |x| scalar.box(x),
                 };
             }
             const host_out = if (out != null and !resident) T.header(out).view() else null;
-            const staged = if (host_out) |v| plan.stage(v, a.?, b) catch |err| return failure(err) else if (out != null) plan.stageResident(&T.header(out).layout) catch |err| return failure(err) else false;
+            const device_a = if (resident) T.buffer(p.left) else null;
+            const device_b = if (resident and rhs) T.buffer(p.right) else null;
+            const device_out = if (resident and out != null) T.buffer(out) else null;
+            const output_mode: D.OutputMode = if (out == null)
+                .allocate
+            else if (resident)
+                call.deviceOutput(&T.header(out).layout, device_out.?, device_a.?, device_b) catch |err| return failure(err)
+            else
+                call.hostOutput(host_out.?, a.?, b) catch |err| return failure(err);
             var dense: core.Layout = undefined;
-            const dst = if (out != null and !staged) &T.header(out).layout else blk: {
-                dense = plan.outputLayout();
+            var output_spill: core.Layout.Spill = undefined;
+            const dst = if (output_mode == .direct) &T.header(out).layout else blk: {
+                dense = call.outputLayout(&output_spill);
                 break :blk &dense;
             };
-            if (p.explain) return diagnostic(op, &plan, dst, staged, call.output.types.accumulator);
-            const choice = plan.select(dst) catch |err| return failure(err);
-            call.materialize(op, &plan, &a, &b) catch |err| return failure(err);
-            if (out != null and !staged) {
-                plan.execute(choice, host_out.?, a.?, b) catch |err| return failure(err);
+            if (p.explain) return diagnostic(op, &call, dst, output_mode);
+            const choice = call.select(dst) catch |err| return failure(err);
+            call.materialize(&a, &b) catch |err| return failure(err);
+            if (output_mode == .direct) {
+                const done = if (resident)
+                    call.executeResident(choice, dst, device_a.?, device_b, device_out.?)
+                else
+                    call.execute(choice, host_out.?, a.?, b);
+                done catch |err| return failure(err);
                 return T.retain(out);
             }
             var cls: Obj = null;
@@ -282,23 +299,24 @@ pub fn Api(comptime T: type) type {
                 if (!T.isTensorType(cls)) return pyz.fail(py.PyExc_TypeError, "expected native Tensor type");
                 break :blk @as([*c]py.PyTypeObject, @ptrCast(cls));
             };
-            const result = T.allocatePlanned(typ, dst, plan.target.location);
+            const result = T.allocatePlanned(typ, dst, call.target.location);
             if (result == null) return null;
             const h = T.header(result);
-            const done = if (resident) plan.executeResident(choice, &h.layout, .{
-                .a = T.buffer(p.left).?,
-                .b = if (rhs) T.buffer(p.right) else null,
-                .dst = T.buffer(result).?,
-            }) else plan.execute(choice, h.view(), a.?, b);
+            const done = if (resident) call.executeResident(choice, &h.layout, device_a.?, device_b, T.buffer(result).?) else call.execute(choice, h.view(), a.?, b);
             done catch |err| {
                 pyz.decref(result);
                 return failure(err);
             };
-            if (out != null) {
+            if (output_mode == .temporary) {
                 defer pyz.decref(result);
-                return T.copyInPlace(out, result);
+                if (!resident) return T.copyInPlace(out, result);
+                // The result is a fresh allocation. A general assignment
+                // would snapshot it again to protect potentially aliased imports.
+                const dev = core.Device{ .location = call.target.location };
+                dev.copy(device_out.?, &T.header(out).layout, T.buffer(result).?, &h.layout) catch |err| return failure(err);
+                return T.retain(out);
             }
-            if (call.recording.tracking()) h.node = call.record(op, a.?, b, h.view()) catch |err| {
+            if (call.recording.tracking()) h.node = call.record(a.?, b, h.view()) catch |err| {
                 pyz.decref(result);
                 return failure(err);
             };
@@ -337,28 +355,28 @@ pub fn Api(comptime T: type) type {
             return entries;
         }
 
-        pub fn binary(comptime op: Op, comptime mode: D.Mode) py.binaryfunc {
+        pub fn binary(comptime op: Operator, comptime mode: D.Mode) py.binaryfunc {
             return struct {
                 fn call(a: Obj, b: Obj) callconv(.c) Obj {
                     return execute(op, .{ .left = a, .right = b, .mode = mode, .slot = true });
                 }
             }.call;
         }
-        pub fn unary(comptime op: Op) py.unaryfunc {
+        pub fn unary(comptime op: Operator) py.unaryfunc {
             return struct {
                 fn call(a: Obj) callconv(.c) Obj {
                     return execute(op, .{ .left = a, .slot = true });
                 }
             }.call;
         }
-        fn inplace(comptime op: Op) py.PyCFunction {
+        fn inplace(comptime op: Operator) py.PyCFunction {
             return struct {
                 fn call(obj: Obj, _: Obj) callconv(.c) Obj {
                     return execute(op, .{ .left = obj, .mode = .inplace });
                 }
             }.call;
         }
-        fn named(comptime op: Op, comptime module: bool) py.PyCFunctionWithKeywords {
+        fn named(comptime op: Operator, comptime module: bool) py.PyCFunctionWithKeywords {
             const schema = D.registry.get(op);
             return struct {
                 fn call(obj: Obj, args: Obj, kwargs: Obj) callconv(.c) Obj {

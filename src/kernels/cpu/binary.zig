@@ -1,12 +1,66 @@
 //! Binary CPU dispatch. Views already have a common shape. The binding
 //! snapshots partial overlap and validates dtype promotion before entry.
 const std = @import("std");
-const core = @import("../../root.zig");
+const View = @import("../../core/view.zig").View(.cpu);
+const Operator = @import("../../dispatch/primitive.zig").Operator;
+const DType = @import("../../dtype.zig").DType;
+const Layout = @import("../../core/layout.zig").Layout;
+const BFloat16 = @import("../../dtype.zig").BFloat16;
+const isComplex = @import("../../complex.zig").isComplex;
+const toType = @import("../../dtype.zig").cast;
 const iterator = @import("../../core/iterator.zig");
 const vectorized = @import("vectorized.zig");
 const parallel = @import("parallel.zig");
-const View = core.CpuView;
 const Error = parallel.Error;
+
+pub fn arithmetic(comptime T: type, op: Operator, a: T, b: T) error{ Overflow, DivisionByZero, InvalidOperation }!T {
+    if (comptime isComplex(T)) return switch (op) {
+        .add => a.add(b),
+        .sub => a.sub(b),
+        .mul => a.mul(b),
+        .div => a.div(b),
+        else => error.InvalidOperation,
+    };
+    if (T == BFloat16) return BFloat16.fromF32(try arithmetic(f32, op, a.toF32(), b.toF32()));
+    if (T == f16) return @floatCast(try arithmetic(f32, op, a, b));
+    if (T == bool) return switch (op) {
+        .add => a or b,
+        .mul => a and b,
+        else => error.InvalidOperation,
+    };
+    if ((op == .floor_div or op == .div) and b == 0) return error.DivisionByZero;
+    if (@typeInfo(T) == .float) return switch (op) {
+        .add => a + b,
+        .sub => a - b,
+        .mul => a * b,
+        .div => a / b,
+        .floor_div => @floor(a / b),
+        else => error.InvalidOperation,
+    };
+    return switch (op) {
+        .add => std.math.add(T, a, b),
+        .sub => std.math.sub(T, a, b),
+        .mul => std.math.mul(T, a, b),
+        .floor_div => blk: {
+            if (@typeInfo(T).int.signedness == .signed and a == std.math.minInt(T) and b == -1) return error.Overflow;
+            break :blk @divFloor(a, b);
+        },
+        else => error.InvalidOperation,
+    };
+}
+
+pub fn compute(comptime op: Operator, a: i64, b: i64) !i64 {
+    return arithmetic(i64, op, a, b);
+}
+
+test "tensor arithmetic" {
+    try std.testing.expectEqual(10, try compute(.add, 3, 7));
+    try std.testing.expectError(error.Overflow, compute(.add, std.math.maxInt(i64), 1));
+    try std.testing.expectEqual(-3, try compute(.floor_div, -5, 2));
+    try std.testing.expectError(error.DivisionByZero, compute(.floor_div, 0, 0));
+    try std.testing.expectError(error.Overflow, compute(.floor_div, std.math.minInt(i64), -1));
+    try std.testing.expectError(error.InvalidOperation, arithmetic(i64, .sum, 3, 7));
+}
 
 inline fn load(comptime T: type, ptr: [*]const u8) T {
     if (T == bool) return ptr[0] != 0;
@@ -19,17 +73,17 @@ fn Reader(comptime T: type) type {
     return *const fn ([*]const u8) error{Overflow}!T;
 }
 
-fn reader(comptime T: type, dtype: core.DType) Reader(T) {
+fn reader(comptime T: type, dtype: DType) Reader(T) {
     return switch (dtype) {
         inline else => |d| struct {
             fn cast(ptr: [*]const u8) error{Overflow}!T {
-                return core.cast(T, load(d.Type(), ptr));
+                return toType(T, load(d.Type(), ptr));
             }
         }.cast,
     };
 }
 
-fn Kernel(comptime T: type, comptime op: core.Op) type {
+fn Kernel(comptime T: type, comptime op: Operator) type {
     return struct {
         it: *const iterator.TensorIterator,
         lhs: Reader(T),
@@ -54,14 +108,15 @@ fn Kernel(comptime T: type, comptime op: core.Op) type {
             for (start..s.len) |i| {
                 const a = if (mixed) try self.lhs(s.at(1, i)) else load(T, s.at(1, i));
                 const b = if (mixed) try self.rhs(s.at(2, i)) else load(T, s.at(2, i));
-                const value = try core.arithmetic(T, op, a, b);
+                const value = try arithmetic(T, op, a, b);
                 if (!self.check) @as(*align(1) T, @ptrCast(@constCast(s.at(0, i)))).* = value;
             }
         }
     };
 }
 
-pub fn run(comptime op: core.Op, dtype: core.DType, dst: View, a: View, b: View) Error!void {
+pub fn run(comptime op: Operator, dtype: DType, dst: View, a: View, b: View) Error!void {
+    if (comptime @import("../../dispatch/registry.zig").get(op).kind != .binary) @compileError("expected binary operator");
     std.debug.assert(dst.layout.dtype == dtype);
     const it = iterator.TensorIterator.init(&dst, &a, &b);
     if (it.len == 0) return;
@@ -88,13 +143,13 @@ pub fn run(comptime op: core.Op, dtype: core.DType, dst: View, a: View, b: View)
 }
 
 test "SIMD prefix and scalar tail preserve integer overflow atomicity" {
-    inline for (.{ core.DType.int8, core.DType.uint8, core.DType.int16, core.DType.uint16, core.DType.int32, core.DType.uint32, core.DType.int64, core.DType.uint64 }) |d| {
+    inline for (.{ DType.int8, DType.uint8, DType.int16, DType.uint16, DType.int32, DType.uint32, DType.int64, DType.uint64 }) |d| {
         const T = d.Type();
         var data: [69]T = @splat(3);
-        const layout = core.Layout.vector(d, data.len);
+        const layout = Layout.vector(d, data.len);
         var view = View{ .data = std.mem.sliceAsBytes(&data).ptr, .layout = &layout };
         view.writable = true;
-        const expanded = core.Layout.vector(d, 1).broadcastTo(view.dims()).?;
+        const expanded = Layout.vector(d, 1).broadcastTo(view.dims(), null).?;
         const scalar = View{ .layout = &expanded, .data = std.mem.asBytes(&@as(T, 1)).ptr };
         try run(.add, d, view, view, scalar);
         try std.testing.expectEqualSlices(T, &@as([69]T, @splat(4)), &data);
@@ -113,10 +168,10 @@ test "parallel ranges, unaligned floats, and late division failure" {
     const n = 2 * 128 * 1024 + 7;
     const raw = try std.testing.allocator.alloc(u8, 1 + n * @sizeOf(f32));
     defer std.testing.allocator.free(raw);
-    const layout = core.Layout.vector(.float32, n);
+    const layout = Layout.vector(.float32, n);
     var view = View{ .data = raw[1..].ptr, .layout = &layout };
     view.writable = true;
-    const expanded = core.Layout.vector(.float32, 1).broadcastTo(view.dims()).?;
+    const expanded = Layout.vector(.float32, 1).broadcastTo(view.dims(), null).?;
     const scalar = View{ .layout = &expanded, .data = std.mem.asBytes(&@as(f32, 3)).ptr };
     try run(.mul, .float32, view, scalar, scalar);
     try run(.div, .float32, view, view, scalar);
@@ -130,14 +185,14 @@ test "parallel ranges, unaligned floats, and late division failure" {
 test "mixed strided inputs and transposed destination" {
     var data: [6]f64 = @splat(-1);
     var origin: usize = undefined;
-    const layout = core.Layout.external(.float64, @intFromPtr(&data), &.{ 3, 2 }, &.{ 8, 24 }, &origin).?;
+    const layout = Layout.external(.float64, @intFromPtr(&data), &.{ 3, 2 }, &.{ 8, 24 }, &origin, null).?;
     var dst = View{ .data = @ptrFromInt(origin), .layout = &layout };
     dst.writable = true;
     const x = [_]i16{ 1, 2, 3, 4, 5, 6 };
     const y = [_]f32{ 10, 20 };
-    const reversed = core.Layout.dense(.int16, dst.dims()).sliceAxis(0, 2, 3, -1);
+    const reversed = Layout.dense(.int16, dst.dims(), null).sliceAxis(0, 2, 3, -1, null);
     const a = View{ .data = std.mem.sliceAsBytes(&x).ptr, .layout = &reversed };
-    const row = core.Layout.vector(.float32, 2).broadcastTo(dst.dims()).?;
+    const row = Layout.vector(.float32, 2).broadcastTo(dst.dims(), null).?;
     const b = View{ .data = std.mem.sliceAsBytes(&y).ptr, .layout = &row };
     try run(.add, .float64, dst, a, b);
     try std.testing.expectEqualSlices(f64, &.{ 15, 13, 11, 26, 24, 22 }, &data);

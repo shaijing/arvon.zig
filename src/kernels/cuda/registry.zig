@@ -5,6 +5,7 @@ const matmul = @import("matmul.zig");
 
 pub const entries = .{ Cublas(false), Cublas(true) };
 pub const available = matmul.available;
+pub const clearIdleHandles = @import("cublas.zig").clearIdleHandles;
 
 // Exhaustive by design. Adding a frontend op requires an explicit decision.
 pub fn coverage(op: api.Operator) api.Coverage {
@@ -33,7 +34,7 @@ fn Cublas(comptime resident: bool) type {
                 return .{ .reject = .dtype };
             if (!dst.isContiguous()) return .{ .reject = .layout };
             // Uploads are serialized, so a single host packing area suffices.
-            const bytes = if (resident or dst.nbytes() == 0 or q.matrix.k == 0) 0 else @max(if (q.a.isContiguous()) 0 else q.a.nbytes(), if (b.isContiguous()) 0 else b.nbytes());
+            const bytes = if (resident or dst.nbytes() == 0 or q.detail.inner == 0) 0 else @max(if (q.a.isContiguous()) 0 else q.a.nbytes(), if (b.isContiguous()) 0 else b.nbytes());
             return .{ .accept = .{ .shared_bytes = bytes } };
         }
 

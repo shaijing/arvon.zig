@@ -109,7 +109,7 @@ fn Export(comptime T: type) type {
             box.owner = owner;
             for (view.dims(), 0..) |d, i| {
                 box.shape[i] = d;
-                box.stride[i] = @divExact(view.strides[i], @as(isize, @intCast(view.dtype.width())));
+                box.stride[i] = @divExact(view.steps()[i], @as(isize, @intCast(view.dtype.width())));
             }
             box.managed.manager_ctx = box;
             box.managed.deleter = destroy;
@@ -185,7 +185,7 @@ pub const Request = struct {
         // Default to snapshots for read-only or reversed data. Some consumers
         // ignore READ_ONLY or cannot represent negative strides.
         var aligned = true;
-        for (view.strides[0..view.shape.rank]) |stride| {
+        for (view.steps()) |stride| {
             if (@rem(stride, @as(isize, @intCast(view.dtype.width()))) != 0) aligned = false;
         }
         const want_copy = if (copy == none) !writable or view.hasNegativeStride() or !aligned else py.PyObject_IsTrue(copy) != 0;
@@ -248,7 +248,7 @@ pub const Import = struct {
     buffer: core.device.Buffer,
 };
 
-pub fn consume(source: Object) ?Import {
+pub fn consume(source: Object, spill: ?*core.Layout.Spill) ?Import {
     const capsule = requestCapsule(source);
     if (capsule == null) return null;
     defer pyz.decref(capsule);
@@ -274,7 +274,7 @@ pub fn consume(source: Object) ?Import {
     }
     const first = if (tensor.data == null) 0 else @as(i128, @intFromPtr(tensor.data)) + tensor.byte_offset;
     var origin: usize = undefined;
-    const layout = core.Layout.external(dtype, first, shape[0..rank], if (tensor.strides == null) &.{} else strides[0..rank], &origin) orelse
+    const layout = core.Layout.external(dtype, first, shape[0..rank], if (tensor.strides == null) &.{} else strides[0..rank], &origin, spill) orelse
         return failure(Import, "invalid DLPack layout");
     var buffer = core.device.Buffer{
         .location = .cpu,

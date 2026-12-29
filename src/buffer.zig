@@ -52,12 +52,12 @@ pub const Buffer = struct {
         return self.acquireStrided(obj);
     }
 
-    pub fn importLayout(self: *const Buffer, origin: *usize) ?core.Layout {
+    pub fn importLayout(self: *const Buffer, origin: *usize, spill: ?*core.Layout.Spill) ?core.Layout {
         const v = &self.view;
         const rank: usize = @intCast(v.ndim);
         const shape: []const isize = if (rank == 0) &.{} else v.shape[0..rank];
         const strides: []const isize = if (rank == 0 or v.strides == null) &.{} else v.strides[0..rank];
-        if (core.Layout.external(self.dtype, @intFromPtr(v.buf), shape, strides, origin)) |result| {
+        if (core.Layout.external(self.dtype, @intFromPtr(v.buf), shape, strides, origin, spill)) |result| {
             if (result.nbytes() == v.len) return result;
         }
         py.PyErr_SetString(py.PyExc_BufferError, "invalid buffer layout");
@@ -124,9 +124,9 @@ pub const Buffer = struct {
         if (flags & py.PyBUF_FORMAT != 0) view.*.format = @constCast(layout.dtype.format().?.ptr);
         if (flags & py.PyBUF_ND != 0) {
             view.*.ndim = @intCast(layout.shape.rank);
-            view.*.shape = if (layout.shape.rank == 0) null else &layout.shape.axes;
+            view.*.shape = if (layout.shape.rank == 0) null else @constCast(layout.dims().ptr);
         }
-        if (wants_strides and layout.shape.rank != 0) view.*.strides = &layout.strides;
+        if (wants_strides and layout.shape.rank != 0) view.*.strides = @constCast(layout.steps().ptr);
         return 0;
     }
 };

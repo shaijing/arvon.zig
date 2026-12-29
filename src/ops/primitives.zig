@@ -1,7 +1,8 @@
 //! The complete frontend catalog. A new operator needs one declaration,
 //! independent of the number of backends implementing it.
-const Operator = @import("../dispatch/operator.zig").Operator;
-const Primitive = @import("../dispatch/schema.zig").Primitive;
+const api = @import("../dispatch/primitive.zig");
+const Operator = api.Operator;
+const Primitive = api.Primitive;
 const define = Primitive.define;
 
 pub fn definition(comptime op: Operator) Primitive {

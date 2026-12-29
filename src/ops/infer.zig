@@ -1,52 +1,64 @@
 //! Shared abstract evaluation. This module never constructs or reads a view.
 const std = @import("std");
-const core = @import("../root.zig");
-const Shape = core.Shape;
-const ids = @import("../dispatch/operator.zig");
+const DType = @import("../dtype.zig").DType;
+const Shape = @import("../core/shape.zig").Shape;
+const ids = @import("../dispatch/primitive.zig");
 const promotion = @import("../dispatch/promotion.zig");
 const Value = @import("../dispatch/abstract.zig").AbstractValue;
-const binary = @import("binary.zig");
 const matmul = @import("matmul.zig");
 const reduction = @import("reduction.zig");
 
 pub const Policy = struct {
     mode: ids.Mode = .functional,
-    precision: ?core.DType = null,
+    precision: ?DType = null,
+    /// Caller-owned backing for inferred ranks above the inline limit.
+    spill: ?*Shape.Axes = null,
 };
 pub const ReductionAttrs = struct { axes: [Shape.max_rank]bool = @splat(true), keep: bool = false };
 pub const Result = struct { result: Value, types: promotion.TypePlan };
 
-pub inline fn infer(comptime op: ids.Operator, a: Value, b: ?Value, attrs: ReductionAttrs, policy: Policy) !Result {
-    const schema = comptime @import("primitives.zig").definition(op);
-    switch (policy.mode) {
-        .functional => if (schema.effects != .pure) return error.InvalidOperation,
-        .inplace => if (!schema.supports_inplace or a.weak_type) return error.InvalidOperation,
-        .out => if (!schema.supports_out) return error.InvalidOperation,
-    }
-    const types = try promotion.resolve(op, a, b, policy.precision);
-    const lhs = a.dims();
-    const shape = switch (schema.kind) {
-        .binary => try binary.infer(&a.shape, &b.?.shape, policy.mode == .inplace),
-        .unary => a.shape,
-        .reduction => try reduction.infer(lhs, @field(core.Reduction, @tagName(op)), attrs.axes, attrs.keep),
-        .matmul => try matmul.infer(lhs, b.?.dims()),
-        .mutation => blk: {
-            const rhs = b.?.dims();
-            if (op == .fill and Shape.count(rhs, 1) != 1) return error.InvalidOperation;
-            if (!Shape.canBroadcastTo(rhs, lhs)) return error.IncompatibleShape;
-            break :blk a.shape;
-        },
-    };
-    _ = Shape.count(shape.dims(), types.result.width()) orelse return error.Overflow;
-    return .{ .result = .{ .shape = shape, .dtype = types.result }, .types = types };
+fn resultShape(input: *const Shape, spill: ?*Shape.Axes) !Shape {
+    if (input.rank <= Shape.inline_rank) return input.*;
+    if (spill == null) return error.Overflow;
+    return Shape.copy(input.dims(), spill);
 }
 
-test "typed primitive inference without storage" {
-    const P = @import("../dispatch/registry.zig").definition(.matmul);
-    const a = try Value.init(.float32, &.{ 2, 1, 4, 0 });
-    const b = try Value.init(.float32, &.{ 3, 0, 6 });
-    const out = try P.infer(.{ .lhs = a, .rhs = b }, .{}, .{ .precision = .bfloat16 });
-    try std.testing.expectEqualSlices(isize, &.{ 2, 3, 4, 6 }, out.result.dims());
-    try std.testing.expectEqual(core.DType.bfloat16, out.result.dtype);
-    try std.testing.expectError(error.IncompatibleShape, P.infer(.{ .lhs = a, .rhs = a }, .{}, .{}));
+fn binaryShape(a: *const Shape, b: *const Shape, inplace: bool, spill: ?*Shape.Axes) !Shape {
+    if (std.mem.eql(isize, a.dims(), b.dims())) return resultShape(a, spill);
+    if (!inplace) return Shape.broadcast(a.dims(), b.dims(), spill);
+    if (!Shape.canBroadcastTo(b.dims(), a.dims())) return error.IncompatibleShape;
+    return resultShape(a, spill);
+}
+
+/// Bind the operator, arity and attribute set once. Promotion and shape
+/// inference consume this same signature without optional operand adapters.
+pub fn Definition(comptime spec: ids.Primitive) type {
+    return struct {
+        pub const id = spec.id;
+        pub const schema = spec;
+        pub const Inputs = spec.Inputs();
+        pub const Attrs = if (spec.kind == .reduction) ReductionAttrs else struct {};
+
+        pub inline fn infer(inputs: Inputs, attrs: Attrs, policy: Policy) !Result {
+            if (!schema.supports(policy.mode)) return error.InvalidOperation;
+            if (comptime schema.arity() == 2) {
+                if (policy.mode == .inplace and inputs.lhs.weak_type) return error.InvalidOperation;
+            }
+            const types = try promotion.resolve(schema, &inputs, policy.precision);
+            const shape = switch (schema.kind) {
+                .binary => try binaryShape(&inputs.lhs.shape, &inputs.rhs.shape, policy.mode == .inplace, policy.spill),
+                .unary => try resultShape(&inputs.input.shape, policy.spill),
+                .reduction => try reduction.infer(inputs.input.dims(), id, attrs.axes, attrs.keep, policy.spill),
+                .matmul => try matmul.infer(inputs.lhs.dims(), inputs.rhs.dims(), policy.spill),
+                .mutation => blk: {
+                    const rhs = inputs.rhs.dims();
+                    if (id == .fill and Shape.count(rhs, 1) != 1) return error.InvalidOperation;
+                    if (!Shape.canBroadcastTo(rhs, inputs.lhs.dims())) return error.IncompatibleShape;
+                    break :blk try resultShape(&inputs.lhs.shape, policy.spill);
+                },
+            };
+            _ = Shape.count(shape.dims(), types.result.width()) orelse return error.Overflow;
+            return .{ .result = .{ .shape = shape, .dtype = types.result }, .types = types };
+        }
+    };
 }

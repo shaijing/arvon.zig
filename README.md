@@ -153,6 +153,9 @@ assert (-out).sum() == 20
 - `out` 必须是形状和 dtype 与推断结果一致、可写且内部无重叠的张量。
   支持非连续输出。输入和输出部分重叠时，必要的临时结果会在计算成功后写回。
   对全量归约传入零维 `out` 会返回该张量。
+- 常驻 CUDA 和 Metal 的矩阵乘法可直接写入连续、按元素对齐且与输入无重叠的 `out`。
+  其余合法目标通过临时结果写回。`zigo.explain(...)["staged"]` 可检查是否需要临时输出。
+  直接写入时，提交后发生的设备错误可能使 `out` 只更新了一部分。
 - 默认根据输入的 Storage 选择设备。`backend="meta"` 只推断形状和 dtype，
   不执行数值计算，不能搭配 `out`，也不会检测除零等数据相关错误。
 - Linux 上可用 `zigo.cuda_available()` 检查 CUDA 运行时、cuBLAS 和 GPU。
@@ -539,6 +542,7 @@ assert (z * z.conj()).real.tolist() == [5.0, 25.0]
 
 `Storage` 管理自有内存、借用的缓冲区或 DLPack 张量的生命周期。
 每个张量持有一份 `Layout`，保存形状、元素类型、字节步长和偏移。
+0 至 4 维的形状与步长直接存入对象。5 至 32 维的张量为这两组数据单独分配一块内存。
 切片只创建新布局和张量对象，多次切片仍直接引用同一个根张量。
 
 算子推导使用 `AbstractValue`，只需要形状、元素类型和弱类型标志。
@@ -811,13 +815,16 @@ uv build
 - `src/dtype.zig` 定义类型、格式、类型提升及数值转换规则。
 - `src/buffer.zig` 负责缓冲区的获取与释放、格式和类型映射、步长处理及读写权限传递。
 - `src/scalar.zig` 处理 Python 标量与 Zig 数值之间的转换。
-- `src/core/device.zig` 和 `src/core/storage/` 管理设备资源，`src/storage.zig` 适配 Python 资源。
+- `src/core/resource.zig` 定义设备位置和外部资源接口，`src/core/device.zig` 管理分配与传输。
+- `src/core/storage/` 管理各设备的存储，`src/storage.zig` 适配 Python 资源。
+- `src/runtime/` 统一加载和调用 CUDA 与 Metal 运行时，`src/kernels/cuda/cublas.zig` 管理 cuBLAS 句柄。
 - `src/dlpack.zig` 处理 CPU、CUDA 张量与 DLPack 胶囊之间的导入和导出。
 - `src/core/shape.zig` 和 `src/core/layout.zig` 负责维度校验、广播、切片组合和字节偏移计算。
 - `src/core/view.zig` 定义各后端借用的视图和 CPU 元素访问接口。
 - `src/dispatch/abstract.zig` 定义原语推导使用的逻辑类型。
 - `src/dimensions.zig` 解析嵌套序列、维度参数和多维索引。
-- `src/tensor.zig` 定义原生张量类型、序列接口和视图权限。
+- `src/tensor.zig` 管理张量对象、布局、根引用、视图权限和槽位组装。
+- `src/bindings/` 分别处理构造、索引、写入、属性、设备操作和求导等 Python 接口。
 - `src/bindings/dispatch.zig` 生成 Python 方法表和数值槽，处理参数、结果分配和写回。
 - `src/dispatch/` 管理前后端注册表、类型提升、设备选择、执行计划和求导图。
 - `src/transforms/` 定义线性化、转置、批量和 Taylor 规则。
@@ -825,4 +832,4 @@ uv build
 - `src/core/iterator.zig` 合并可连续遍历的轴，为二元内核生成带步长的区间。
 - `src/kernels/cpu/` 实现 CPU 数值内核、SIMD 和并行分段。
 - `src/kernels/cuda/` 和 `src/kernels/metal/` 注册 cuBLAS 和 MPS 矩阵乘法实现。
-- `src/root.zig` 导出 Zig 核心接口并提供标量计算。
+- `src/root.zig` 汇总 Zig 公共接口与测试入口。标量计算和归约由 CPU 内核实现。

@@ -1,14 +1,16 @@
 //! Reverse-mode graph for real tensors. Nodes own their derivative data;
 //! no borrowed tensor pointers survive the forward call.
 const std = @import("std");
-const core = @import("../root.zig");
-const View = core.CpuView;
+const View = @import("../core/view.zig").View(.cpu);
+const Layout = @import("../core/layout.zig").Layout;
+const Shape = @import("../core/shape.zig").Shape;
+const DType = @import("../dtype.zig").DType;
 const registry = @import("registry.zig");
 const rules = @import("../transforms/linearize.zig");
 const transpose = @import("../transforms/transpose.zig");
-const Operator = @import("operator.zig").Operator;
-const alloc = core.memory.allocator;
-const axes_count = core.Shape.max_rank;
+const Operator = @import("primitive.zig").Operator;
+const alloc = @import("../allocator.zig").allocator;
+const axes_count = Shape.max_rank;
 
 /// Owns the parent handles across allocations or callbacks. The graph keeps
 /// independent references only after a successful forward computation.
@@ -44,7 +46,7 @@ pub const Node = struct {
     op: ?Operator = null,
     parents: [2]?*Node = .{ null, null },
     shape: []isize,
-    dtype: core.DType,
+    dtype: DType,
     size: usize,
     grad: ?[]f64 = null,
 
@@ -124,7 +126,7 @@ pub const Node = struct {
     // A slice of a broadcast tensor can select only some of several
     // elements sharing the same address. Use virtual dense coordinates,
     // with the original indexing operation applied by the binding.
-    pub fn reindex(parent: *Node, dst: View, logical: *const core.Layout) !*Node {
+    pub fn reindex(parent: *Node, dst: View, logical: *const Layout) !*Node {
         if (!std.mem.eql(isize, dst.dims(), logical.dims())) return error.InvalidGradient;
         const node = try leaf(dst);
         errdefer node.release();
@@ -286,7 +288,7 @@ const Graph = struct {
 };
 
 fn example(values: []const f64, comptime shape: []const isize) View {
-    const layout = comptime core.Layout.dense(.float64, shape);
+    const layout = comptime Layout.dense(.float64, shape, null);
     return .{ .layout = &layout, .data = std.mem.sliceAsBytes(values).ptr };
 }
 
@@ -330,7 +332,7 @@ test "broadcast, reduction, view and vector-matrix gradients" {
     try reduced.backward(null);
     try std.testing.expectEqualSlices(f64, &.{ 2, 2 }, x.grad.?);
     x.zeroGrad();
-    const rev = row.layout.slice(1, 2, -1);
+    const rev = row.layout.slice(1, 2, -1, null);
     const reversed = try Node.reindex(x, row.withLayout(&rev), &rev);
     defer reversed.release();
     try reversed.backward(row);
@@ -356,14 +358,13 @@ test "axis reduction distributes gradients across ties and singleton axes" {
 
 test "logical slices of expanded tensors preserve the selected rows" {
     const src = example(&.{ 1, 2 }, &.{ 1, 2 });
-    const expanded = src.layout.broadcastTo(&.{ 3, 2 }).?;
+    const expanded = src.layout.broadcastTo(&.{ 3, 2 }, null).?;
     const x = try Node.leaf(src);
     defer x.release();
     const rows = try Node.reindex(x, src.withLayout(&expanded), &expanded);
     defer rows.release();
-    var logical = expanded;
-    logical.setContiguous(expanded.dims());
-    const part = try Node.reindex(rows, src.withLayout(&expanded.slice(1, 2, 1)), &logical.slice(1, 2, 1));
+    const logical = Layout.dense(expanded.dtype, expanded.dims(), null);
+    const part = try Node.reindex(rows, src.withLayout(&expanded.slice(1, 2, 1, null)), &logical.slice(1, 2, 1, null));
     defer part.release();
     try part.backward(example(&.{ 2, 3, 5, 7 }, &.{ 2, 2 }));
     try std.testing.expectEqualSlices(f64, &.{ 0, 0, 2, 3, 5, 7 }, rows.grad.?);

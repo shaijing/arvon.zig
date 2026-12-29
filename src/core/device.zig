@@ -2,71 +2,19 @@
 //! transfers. Device memory is opaque to CPU kernels and Python buffers.
 const std = @import("std");
 const Layout = @import("layout.zig").Layout;
-const Host = @import("view.zig").View(.cpu);
+const resource = @import("resource.zig");
 const storage = @import("storage.zig");
-const cuda_api = @import("storage/cuda.zig");
-const metal_api = @import("storage/metal.zig");
+const cuda_api = @import("../runtime/cuda.zig");
+const metal_api = @import("../runtime/metal.zig");
 const memory = @import("../allocator.zig");
 
-pub const Error = error{ CudaUnavailable, CudaFailure, MetalUnavailable, MetalFailure, DeviceMismatch, InvalidOperation, Overflow, OutOfMemory };
-pub const DeviceLocation = union(enum) {
-    cpu,
-    cuda: u32,
-    metal: u32,
+pub const Error = resource.Error;
+pub const DeviceLocation = resource.DeviceLocation;
+pub const Buffer = @import("view.zig").Buffer;
 
-    pub fn eql(self: DeviceLocation, other: DeviceLocation) bool {
-        return std.meta.eql(self, other);
-    }
-
-    pub fn parse(name: []const u8) ?DeviceLocation {
-        if (std.mem.eql(u8, name, "cpu")) return .cpu;
-        var parts = std.mem.splitScalar(u8, name, ':');
-        const kind = parts.first();
-        const index = if (parts.next()) |value| blk: {
-            for (value) |c| if (!std.ascii.isDigit(c)) return null;
-            break :blk std.fmt.parseInt(u31, value, 10) catch return null;
-        } else 0;
-        if (parts.next() != null) return null;
-        if (std.mem.eql(u8, kind, "cuda")) return .{ .cuda = index };
-        if (std.mem.eql(u8, kind, "metal")) return .{ .metal = index };
-        return null;
-    }
-};
-
-/// The size of an external allocation is the span guaranteed by the imported
-/// layout. Only the specified elements (not any holes) may be accessed.
-pub const Buffer = struct {
-    location: DeviceLocation,
-    handle: *anyopaque,
-    size: usize,
-    writable: bool = true,
-
-    pub fn span(view: *const Layout) Error!usize {
-        if (view.len() == 0) return 0;
-        var lo: i128 = view.offset;
-        var hi = lo + view.dtype.width();
-        if (lo < 0 or hi > std.math.maxInt(isize)) return error.Overflow;
-        for (view.dims(), 0..) |d, axis| {
-            const delta = @as(i128, view.strides[axis]) * (d - 1);
-            lo += @min(delta, 0);
-            hi += @max(delta, 0);
-            if (lo < 0 or hi > std.math.maxInt(isize)) return error.Overflow;
-        }
-        return std.math.cast(usize, hi) orelse error.Overflow;
-    }
-
-    pub fn host(view: Host) Error!Buffer {
-        return .{ .location = .cpu, .handle = @ptrCast(@constCast(view.data)), .size = try span(view.layout), .writable = view.writable };
-    }
-
-    pub fn validate(self: Buffer, view: *const Layout) Error!void {
-        if (try span(view) > self.size) return error.InvalidOperation;
-    }
-
-    fn address(self: Buffer) Error![*]u8 {
-        return if (self.location == .metal) metal_api.bytes(self) else @ptrCast(self.handle);
-    }
-};
+fn address(buf: Buffer) Error![*]u8 {
+    return if (buf.location == .metal) metal_api.bytes(buf) else @ptrCast(buf.handle);
+}
 
 pub const Scope = struct {
     cuda: ?cuda_api.Scope = null,
@@ -77,7 +25,7 @@ pub const Scope = struct {
 };
 
 /// Coalesce a common contiguous suffix and one regular pitch. CUDA can
-/// pack transposed matrices with one 2D copy per row, not one per element.
+/// pack transposed matrices with one 2D copy per row.
 pub const CopyRun = struct {
     items: usize,
     bytes: usize,
@@ -89,14 +37,17 @@ pub const CopyRun = struct {
         const width = in.dtype.width();
         if (out.isContiguous() and in.isContiguous()) return .{ .items = in.len(), .bytes = in.nbytes() };
         var run = CopyRun{ .items = 1, .bytes = width };
-        if (!std.mem.eql(isize, out.dims(), in.dims())) return run;
-        var axis = in.shape.rank;
+        const dims = in.dims();
+        if (!std.mem.eql(isize, out.dims(), dims)) return run;
+        const input_steps = in.steps();
+        const output_steps = out.steps();
+        var axis = dims.len;
         while (axis > 0) {
             axis -= 1;
-            const n: usize = @intCast(in.shape.axes[axis]);
+            const n: usize = @intCast(dims[axis]);
             if (n == 1) continue;
-            const src = in.strides[axis];
-            const dst = out.strides[axis];
+            const src = input_steps[axis];
+            const dst = output_steps[axis];
             if (src == run.bytes and dst == run.bytes) {
                 run.items *= n;
                 run.bytes *= n;
@@ -163,8 +114,8 @@ pub const Device = struct {
         if (in.len() == 0) return;
         const scope = try self.enter();
         defer scope.exit();
-        const to = try dst.address();
-        const from = try src.address();
+        const to = try address(dst);
+        const from = try address(src);
         const direction: cuda_api.Copy = if (src.location == .cpu) .upload else if (dst.location == .cpu) .download else .local;
         const run = CopyRun.init(out, in, scope.cuda != null);
         var i: usize = 0;
@@ -172,7 +123,11 @@ pub const Device = struct {
             const dest = to + @as(usize, @intCast(out.position(i)));
             const source = from + @as(usize, @intCast(in.position(i)));
             if (scope.cuda) |active| {
-                try active.copy(dest, source, run, direction);
+                if (run.rows > 1) {
+                    try active.copy2D(dest, run.dst_pitch, source, run.src_pitch, run.bytes, run.rows, direction);
+                } else {
+                    try active.copyBytes(dest, source, run.bytes, direction);
+                }
             } else {
                 @memcpy(dest[0..run.bytes], source[0..run.bytes]);
             }
@@ -184,7 +139,7 @@ pub const Device = struct {
 test "device copy respects negative strides and rejects incompatible buffers" {
     const cpu: Device = .{ .location = .cpu };
     const data = [_]i64{ 1, 2, 3, 4 };
-    const input = Layout.vector(.int64, 4).slice(3, 4, -1);
+    const input = Layout.vector(.int64, 4).slice(3, 4, -1, null);
     var values: [4]i64 = undefined;
     const output = Layout.vector(.int64, 4);
     const src = try Buffer.host(.{ .layout = &input, .data = std.mem.sliceAsBytes(&data).ptr });

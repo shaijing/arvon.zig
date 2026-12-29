@@ -103,7 +103,8 @@ pub fn transform(_: Obj, args: Obj) callconv(.c) Obj {
     for (0..if (reverse) n else order) |i| {
         const ref = if (reverse) py.PyTuple_GetItem(inputs, @intCast(i)) else output;
         const v = T.header(ref).view();
-        const layout = core.Layout.dense(.float64, v.dims());
+        var spill: core.Layout.Spill = undefined;
+        const layout = core.Layout.dense(.float64, v.dims(), &spill);
         const src = core.CpuView{ .layout = &layout, .data = std.mem.sliceAsBytes(data[pos..][0..v.len()]).ptr };
         pos += v.len();
         // The leaf keeps its pre-autocast dtype independently of any

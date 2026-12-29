@@ -1,10 +1,13 @@
 const std = @import("std");
-const core = @import("../../root.zig");
-const Operator = @import("../../dispatch/operator.zig").Operator;
-const View = core.CpuView;
+const View = @import("../../core/view.zig").View(.cpu);
+const DType = @import("../../dtype.zig").DType;
+const cast = @import("../../dtype.zig").cast;
+const frontend = @import("../../dispatch/registry.zig");
+const promote = @import("../../dispatch/promotion.zig").unary;
+const Operator = @import("../../dispatch/primitive.zig").Operator;
 const cm = std.math.complex;
 
-fn evaluate(comptime op: Operator, comptime D: core.DType, x: D.Type()) !((@import("../../ops/unary.zig").promote(op, D) catch D).Type()) {
+fn evaluate(comptime op: Operator, comptime D: DType, x: D.Type()) !((promote(frontend.get(op), D) catch D).Type()) {
     if (comptime D.isComplex()) {
         const z = cm.Complex(D.Type().Component).init(x.re, x.im);
         if (op == .abs) return cm.abs(z);
@@ -25,7 +28,7 @@ fn evaluate(comptime op: Operator, comptime D: core.DType, x: D.Type()) !((@impo
         }
     }
     const F = if (comptime D == .float64 or !D.isFloat()) f64 else f32;
-    const value = try core.cast(F, x);
+    const value = try cast(F, x);
     const result = switch (op) {
         .neg => -value,
         .abs => @abs(value),
@@ -34,7 +37,7 @@ fn evaluate(comptime op: Operator, comptime D: core.DType, x: D.Type()) !((@impo
         .log => @log(value),
         else => unreachable,
     };
-    if (comptime D.isFloat()) return core.cast(D.Type(), result);
+    if (comptime D.isFloat()) return cast(D.Type(), result);
     return result;
 }
 

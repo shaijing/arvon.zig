@@ -12,11 +12,10 @@ pub const AbstractValue = struct {
         return .{ .shape = .{}, .dtype = dtype, .weak_type = true };
     }
 
+    /// Like Shape.init, borrows values when rank exceeds Shape.inline_rank.
     pub fn init(dtype: DType, values: []const isize) error{Overflow}!AbstractValue {
         _ = Shape.count(values, dtype.width()) orelse return error.Overflow;
-        var shape = Shape{ .rank = values.len };
-        @memcpy(shape.axes[0..values.len], values);
-        return .{ .dtype = dtype, .shape = shape };
+        return .{ .dtype = dtype, .shape = try Shape.init(values) };
     }
 
     pub fn dims(self: *const AbstractValue) []const isize {

@@ -1,24 +1,55 @@
 //! Logical sizes only. No addresses, strides, backends or Python types.
 const std = @import("std");
-const DType = @import("../dtype.zig").DType;
 
 pub const Shape = extern struct {
     pub const max_rank = 32;
     pub const Axes = [max_rank]isize;
     pub const zeros: Axes = @splat(0);
 
-    rank: usize = 0,
-    axes: Axes = zeros,
+    pub const inline_rank = 4;
+    const Values = extern union {
+        local: [inline_rank]isize,
+        borrowed: [*]const isize,
+    };
 
-    pub fn init(values: []const isize) error{Overflow}!Shape {
-        _ = count(values, 1) orelse return error.Overflow;
-        var shape = Shape{ .rank = values.len };
-        @memcpy(shape.axes[0..values.len], values);
+    rank: usize = 0,
+    values: Values = .{ .local = @splat(0) },
+
+    /// Short shapes are self-contained. For higher ranks the caller must
+    /// keep the input alive, or use initCopy with an independent buffer.
+    pub fn init(sizes: []const isize) error{Overflow}!Shape {
+        _ = count(sizes, 1) orelse return error.Overflow;
+        return borrow(sizes);
+    }
+
+    fn borrow(sizes: []const isize) Shape {
+        var shape = Shape{ .rank = sizes.len };
+        if (sizes.len <= inline_rank) {
+            @memcpy(shape.values.local[0..sizes.len], sizes);
+        } else {
+            shape.values = .{ .borrowed = sizes.ptr };
+        }
         return shape;
     }
 
-    pub fn dims(self: *const Shape) []const isize {
-        return self.axes[0..self.rank];
+    /// The output of inference may outlive its temporary input dimensions.
+    pub fn initCopy(sizes: []const isize, storage: ?*Axes) error{Overflow}!Shape {
+        _ = count(sizes, 1) orelse return error.Overflow;
+        if (sizes.len > inline_rank and storage == null) return error.Overflow;
+        return copy(sizes, storage);
+    }
+
+    pub fn copy(sizes: []const isize, storage: ?*Axes) Shape {
+        std.debug.assert(sizes.len <= max_rank);
+        if (sizes.len <= inline_rank) return borrow(sizes);
+        const dest = storage.?[0..sizes.len];
+        @memmove(dest, sizes);
+        return borrow(dest);
+    }
+
+    pub inline fn dims(self: *const Shape) []const isize {
+        if (self.rank <= inline_rank) return self.values.local[0..self.rank];
+        return self.values.borrowed[0..self.rank];
     }
 
     // Even an empty array needs representable strides on every non-empty axis.
@@ -43,27 +74,40 @@ pub const Shape = extern struct {
         return true;
     }
 
-    pub fn broadcast(a: []const isize, b: []const isize) error{ IncompatibleShape, Overflow }!Shape {
+    pub fn broadcast(a: []const isize, b: []const isize, storage: ?*Axes) error{ IncompatibleShape, Overflow }!Shape {
         const rank = @max(a.len, b.len);
         if (rank > max_rank) return error.Overflow;
-        var shape = Shape{ .rank = rank };
+        var result: Axes = undefined;
         for (0..rank) |i| {
             const x = if (i < a.len) a[a.len - 1 - i] else 1;
             const y = if (i < b.len) b[b.len - 1 - i] else 1;
             if (x != y and x != 1 and y != 1) return error.IncompatibleShape;
-            shape.axes[rank - 1 - i] = if (x == 1) y else x;
+            result[rank - 1 - i] = if (x == 1) y else x;
         }
-        _ = count(shape.dims(), 1) orelse return error.Overflow;
-        return shape;
+        return initCopy(result[0..rank], storage);
     }
 };
 
 test "broadcast aligns trailing dimensions, preserving zero and scalar rank" {
-    const z = try Shape.broadcast(&.{ 0, 1, 3 }, &.{ 4, 3 });
+    const z = try Shape.broadcast(&.{ 0, 1, 3 }, &.{ 4, 3 }, null);
     try std.testing.expectEqualSlices(isize, &.{ 0, 4, 3 }, z.dims());
     try std.testing.expectEqual(0, Shape.count(z.dims(), 8).?);
     try std.testing.expectEqual(1, Shape.count(&.{}, 8).?);
-    try std.testing.expectError(error.IncompatibleShape, Shape.broadcast(&.{0}, &.{2}));
+    try std.testing.expectError(error.IncompatibleShape, Shape.broadcast(&.{0}, &.{2}, null));
     try std.testing.expectError(error.Overflow, Shape.init(&.{ std.math.maxInt(isize), 2 }));
     try std.testing.expectError(error.Overflow, Shape.init(&(@as([33]isize, @splat(1)))));
+}
+
+test "small shapes survive copies, large shapes borrow caller-owned axes" {
+    var axes: [5]isize = .{ 1, 2, 3, 4, 5 };
+    const small = try Shape.init(axes[0..4]);
+    const big = try Shape.init(&axes);
+    var storage: Shape.Axes = undefined;
+    const independent = try Shape.initCopy(&axes, &storage);
+    axes[0] = 3;
+    try std.testing.expectEqual(1, small.dims()[0]);
+    try std.testing.expectEqual(3, big.dims()[0]);
+    try std.testing.expectEqual(1, independent.dims()[0]);
+    try std.testing.expectError(error.Overflow, Shape.initCopy(&axes, null));
+    try std.testing.expect(@sizeOf(Shape) <= 5 * @sizeOf(usize));
 }

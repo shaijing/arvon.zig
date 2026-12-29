@@ -1,7 +1,7 @@
 //! Resolve storage identity independently of the selected compute backend.
 const std = @import("std");
-const ids = @import("operator.zig");
-const Location = @import("../core/device.zig").DeviceLocation;
+const ids = @import("primitive.zig");
+const Location = @import("../core/resource.zig").DeviceLocation;
 pub const Placement = struct {
     backend: ids.Backend,
     location: Location,
@@ -15,11 +15,7 @@ pub fn resolve(input: ?Location, other: ?Location, output: ?Location, request: i
     const location = input orelse other orelse .cpu;
     if (other) |rhs| if (!location.eql(rhs)) return error.DeviceMismatch;
     if (output) |dst| if (!location.eql(dst)) return error.DeviceMismatch;
-    const natural: ids.Backend = switch (location) {
-        .cpu => .cpu,
-        .cuda => .cuda,
-        .metal => .metal,
-    };
+    const natural = std.meta.activeTag(location);
     const backend: ids.Backend = switch (request) {
         .auto, .meta => natural,
         .cpu => .cpu,

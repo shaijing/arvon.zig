@@ -5,45 +5,103 @@ const Shape = @import("shape.zig").Shape;
 const AbstractValue = @import("../dispatch/abstract.zig").AbstractValue;
 
 pub const Layout = extern struct {
+    /// A result above Shape.inline_rank borrows this buffer for its lifetime.
+    /// Pass null only for inline results. Use a different buffer for each live
+    /// layout, or reuse one when replacing a temporary with its next transform.
+    pub const Spill = struct { dims: Shape.Axes, strides: Shape.Axes };
+    const Steps = extern union {
+        local: [Shape.inline_rank]isize,
+        large: *Spill,
+    };
+
     shape: Shape = .{},
     dtype: DType,
-    strides: Shape.Axes = Shape.zeros,
+    storage: Steps = .{ .local = @splat(0) },
     offset: isize = 0,
 
-    pub fn dims(self: *const Layout) []const isize {
+    pub inline fn dims(self: *const Layout) []const isize {
         return self.shape.dims();
+    }
+
+    pub inline fn steps(self: *const Layout) []const isize {
+        if (self.spill()) |extra| return extra.strides[0..self.shape.rank];
+        return self.storage.local[0..self.shape.rank];
+    }
+
+    pub inline fn spill(self: *const Layout) ?*Spill {
+        return if (self.shape.rank > Shape.inline_rank) self.storage.large else null;
+    }
+
+    // Only called on a freshly initialized destination.
+    fn writableSteps(self: *Layout) []isize {
+        if (self.spill()) |extra| return extra.strides[0..self.shape.rank];
+        return self.storage.local[0..self.shape.rank];
+    }
+
+    fn writableDims(self: *Layout) []isize {
+        if (self.spill()) |extra| return extra.dims[0..self.shape.rank];
+        return self.shape.values.local[0..self.shape.rank];
+    }
+
+    /// For building local one-dimensional iteration layouts.
+    pub fn setStride(self: *Layout, axis: usize, step: isize) void {
+        std.debug.assert(self.shape.rank <= Shape.inline_rank and axis < self.shape.rank);
+        self.storage.local[axis] = step;
     }
 
     pub fn abstractify(self: *const Layout) AbstractValue {
         return .{ .dtype = self.dtype, .shape = self.shape };
     }
 
-    /// For input dimensions already checked by Shape.count or inference.
-    pub fn dense(dtype: DType, sizes: []const isize) Layout {
-        var layout = Layout{ .dtype = dtype };
-        layout.setContiguous(sizes);
+    fn base(dtype: DType, sizes: []const isize, extra: ?*Spill) Layout {
+        if (sizes.len <= Shape.inline_rank) return .{ .dtype = dtype, .shape = Shape.copy(sizes, null) };
+        const buf = extra.?;
+        return .{ .dtype = dtype, .shape = Shape.copy(sizes, &buf.dims), .storage = .{ .large = buf } };
+    }
+
+    /// Inputs are validated by inference or by the caller importing storage.
+    pub fn fromSlices(dtype: DType, sizes: []const isize, strides: []const isize, offset: isize, extra: ?*Spill) Layout {
+        std.debug.assert(sizes.len == strides.len);
+        var layout = base(dtype, sizes, extra);
+        @memmove(layout.writableSteps(), strides);
+        layout.offset = offset;
         return layout;
     }
 
-    pub fn init(dtype: DType, sizes: []const isize) !Layout {
-        _ = Shape.count(sizes, dtype.width()) orelse return error.Overflow;
-        return dense(dtype, sizes);
+    pub fn clone(self: *const Layout, extra: ?*Spill) Layout {
+        if (self.shape.rank <= Shape.inline_rank) return self.*;
+        return fromSlices(self.dtype, self.dims(), self.steps(), self.offset, extra);
     }
 
-    pub fn vector(dtype: DType, n: usize) Layout {
-        return dense(dtype, &.{@intCast(n)});
-    }
-
-    pub fn setContiguous(self: *Layout, shape: []const isize) void {
-        self.shape.rank = shape.len;
-        var stride: isize = @intCast(self.dtype.width());
+    /// For input dimensions already checked by Shape.count or inference.
+    pub fn dense(dtype: DType, sizes: []const isize, extra: ?*Spill) Layout {
+        var layout = base(dtype, sizes, extra);
+        const strides = layout.writableSteps();
+        var stride: isize = @intCast(dtype.width());
+        const shape = layout.dims();
         var i = shape.len;
         while (i > 0) {
             i -= 1;
-            self.shape.axes[i] = shape[i];
-            self.strides[i] = stride;
+            strides[i] = stride;
             stride *= @max(shape[i], 1);
         }
+        return layout;
+    }
+
+    pub fn init(dtype: DType, sizes: []const isize, extra: ?*Spill) !Layout {
+        _ = Shape.count(sizes, dtype.width()) orelse return error.Overflow;
+        if (sizes.len > Shape.inline_rank and extra == null) return error.Overflow;
+        return dense(dtype, sizes, extra);
+    }
+
+    pub fn vector(dtype: DType, n: usize) Layout {
+        return dense(dtype, &.{@intCast(n)}, null);
+    }
+
+    pub fn setContiguous(self: *Layout, sizes: []const isize, extra: ?*Spill) void {
+        const offset = self.offset;
+        self.* = dense(self.dtype, sizes, extra);
+        self.offset = offset;
     }
 
     pub fn len(self: *const Layout) usize {
@@ -66,19 +124,19 @@ pub const Layout = extern struct {
         var expected: isize = @intCast(self.dtype.width());
         for (0..shape.len) |k| {
             const i = if (fortran) k else shape.len - 1 - k;
-            if (shape[i] > 1 and self.strides[i] != expected) return false;
+            if (shape[i] > 1 and self.steps()[i] != expected) return false;
             expected *= shape[i];
         }
         return true;
     }
 
     pub fn hasNegativeStride(self: *const Layout) bool {
-        for (self.strides[0..self.shape.rank]) |s| if (s < 0) return true;
+        for (self.steps()) |s| if (s < 0) return true;
         return false;
     }
 
     pub fn hasBroadcastAxis(self: *const Layout) bool {
-        for (self.dims(), 0..) |d, i| if (d > 1 and self.strides[i] == 0) return true;
+        for (self.dims(), 0..) |d, i| if (d > 1 and self.steps()[i] == 0) return true;
         return false;
     }
 
@@ -92,30 +150,29 @@ pub const Layout = extern struct {
             var next: ?usize = null;
             for (self.dims(), 0..) |d, i| {
                 if (used[i] or d < 2) continue;
-                if (next == null or @abs(self.strides[i]) < @abs(self.strides[next.?])) next = i;
+                if (next == null or @abs(self.steps()[i]) < @abs(self.steps()[next.?])) next = i;
             }
             const axis = next orelse return false;
-            const step = @abs(self.strides[axis]);
+            const step = @abs(self.steps()[axis]);
             if (step < span) return true;
-            span += step * @as(usize, @intCast(self.shape.axes[axis] - 1));
+            span += step * @as(usize, @intCast(self.dims()[axis] - 1));
             used[axis] = true;
         }
     }
 
     // Validate foreign shape/strides before converting signed displacements
     // to addresses. Keep the lowest byte as origin for negative strides.
-    pub fn external(dtype: DType, addr: i128, shape: []const isize, strides: []const isize, origin: *usize) ?Layout {
+    pub fn external(dtype: DType, addr: i128, shape: []const isize, strides: []const isize, origin: *usize, extra: ?*Spill) ?Layout {
         const n = Shape.count(shape, dtype.width()) orelse return null;
         origin.* = @intFromPtr((&[_]u8{}).ptr);
         if (strides.len != 0 and strides.len != shape.len) return null;
-        var v: Layout = .{ .dtype = dtype };
-        v.setContiguous(shape);
-        if (strides.len != 0) @memcpy(v.strides[0..v.shape.rank], strides);
+        if (shape.len > Shape.inline_rank and extra == null) return null;
+        var v = if (strides.len == 0) dense(dtype, shape, extra) else fromSlices(dtype, shape, strides, 0, extra);
         if (n == 0) return v;
         var lo = addr;
         var hi = addr + dtype.width() - 1;
         for (shape, 0..) |d, i| {
-            const delta = @as(i128, v.strides[i]) * (d - 1);
+            const delta = @as(i128, v.steps()[i]) * (d - 1);
             lo += @min(delta, 0);
             hi += @max(delta, 0);
             if (lo <= 0 or hi > std.math.maxInt(usize) or hi - lo >= std.math.maxInt(isize)) return null;
@@ -126,19 +183,20 @@ pub const Layout = extern struct {
         return v;
     }
 
-    pub fn reinterpret(self: Layout, dtype: DType) ?Layout {
-        var result = self;
+    pub fn reinterpret(self: Layout, dtype: DType, extra: ?*Spill) ?Layout {
+        if (self.shape.rank > Shape.inline_rank and extra == null) return null;
+        var result = self.clone(extra);
         result.dtype = dtype;
         const width = dtype.width();
         if (width != self.dtype.width()) {
             if (self.shape.rank == 0) return null;
             const last = self.shape.rank - 1;
-            if (self.shape.axes[last] > 1 and self.strides[last] != self.dtype.width()) return null;
-            const row = @as(usize, @intCast(self.shape.axes[last])) * self.dtype.width();
+            if (self.dims()[last] > 1 and self.steps()[last] != self.dtype.width()) return null;
+            const row = @as(usize, @intCast(self.dims()[last])) * self.dtype.width();
             if (row % width != 0) return null;
-            for (self.strides[0..last]) |s| if (@rem(s, @as(isize, @intCast(width))) != 0) return null;
-            result.shape.axes[last] = @intCast(row / width);
-            result.strides[last] = @intCast(width);
+            for (self.steps()[0..last]) |s| if (@rem(s, @as(isize, @intCast(width))) != 0) return null;
+            result.writableDims()[last] = @intCast(row / width);
+            result.writableSteps()[last] = @intCast(width);
         }
         return result;
     }
@@ -149,151 +207,181 @@ pub const Layout = extern struct {
         var k = self.shape.rank;
         while (k > 0) {
             k -= 1;
-            const size: usize = @intCast(self.shape.axes[k]);
+            const size: usize = @intCast(self.dims()[k]);
             const coord = if (k == 0) linear else linear % size;
-            pos += @as(isize, @intCast(coord)) * self.strides[k];
+            pos += @as(isize, @intCast(coord)) * self.steps()[k];
             if (k != 0) linear /= size;
         }
         return pos;
     }
 
     fn swapAxes(self: *Layout, a: usize, b: usize) void {
-        std.mem.swap(isize, &self.shape.axes[a], &self.shape.axes[b]);
-        std.mem.swap(isize, &self.strides[a], &self.strides[b]);
+        std.mem.swap(isize, &self.writableDims()[a], &self.writableDims()[b]);
+        std.mem.swap(isize, &self.writableSteps()[a], &self.writableSteps()[b]);
     }
 
-    pub fn transpose(self: Layout, a: usize, b: usize) Layout {
+    pub fn transpose(self: Layout, a: usize, b: usize, extra: ?*Spill) Layout {
         std.debug.assert(a < self.shape.rank and b < self.shape.rank);
-        var result = self;
+        var result = self.clone(extra);
         result.swapAxes(a, b);
         return result;
     }
 
-    pub fn reverseAxes(self: Layout) Layout {
-        var result = self;
+    pub fn reverseAxes(self: Layout, extra: ?*Spill) Layout {
+        var result = self.clone(extra);
         for (0..self.shape.rank / 2) |i| result.swapAxes(i, self.shape.rank - 1 - i);
         return result;
     }
 
-    pub fn permute(self: Layout, order: []const usize) ?Layout {
+    // Gather into scratch before copying. For chained indexing, extra may
+    // be the same buffer as the source layout, even across the rank boundary.
+    pub fn permute(self: Layout, order: []const usize, extra: ?*Spill) ?Layout {
         if (order.len != self.shape.rank) return null;
+        if (order.len > Shape.inline_rank and extra == null) return null;
         var seen: [Shape.max_rank]bool = @splat(false);
-        var result = self;
+        var tmp: Spill = undefined;
         for (order, 0..) |axis, i| {
             if (axis >= order.len or seen[axis]) return null;
             seen[axis] = true;
-            result.shape.axes[i] = self.shape.axes[axis];
-            result.strides[i] = self.strides[axis];
+            tmp.dims[i] = self.dims()[axis];
+            tmp.strides[i] = self.steps()[axis];
         }
-        return result;
+        return fromSlices(self.dtype, tmp.dims[0..order.len], tmp.strides[0..order.len], self.offset, extra);
     }
 
-    pub fn squeeze(self: Layout, axis: ?usize) Layout {
-        var result = self;
-        result.shape.rank = 0;
+    pub fn squeeze(self: Layout, axis: ?usize, extra: ?*Spill) Layout {
+        var tmp: Spill = undefined;
+        var n: usize = 0;
         for (self.dims(), 0..) |dim, i| {
             if (dim == 1 and (axis == null or axis.? == i)) continue;
-            result.shape.axes[result.shape.rank] = dim;
-            result.strides[result.shape.rank] = self.strides[i];
-            result.shape.rank += 1;
+            tmp.dims[n] = dim;
+            tmp.strides[n] = self.steps()[i];
+            n += 1;
         }
-        return result;
+        return fromSlices(self.dtype, tmp.dims[0..n], tmp.strides[0..n], self.offset, extra);
     }
 
-    pub fn select(self: Layout, axis: usize, index: isize) Layout {
-        var v = self;
-        if (self.len() != 0) v.offset += index * self.strides[axis];
-        v.shape.rank -= 1;
-        for (axis..v.shape.rank) |i| {
-            v.shape.axes[i] = self.shape.axes[i + 1];
-            v.strides[i] = self.strides[i + 1];
+    pub fn select(self: Layout, axis: usize, index: isize, extra: ?*Spill) Layout {
+        const n = self.shape.rank - 1;
+        const offset = self.offset + if (self.len() != 0) index * self.steps()[axis] else 0;
+        var tmp: Spill = undefined;
+        for (0..n) |i| {
+            const k = if (i < axis) i else i + 1;
+            tmp.dims[i] = self.dims()[k];
+            tmp.strides[i] = self.steps()[k];
         }
-        return v;
+        return fromSlices(self.dtype, tmp.dims[0..n], tmp.strides[0..n], offset, extra);
     }
 
-    pub fn unsqueeze(self: Layout, axis: usize) ?Layout {
+    pub fn unsqueeze(self: Layout, axis: usize, extra: ?*Spill) ?Layout {
         if (axis > self.shape.rank or self.shape.rank == Shape.max_rank) return null;
-        var v = self;
-        v.shape.rank += 1;
-        for (axis..self.shape.rank) |i| {
-            v.shape.axes[i + 1] = self.shape.axes[i];
-            v.strides[i + 1] = self.strides[i];
+        const n = self.shape.rank + 1;
+        if (n > Shape.inline_rank and extra == null) return null;
+        var tmp: Spill = undefined;
+        for (self.dims(), 0..) |size, i| {
+            const k = if (i < axis) i else i + 1;
+            tmp.dims[k] = size;
+            tmp.strides[k] = self.steps()[i];
         }
-        v.shape.axes[axis] = 1;
-        v.strides[axis] = if (axis == self.shape.rank) @intCast(self.dtype.width()) else std.math.mul(isize, self.shape.axes[axis], self.strides[axis]) catch 0;
+        tmp.dims[axis] = 1;
+        tmp.strides[axis] = if (axis == self.shape.rank) @intCast(self.dtype.width()) else std.math.mul(isize, self.dims()[axis], self.steps()[axis]) catch 0;
+        return fromSlices(self.dtype, tmp.dims[0..n], tmp.strides[0..n], self.offset, extra);
+    }
+
+    pub fn sliceAxis(self: Layout, axis: usize, start: isize, n: isize, step: isize, extra: ?*Spill) Layout {
+        const old_step = self.steps()[axis];
+        var v = self.clone(extra);
+        if (n != 0 and self.len() != 0) v.offset += start * old_step;
+        v.writableDims()[axis] = n;
+        v.writableSteps()[axis] = std.math.mul(isize, old_step, step) catch @intCast(self.dtype.width());
         return v;
     }
 
-    pub fn sliceAxis(self: Layout, axis: usize, start: isize, n: isize, step: isize) Layout {
-        var v = self;
-        v.shape.axes[axis] = n;
-        if (n != 0 and self.len() != 0) v.offset += start * self.strides[axis];
-        v.strides[axis] = std.math.mul(isize, self.strides[axis], step) catch @intCast(self.dtype.width());
-        return v;
+    pub fn slice(self: Layout, start: isize, n: isize, step: isize, extra: ?*Spill) Layout {
+        return self.sliceAxis(0, start, n, step, extra);
     }
 
-    pub fn slice(self: Layout, start: isize, n: isize, step: isize) Layout {
-        return self.sliceAxis(0, start, n, step);
-    }
-
-    pub fn broadcastTo(self: Layout, target: []const isize) ?Layout {
+    pub fn broadcastTo(self: Layout, target: []const isize, extra: ?*Spill) ?Layout {
+        if (target.len > Shape.inline_rank and extra == null) return null;
         if (target.len < self.shape.rank or Shape.count(target, self.dtype.width()) == null) return null;
-        var v = self;
-        v.shape.rank = target.len;
         const pad = target.len - self.shape.rank;
+        var strides: Shape.Axes = undefined;
         for (target, 0..) |d, i| {
-            const from = if (i < pad) 1 else self.shape.axes[i - pad];
+            const from = if (i < pad) 1 else self.dims()[i - pad];
             if (from != d and from != 1) return null;
-            v.shape.axes[i] = d;
-            v.strides[i] = if (i < pad or from != d) 0 else self.strides[i - pad];
+            strides[i] = if (i < pad or from != d) 0 else self.steps()[i - pad];
         }
-        return v;
+        return fromSlices(self.dtype, target, strides[0..target.len], self.offset, extra);
     }
 
     // Merge consecutive stride-compatible runs, then split each run into
     // target dimensions. A run may have a non-unit or negative inner stride.
-    pub fn reshaped(self: Layout, shape: []const isize) ?Layout {
+    pub fn reshaped(self: Layout, shape: []const isize, extra: ?*Spill) ?Layout {
+        if (shape.len > Shape.inline_rank and extra == null) return null;
         if ((Shape.count(shape, self.dtype.width()) orelse return null) != self.len()) return null;
-        var out = self;
-        out.setContiguous(shape);
-        if (self.isContiguous()) return out;
+        if (self.isContiguous()) {
+            var out = dense(self.dtype, shape, extra);
+            out.offset = self.offset;
+            return out;
+        }
+        var strides: Shape.Axes = undefined;
         var j = shape.len;
         var i = self.shape.rank;
         while (i > 0) {
             i -= 1;
-            if (self.shape.axes[i] == 1) continue;
-            const step = self.strides[i];
-            var run = self.shape.axes[i];
+            if (self.dims()[i] == 1) continue;
+            const step = self.steps()[i];
+            var run = self.dims()[i];
             while (i > 0) {
-                if (self.shape.axes[i - 1] != 1 and @as(i128, step) * run != self.strides[i - 1]) break;
+                if (self.dims()[i - 1] != 1 and @as(i128, step) * run != self.steps()[i - 1]) break;
                 i -= 1;
-                run *= self.shape.axes[i];
+                run *= self.dims()[i];
             }
             var taken: isize = 1;
             while (j > 0 and (taken < run or shape[j - 1] == 1)) {
                 j -= 1;
-                out.strides[j] = std.math.mul(isize, taken, step) catch return null;
+                strides[j] = std.math.mul(isize, taken, step) catch return null;
                 taken *= shape[j];
             }
             if (taken != run) return null;
         }
-        return out;
+        return fromSlices(self.dtype, shape, strides[0..shape.len], self.offset, extra);
     }
 };
 
 test "axis transforms preserve offsets, negative strides and logical types" {
-    const source = (try Layout.init(.float32, &.{ 2, 1, 3 })).sliceAxis(2, 2, 3, -1);
-    const permuted = source.permute(&.{ 2, 0, 1 }).?;
+    const source = (try Layout.init(.float32, &.{ 2, 1, 3 }, null)).sliceAxis(2, 2, 3, -1, null);
+    const permuted = source.permute(&.{ 2, 0, 1 }, null).?;
     try std.testing.expectEqualSlices(isize, &.{ 3, 2, 1 }, permuted.dims());
-    try std.testing.expectEqualSlices(isize, &.{ -4, 12, 12 }, permuted.strides[0..3]);
+    try std.testing.expectEqualSlices(isize, &.{ -4, 12, 12 }, permuted.steps());
     try std.testing.expectEqual(source.offset, permuted.offset);
-    try std.testing.expect(source.permute(&.{ 0, 1, 1 }) == null);
-    try std.testing.expect(source.permute(&.{ 0, 2, 3 }) == null);
-    try std.testing.expect(source.unsqueeze(4) == null);
-    const roundtrip = permuted.squeeze(null).transpose(0, 1).unsqueeze(1).?;
+    try std.testing.expect(source.permute(&.{ 0, 1, 1 }, null) == null);
+    try std.testing.expect(source.permute(&.{ 0, 2, 3 }, null) == null);
+    try std.testing.expect(source.unsqueeze(4, null) == null);
+    const roundtrip = permuted.squeeze(null, null).transpose(0, 1, null).unsqueeze(1, null).?;
     try std.testing.expect(source.abstractify().eql(&roundtrip.abstractify()));
     for (0..source.len()) |i| try std.testing.expectEqual(source.position(i), roundtrip.position(i));
-    const dense_copy = Layout.dense(.float32, source.dims());
+    const dense_copy = Layout.dense(.float32, source.dims(), null);
     try std.testing.expect(source.abstractify().eql(&dense_copy.abstractify()));
-    try std.testing.expect(source.reverseAxes().reverseAxes().isContiguous() == false);
+    try std.testing.expect(source.reverseAxes(null).reverseAxes(null).isContiguous() == false);
+}
+
+test "an inline layout can cross the rank boundary and reuse temporary axes" {
+    const source = try Layout.init(.int32, &.{ 2, 1, 3, 4 }, null);
+    try std.testing.expect(source.spill() == null);
+    try std.testing.expect(source.unsqueeze(1, null) == null);
+    try std.testing.expectError(error.Overflow, Layout.init(.int32, &.{ 1, 2, 1, 3, 4 }, null));
+    var spill: Layout.Spill = undefined;
+    var layout = source.unsqueeze(0, &spill).?;
+    try std.testing.expect(layout.spill() == &spill);
+    layout = layout.sliceAxis(4, 3, 4, -1, &spill);
+    layout = layout.permute(&.{ 0, 4, 1, 2, 3 }, &spill).?;
+    const row = layout.select(0, 0, null);
+    try std.testing.expect(row.spill() == null);
+    spill = undefined;
+    try std.testing.expectEqualSlices(isize, &.{ 4, 2, 1, 3 }, row.dims());
+    try std.testing.expectEqualSlices(isize, &.{ -4, 48, 48, 16 }, row.steps());
+    try std.testing.expectEqual(12, row.offset);
+    try std.testing.expectEqual(0, source.offset);
+    try std.testing.expect(@sizeOf(Layout) <= 11 * @sizeOf(usize));
 }

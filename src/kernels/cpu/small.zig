@@ -65,8 +65,9 @@ fn strip(
 }
 
 test "dense unaligned matrices support batch broadcasting and disjoint output strips" {
-    const core = @import("../../root.zig");
-    inline for (.{ core.DType.float32, core.DType.float64 }) |dtype| {
+    const DType = @import("../../dtype.zig").DType;
+    const Layout = @import("../../core/layout.zig").Layout;
+    inline for (.{ DType.float32, DType.float64 }) |dtype| {
         const T = dtype.Type();
         const lanes = comptime isa.vectorLength(T) orelse return error.SkipZigTest;
         const m = mr + 5;
@@ -77,10 +78,10 @@ test "dense unaligned matrices support batch broadcasting and disjoint output st
         var b: [k * n]T = undefined;
         for (a, 0..) |*x, i| x.* = @as(T, @floatFromInt(i % 17)) - 8;
         for (&b, 0..) |*x, i| x.* = @as(T, @floatFromInt(i % 11)) - 5;
-        const left = core.Layout.dense(dtype, &.{ 2, m, k });
-        const right = core.Layout.dense(dtype, &.{ k, n });
+        const left = Layout.dense(dtype, &.{ 2, m, k }, null);
+        const right = Layout.dense(dtype, &.{ k, n }, null);
         const inputs = [2][*]const u8{ raw[1..].ptr, std.mem.sliceAsBytes(&b).ptr };
-        var p = try Plan.init(left, right);
+        var p = try Plan.init(left, right, null);
         try std.testing.expect(eligible(T, &p));
         var out: [2 * m * n]T = @splat(std.math.nan(T));
         run(T, &p, inputs, &out, 0, 0, 0, m, n);

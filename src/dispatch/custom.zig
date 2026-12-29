@@ -2,7 +2,7 @@
 //! map or dynamic lookup participates in statically bound calls.
 const std = @import("std");
 const frontend = @import("registry.zig");
-const Backend = @import("operator.zig").Backend;
+const Backend = @import("primitive.zig").Backend;
 const Transform = @import("context.zig").Transform;
 const Allocator = std.mem.Allocator;
 pub const api_version = 1;

@@ -82,6 +82,21 @@ class DeviceChecks:
         empty = z.Tensor([], "float32", device=self.target).reshape(3, 0)
         self.assertEqual((empty @ empty.T).tolist(), [[0.0] * 3] * 3)
 
+    def test_planned_writeback(self):
+        src = z.Tensor([[1, 2], [3, 4]], "float32", device=self.target)
+        data = z.Tensor([[0, 0], [0, 0], [0, 0]], "float32", device=self.target)
+        out = data[1:]
+        self.assertFalse(z.explain("matmul", src, src, out=out)["staged"])
+        self.assertIs(z.matmul(src, src, out=out), out)
+        self.assertEqual(data.tolist(), [[0, 0], [7, 10], [15, 22]])
+        other = out.T
+        self.assertTrue(z.explain("matmul", src, src, out=other)["staged"])
+        self.assertIs(z.matmul(src, src, out=other), other)
+        self.assertEqual(out.tolist(), [[7, 15], [10, 22]])
+        self.assertTrue(z.explain("matmul", src, src, out=src)["staged"])
+        self.assertIs(z.matmul(src, src, out=src), src)
+        self.assertEqual(src.tolist(), [[7, 10], [15, 22]])
+
     def test_device_guards(self):
         x = z.Tensor([[1, 2], [3, 4]], "float32", device=self.target)
         with z.autocast("bf16"):

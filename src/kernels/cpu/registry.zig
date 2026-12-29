@@ -1,19 +1,17 @@
 //! The CPU backend implements every primitive. SIMD and thread selection
 //! remain inside the respective kernels, not in the cross-device table.
-const core = @import("../../root.zig");
+const mutation = @import("mutation.zig");
 const api = @import("../../dispatch/kernel_api.zig");
 const frontend = @import("../../dispatch/registry.zig");
 const binary = @import("binary.zig");
 const unary = @import("unary.zig");
 const reduction = @import("reduction.zig");
 const matmul = @import("matmul.zig");
-const outputType = @import("../../dispatch/promotion.zig").reductionType;
 
-pub const entries = .{
-    Cpu(.add),    Cpu(.sub),     Cpu(.mul),  Cpu(.div), Cpu(.floor_div),
-    Cpu(.neg),    Cpu(.abs),     Cpu(.sqrt), Cpu(.exp), Cpu(.log),
-    Cpu(.sum),    Cpu(.squares), Cpu(.mean), Cpu(.min), Cpu(.max),
-    Cpu(.matmul), Cpu(.fill),    Cpu(.copy),
+pub const entries = blk: {
+    var candidates: [frontend.operators.len]type = undefined;
+    for (frontend.operators, 0..) |op, i| candidates[i] = Cpu(op);
+    break :blk candidates;
 };
 
 pub fn coverage(_: api.Operator) api.Coverage {
@@ -21,7 +19,16 @@ pub fn coverage(_: api.Operator) api.Coverage {
 }
 
 fn Cpu(comptime id: api.Operator) type {
-    const kind = frontend.get(id).kind;
+    // An exhaustive mapping keeps new frontend operators from advertising
+    // CPU coverage until their implementation has been explicitly selected.
+    const kind: @import("../../dispatch/primitive.zig").Kind = switch (id) {
+        .add, .sub, .mul, .div, .floor_div => .binary,
+        .neg, .abs, .sqrt, .exp, .log => .unary,
+        .sum, .squares, .mean, .min, .max => .reduction,
+        .matmul => .matmul,
+        .fill, .copy => .mutation,
+    };
+    if (kind != frontend.get(id).kind) @compileError("CPU signature mismatch for " ++ @tagName(id));
     return struct {
         pub const op = id;
         pub const backend = api.Backend.cpu;
@@ -39,14 +46,14 @@ fn Cpu(comptime id: api.Operator) type {
         pub fn run(args: *const api.Prepared(op, backend), _: *api.Workspace) api.KernelError!void {
             const dst = args.output;
             switch (kind) {
-                .binary => try binary.run(@field(core.Op, @tagName(id)), dst.layout.dtype, dst, args.a, args.b.?),
+                .binary => try binary.run(op, dst.layout.dtype, dst, args.a, args.b.?),
                 .unary => try unary.run(op, dst, args.a),
                 .matmul => try matmul.run(args.detail, .{ args.a.data, args.b.?.data }, dst),
                 .reduction => switch (dst) {
-                    .tensor => |result| try reduction.run(args.a.data, &args.detail.inner, &args.detail.outer, args.detail.op, result, outputType),
-                    .scalar => |result| result.* = try core.reduce(args.a, args.detail.op),
+                    .tensor => |result| try reduction.run(op, args.a.data, args.detail, result),
+                    .scalar => |result| result.* = try reduction.reduce(args.a, op),
                 },
-                .mutation => if (op == .fill) core.mutation.fill(dst, args.b.?) else core.mutation.copy(dst, args.b.?),
+                .mutation => if (op == .fill) mutation.fill(dst, args.b.?) else mutation.copy(dst, args.b.?),
             }
         }
     };

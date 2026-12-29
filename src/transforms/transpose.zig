@@ -1,5 +1,5 @@
 //! Pull back a linearization and reject unsupported nonlinear dependencies.
-const Rule = @import("../dispatch/schema.zig").Rule;
+const Rule = @import("../dispatch/primitive.zig").Rule;
 
 pub fn check(rule: Rule, left_active: bool, right_active: bool) error{Nonlinear}!void {
     switch (rule) {

@@ -1,9 +1,8 @@
 //! FP32 resident Metal matmul. All MPS objects stay live under the local
 //! autorelease pool until the command buffer has finished.
-const core = @import("../../root.zig");
-const View = core.View(.metal);
+const View = @import("../../core/view.zig").View(.metal);
 const device = @import("../../core/device.zig");
-const metal = @import("../../core/storage/metal.zig");
+const metal = @import("../../runtime/metal.zig");
 const send = metal.send;
 const matrix = @import("../device_matrix.zig");
 const Id = *anyopaque;
@@ -32,16 +31,18 @@ pub fn run(dst: View, a: View, b: View) device.Error!void {
     const gpu = try dev.metalDevice();
     if (dst.len() == 0) return;
     const start: usize = @intCast(dst.layout.offset);
-    if (a.layout.shape.axes[a.layout.shape.rank - 1] == 0) {
+    const dims = a.dims();
+    if (dims[dims.len - 1] == 0) {
         const bytes = try metal.bytes(dst.data);
         @memset(bytes[start..][0..dst.nbytes()], 0);
         return;
     }
-    var left = try matrix.Input.init(a.layout, a.data);
-    defer left.deinit();
-    var right = try matrix.Input.init(b.layout, b.data);
-    defer right.deinit();
-    const plan = core.MatmulPlan.initPrepared(matrix.dense(a.layout), matrix.dense(b.layout), dst.layout.dtype, dst.dims());
+    var spill: matrix.Spill = undefined;
+    var inputs = try matrix.Operands.init(.metal, dst, a, b, &spill);
+    defer inputs.deinit();
+    const plan = &inputs.plan;
+    const left = &inputs.left;
+    const right = &inputs.right;
     const pool = send(?Id, try class("NSAutoreleasePool"), "new", .{}) orelse return error.OutOfMemory;
     defer send(void, pool, "drain", .{});
     const op = send(?Id, try alloc("MPSMatrixMultiplication"), "initWithDevice:transposeLeft:transposeRight:resultRows:resultColumns:interiorColumns:alpha:beta:", .{

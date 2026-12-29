@@ -2,11 +2,11 @@
 //! for forward propagation, transposition and the linear part of Taylor jets.
 //! Node storage and topological traversal are owned by dispatch/autograd.zig.
 const std = @import("std");
-const core = @import("../root.zig");
-const View = core.CpuView;
-const alloc = core.memory.allocator;
-const axes_count = core.Shape.max_rank;
-const Operator = @import("../dispatch/operator.zig").Operator;
+const View = @import("../core/view.zig").View(.cpu);
+const Shape = @import("../core/shape.zig").Shape;
+const alloc = @import("../allocator.zig").allocator;
+const axes_count = Shape.max_rank;
+const Operator = @import("../dispatch/primitive.zig").Operator;
 const registry = @import("../dispatch/registry.zig");
 const batch = @import("batch.zig");
 const project = batch.project;
@@ -60,7 +60,7 @@ fn saveReduction(self: anytype, input: View, result: View, axes: [axes_count]boo
     for (collapsed, 0..) |*d, i| {
         if (axes[i]) d.* = 1;
     }
-    if ((core.Shape.count(collapsed, 1) orelse return error.InvalidGradient) != self.size)
+    if ((Shape.count(collapsed, 1) orelse return error.InvalidGradient) != self.size)
         return error.InvalidGradient;
     if (op == .sum) return;
     if (op == .mean) {

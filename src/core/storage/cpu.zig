@@ -1,7 +1,7 @@
 //! Owned host blocks use the allocating pool's alignment. Foreign resources
 //! pin an origin, not a contiguous slice: the exporter may have gaps.
 const std = @import("std");
-const External = @import("../storage.zig").External;
+const External = @import("../resource.zig").External;
 
 pub const CpuStorage = union(enum) {
     owned: []align(64) u8,

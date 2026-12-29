@@ -9,7 +9,7 @@ const max_bytes = 8 * 1024 * 1024;
 
 fn broadcast(plan: *const Plan) bool {
     for (plan.right.dims(), 0..) |dim, axis|
-        if (dim > 1 and plan.right.strides[axis] != 0) return false;
+        if (dim > 1 and plan.right.steps()[axis] != 0) return false;
     return true;
 }
 

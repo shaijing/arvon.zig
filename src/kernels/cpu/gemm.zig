@@ -313,8 +313,9 @@ fn Kernel(comptime T: type, comptime lanes: usize, comptime bf16: bool) type {
 
 test "packed GEMM covers row, depth and vector tails across blocks" {
     defer parallel.shutdown();
-    const core = @import("../../root.zig");
-    inline for (.{ core.DType.float32, core.DType.float64 }) |dtype| {
+    const DType = @import("../../dtype.zig").DType;
+    const Layout = @import("../../core/layout.zig").Layout;
+    inline for (.{ DType.float32, DType.float64 }) |dtype| {
         const T = dtype.Type();
         const lanes = comptime isa.vectorLength(T) orelse return error.SkipZigTest;
         const n = 2 * lanes + 1;
@@ -323,9 +324,9 @@ test "packed GEMM covers row, depth and vector tails across blocks" {
         var y: [n]T = undefined;
         for (&x, 0..) |*v, i| v.* = @floatFromInt(i % 13);
         for (&y, 0..) |*v, i| v.* = @floatFromInt(i % 7);
-        const left = core.Layout.dense(dtype, &.{ max_mc + 1, 1 });
-        const right = core.Layout.vector(dtype, n);
-        const plan = try core.MatmulPlan.init(left.broadcastTo(&.{ max_mc + 1, max_kc + 1 }).?, right.broadcastTo(&.{ max_kc + 1, n }).?);
+        const left = Layout.dense(dtype, &.{ max_mc + 1, 1 }, null);
+        const right = Layout.vector(dtype, n);
+        const plan = try Plan.init(left.broadcastTo(&.{ max_mc + 1, max_kc + 1 }, null).?, right.broadcastTo(&.{ max_kc + 1, n }, null).?, null);
         var out: [x.len * n]T = @splat(std.math.nan(T));
         try std.testing.expect(run(T, &plan, .{ std.mem.sliceAsBytes(&x).ptr, std.mem.sliceAsBytes(&y).ptr }, &out));
         for (x, 0..) |a, i| {
@@ -335,7 +336,7 @@ test "packed GEMM covers row, depth and vector tails across blocks" {
 }
 
 test "shared right panels are padded, batch-specific and bounded" {
-    const Layout = @import("../../root.zig").Layout;
+    const Layout = @import("../../core/layout.zig").Layout;
     const K = Kernel(f32, 8, false);
     const Packed = Shared(f32, K);
     defer parallel.shutdown();
@@ -345,12 +346,10 @@ test "shared right panels are padded, batch-specific and bounded" {
     // The B view is [2, 3, 17] with a non-unit column stride.
     var values: [2 * 17 * 3]f32 = undefined;
     for (&values, 0..) |*x, i| x.* = @floatFromInt(i);
-    var right = Layout.dense(.float32, &.{ 2, 3, 17 });
-    right.strides[1] = 4;
-    right.strides[2] = 3 * 4;
+    const right = Layout.dense(.float32, &.{ 2, 17, 3 }, null).transpose(1, 2, null);
     const scalar = Layout.vector(.float32, 1);
-    const left = scalar.broadcastTo(&.{ 2, 96, 3 }).?;
-    const plan = try Plan.init(left, right);
+    const left = scalar.broadcastTo(&.{ 2, 96, 3 }, null).?;
+    const plan = try Plan.init(left, right, null);
     const schedule = Schedule{ .workers = 4, .by_col = false, .grain = 24, .stripes = 4, .units = 8 };
     const shared = Packed.prepare(&submission, &plan, std.mem.sliceAsBytes(&values).ptr, schedule, 96, false) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(f32, 48), shared.at(0, 16, 0)[0]);
@@ -359,11 +358,11 @@ test "shared right panels are padded, batch-specific and bounded" {
     try std.testing.expectEqual(@as(f32, 0), shared.at(1, 16, 0)[1]);
 
     values[0] = 123;
-    const repeated = try Plan.init(left, right.select(0, 0));
+    const repeated = try Plan.init(left, right.select(0, 0, null), null);
     const reused = Packed.prepare(&submission, &repeated, std.mem.sliceAsBytes(&values).ptr, schedule, 96, false) orelse return error.TestUnexpectedResult;
     try std.testing.expect(reused.data.ptr == shared.data.ptr);
     try std.testing.expectEqual(@as(f32, 123), reused.at(0, 0, 0)[0]);
     try std.testing.expect(reused.at(0, 0, 0) == reused.at(1, 0, 0));
-    const big = try Plan.init(scalar.broadcastTo(&.{ 2, 96, 4096 }).?, scalar.broadcastTo(&.{ 4096, 1024 }).?);
+    const big = try Plan.init(scalar.broadcastTo(&.{ 2, 96, 4096 }, null).?, scalar.broadcastTo(&.{ 4096, 1024 }, null).?, null);
     try std.testing.expect(Packed.prepare(&submission, &big, std.mem.sliceAsBytes(&values).ptr, schedule, 96, false) == null);
 }
