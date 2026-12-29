@@ -338,6 +338,7 @@ uv build
 - `src/bfloat16.zig` 实现 BF16 位布局与舍入转换。
 - `src/complex.zig` 定义复数内存布局和算术运算。
 - `src/dtype.zig` 定义类型、格式、类型提升及数值转换规则。
+- `src/buffer.zig` 负责缓冲区的获取与释放、格式和类型映射、步长处理及只读视图导出。
 - `src/scalar.zig` 处理 Python 标量与 Zig 数值之间的转换。
 - `src/storage.zig` 管理自有内存和借用缓冲区的生命周期。
 - `src/dlpack.zig` 处理 CPU 张量与 DLPack 胶囊之间的导入和导出。

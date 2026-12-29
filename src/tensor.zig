@@ -2,6 +2,7 @@
 const std = @import("std");
 const py = @import("py");
 const pyz = @import("python.zig");
+const Buffer = @import("buffer.zig").Buffer;
 const core = @import("zigo");
 const DType = core.DType;
 const dlpack = @import("dlpack.zig");
@@ -81,16 +82,10 @@ fn borrowBuffer(cls: Object, source: Object, raw: ?DType, count: Count, offset: 
         return source;
     }
     const storage = Storage.borrow(source, raw) orelse return null;
-    const dtype = storage.borrowed.dtype;
-    const width: Count = @intCast(dtype.width());
-    const remaining = storage.borrowed.view.len - offset;
-    if (remaining < 0 or count > @divTrunc(remaining, width) or (count == -1 and @rem(remaining, width) != 0)) {
+    const view = storage.borrowed.range(count, offset) orelse {
         storage.destroy();
-        return pyz.fail(py.PyExc_ValueError, "buffer range does not fit a whole number of requested elements");
-    }
-    const size: usize = @intCast(if (count == -1) remaining else count * width);
-    var view = TensorView.fromBytes(storage.borrowed.bytes()[0..size], dtype);
-    view.offset = offset;
+        return null;
+    };
     return wrap(@ptrCast(cls), storage, view);
 }
 
@@ -225,19 +220,19 @@ fn construct(t: Type, args: Object, kwargs: Object) callconv(.c) Object {
         return convert(t, view, requested orelse view.dtype);
     }
     if (py.PyObject_CheckBuffer(source) != 0) {
-        var buffer: pyz.Buffer = undefined;
+        var buffer: Buffer = undefined;
         if (!buffer.acquireStrided(source)) return null;
         defer buffer.release();
         const dtype = requested orelse buffer.dtype;
-        if (py.PyBuffer_IsContiguous(&buffer.view, 'C') != 0)
+        if (buffer.isContiguous())
             return convert(t, TensorView.fromBytes(buffer.bytes(), buffer.dtype), dtype);
 
         // Pack external strides without converting through Python scalar objects.
-        const n = @as(usize, @intCast(buffer.view.len)) / buffer.dtype.width();
+        const n = buffer.len();
         const packed_tensor = allocate(t, n, buffer.dtype);
         if (packed_tensor == null) return null;
         const dest = header(packed_tensor).storage.owned;
-        if (py.PyBuffer_ToContiguous(dest.ptr, &buffer.view, buffer.view.len, 'C') != 0) {
+        if (!buffer.copyTo(dest)) {
             pyz.decref(packed_tensor);
             return null;
         }
@@ -316,23 +311,7 @@ fn repr(obj: Object) callconv(.c) Object {
 }
 
 fn getBuffer(obj: Object, view: [*c]py.Py_buffer, flags: c_int) callconv(.c) c_int {
-    const layout = &header(obj).view;
-    if (flags & py.PyBUF_FORMAT != 0 and layout.dtype.format() == null) {
-        py.PyErr_SetString(py.PyExc_BufferError, "no BF16 buffer format; use bf16_bits() or astype('float32')");
-        return -1;
-    }
-    const wants_strides = flags & py.PyBUF_STRIDES == py.PyBUF_STRIDES;
-    const contiguous_flags = (py.PyBUF_C_CONTIGUOUS | py.PyBUF_F_CONTIGUOUS | py.PyBUF_ANY_CONTIGUOUS) & ~py.PyBUF_STRIDES;
-    if (!layout.isContiguous() and (!wants_strides or flags & contiguous_flags != 0)) {
-        py.PyErr_SetString(py.PyExc_BufferError, "a contiguous buffer requires a copy of this view");
-        return -1;
-    }
-    if (py.PyBuffer_FillInfo(view, obj, @constCast(layout.first()), @intCast(layout.nbytes()), 1, flags) != 0) return -1;
-    view.*.itemsize = @intCast(layout.dtype.width());
-    if (flags & py.PyBUF_FORMAT != 0) view.*.format = @constCast(layout.dtype.format().?.ptr);
-    if (flags & py.PyBUF_ND != 0) view.*.shape = &layout.shape;
-    if (wants_strides) view.*.strides = &layout.strides;
-    return 0;
+    return Buffer.exportReadOnly(obj, &header(obj).view, view, flags);
 }
 
 fn isTensor(obj: Object) bool {

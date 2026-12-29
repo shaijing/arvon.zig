@@ -1,7 +1,8 @@
-//! CPython ABI and macro equivalents for the bindings in main.zig.
+//! Generic CPython ABI helpers and equivalents of Python.h macros.
 const py = @import("py");
 
 pub const Object = [*c]py.PyObject;
+pub const Count = py.Py_ssize_t;
 
 // PyObject_HEAD_INIT(NULL) for a statically allocated module definition.
 // Use the active Python.h constants, including the static/immortal flags.
@@ -38,8 +39,6 @@ pub fn Module(comptime name: [:0]const u8, comptime methods: []const py.PyMethod
     };
 }
 
-pub const Count = py.Py_ssize_t;
-
 pub fn keywords(name: [:0]const u8, callback: py.PyCFunctionWithKeywords, flags: c_int, doc: [:0]const u8) py.PyMethodDef {
     return .{ .ml_name = name, .ml_meth = @ptrCast(callback), .ml_flags = flags | py.METH_VARARGS | py.METH_KEYWORDS, .ml_doc = doc };
 }
@@ -54,60 +53,6 @@ pub fn keywordNames(comptime names: []const [:0]const u8) [names.len + 1][*c]u8 
 pub fn unaryMethod(name: [:0]const u8, callback: py.PyCFunction, doc: [:0]const u8) py.PyMethodDef {
     return .{ .ml_name = name, .ml_meth = callback, .ml_flags = py.METH_O, .ml_doc = doc };
 }
-
-const std = @import("std");
-const DType = @import("zigo").DType;
-
-pub const Buffer = struct {
-    view: py.Py_buffer,
-    dtype: DType,
-
-    pub fn acquireStrided(self: *Buffer, obj: Object) bool {
-        const v = &self.view;
-        if (py.PyObject_GetBuffer(obj, v, py.PyBUF_FORMAT | py.PyBUF_STRIDES) != 0) return false;
-        const dtype = if (v.format == null) null else DType.fromFormat(std.mem.span(v.format), v.itemsize);
-        if (v.ndim != 1 or dtype == null or v.len < 0 or
-            @rem(v.len, v.itemsize) != 0 or (v.len > 0 and v.buf == null))
-        {
-            self.release();
-            py.PyErr_SetString(py.PyExc_TypeError, "expected a 1-D native-endian numeric buffer");
-            return false;
-        }
-        self.dtype = dtype.?;
-        return true;
-    }
-
-    pub fn acquire(self: *Buffer, obj: Object, raw: ?DType) bool {
-        if (raw) |dtype| {
-            if (py.PyObject_GetBuffer(obj, &self.view, py.PyBUF_SIMPLE) != 0) return false;
-            if (self.view.len < 0 or (self.view.len > 0 and self.view.buf == null)) {
-                self.release();
-                py.PyErr_SetString(py.PyExc_BufferError, "invalid raw buffer");
-                return false;
-            }
-            self.dtype = dtype;
-            return true;
-        }
-        if (!self.acquireStrided(obj)) return false;
-        if (py.PyBuffer_IsContiguous(&self.view, 'C') == 0) {
-            self.release();
-            py.PyErr_SetString(py.PyExc_BufferError, "expected a C-contiguous buffer");
-            return false;
-        }
-        return true;
-    }
-
-    pub fn bytes(self: *const Buffer) []const u8 {
-        std.debug.assert(py.PyBuffer_IsContiguous(&self.view, 'C') != 0);
-        if (self.view.len == 0) return &.{};
-        const data: [*]const u8 = @ptrCast(self.view.buf.?);
-        return data[0..@intCast(self.view.len)];
-    }
-
-    pub fn release(self: *Buffer) void {
-        py.PyBuffer_Release(&self.view);
-    }
-};
 
 pub fn integer(value: i64) Object {
     return py.PyLong_FromLongLong(value);

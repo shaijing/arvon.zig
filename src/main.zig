@@ -1,6 +1,7 @@
 const tensor = @import("tensor.zig");
 const py = @import("py");
 const pyz = @import("python.zig");
+const Buffer = @import("buffer.zig").Buffer;
 const zigo = @import("zigo");
 
 const native = pyz.Module("zigo._native", &.{
@@ -27,7 +28,7 @@ fn sumSquares(_: pyz.Object, obj: pyz.Object) callconv(.c) pyz.Object {
 }
 
 fn reduce(obj: pyz.Object, comptime operation: zigo.Reduction) pyz.Object {
-    var buffer: pyz.Buffer = undefined;
+    var buffer: Buffer = undefined;
     const native_view = tensor.tensorView(obj);
     const view = native_view orelse blk: {
         if (!buffer.acquire(obj, null)) return null;
