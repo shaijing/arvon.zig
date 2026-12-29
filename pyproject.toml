@@ -1,0 +1,29 @@
+[project]
+name = "zigo"
+version = "0.1.0"
+description = "A CPython extension written in Zig"
+readme = "README.md"
+requires-python = ">=3.14"
+authors = [{ name = "shaijing", email = "lingyu@science4ai.com" }]
+dependencies = []
+
+[project.scripts]
+zigo = "zigo:main"
+
+[build-system]
+requires = ["setuptools>=84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["zigo"]
+
+[tool.uv]
+cache-keys = [
+  { file = "pyproject.toml" },
+  { file = "setup.py" },
+  { file = "MANIFEST.in" },
+  { file = "build.zig*" },
+  { file = "src/*.zig" },
+  { file = "csrc/*.c" },
+]
