@@ -47,6 +47,11 @@ pub fn infer(obj: Object) ?DType {
     if (t == &c.PyBool_Type) return .boolean;
     if (t == &c.PyLong_Type) return .int64;
     if (t == &c.PyFloat_Type) return .float64;
+    if (t == &c.PyComplex_Type) return .complex128;
+    // A custom type lookup may run Python code and mutate the input list.
+    c.Py_IncRef(obj);
+    defer py.decref(obj);
+    if (c.PyObject_HasAttrString(@ptrCast(t), "__complex__") != 0) return .complex128;
     if (c.PyIndex_Check(obj) != 0) return .int64;
     if (c.PyNumber_Check(obj) != 0) return .float64;
     return null;
@@ -54,6 +59,7 @@ pub fn infer(obj: Object) ?DType {
 
 pub fn box(value: anytype) Object {
     const T = @TypeOf(value);
+    if (comptime core.isComplex(T)) return c.PyComplex_FromDoubles(value.re, value.im);
     if (T == bool) return c.PyBool_FromLong(@intFromBool(value));
     if (@typeInfo(T) == .float) return c.PyFloat_FromDouble(value);
     if (@typeInfo(T).int.signedness == .unsigned) return c.PyLong_FromUInt64(value);
@@ -61,6 +67,11 @@ pub fn box(value: anytype) Object {
 }
 
 pub fn unbox(comptime T: type, obj: Object) ?T {
+    if (comptime core.isComplex(T)) {
+        const value = c.PyComplex_AsCComplex(obj);
+        if (c.PyErr_Occurred() != null) return null;
+        return .{ .re = @floatCast(value.real), .im = @floatCast(value.imag) };
+    }
     if (T == bool) {
         const truth = c.PyObject_IsTrue(obj);
         return if (truth < 0) null else truth != 0;

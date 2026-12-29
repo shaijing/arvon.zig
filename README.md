@@ -56,23 +56,24 @@ assert view.readonly and view.format == "q"
 反复计算时请复用同一个数组，避免每次都从列表重新构造。
 
 - `+`、`-`、`*`、`/`、`//` 支持等长数组之间的逐元素运算和双向标量运算。
-  算术运算返回独立数组。`//` 向下取整，`/` 返回浮点数组。
+  算术运算返回独立数组。`//` 向下取整，复数不支持此运算。`/` 返回浮点或复数数组。
 - 数组长度不等抛出 ValueError，整数越界抛出 OverflowError，除零抛出 ZeroDivisionError。
 - 空数组求和、平方和得到 0，求最小值、最大值或平均值抛出 ValueError。
-  `mean()` 返回 Python 浮点数。
+  `mean()` 返回 Python 浮点数或复数。
 
 ## 数据类型
 
 `Array(data, dtype=None)` 可以显式指定元素类型。省略 `dtype` 时，纯布尔序列推断为
 `bool`，普通整数序列和空序列默认用 `int64`，包含 Python 浮点数的序列用
-`float64`。从已有 Array、NumPy 数组或标准库缓冲区构造时保留受支持的类型。
+`float64`，包含 Python 复数的序列用 `complex128`。从已有 Array、NumPy 数组或标准库缓冲区构造时保留受支持的类型。
 
 | 类型 | 可用名称 | 每个元素的字节数 |
 |---|---|---|
 | 布尔 | `bool` | 1 |
 | 有符号整数 | `int8`、`int16`、`int32`、`int64` | 1、2、4、8 |
 | 无符号整数 | `uint8`、`uint16`、`uint32`、`uint64` | 1、2、4、8 |
-| 浮点数 | `float32`、`float64` | 4、8 |
+| 浮点数 | `float16`、`float32`、`float64` | 2、4、8 |
+| 复数 | `complex64`、`complex128` | 8、16 |
 
 ```python
 from zigo import Array
@@ -87,7 +88,7 @@ assert b[::-1].strides == (-4,)
 assert b.astype("int32").tolist() == [0, 1, 2]
 ```
 
-`dtype` 可传表中的名称、Python 的 `int`、`float`、`bool` 类型，以及受支持的
+`dtype` 可传表中的名称、Python 的 `int`、`float`、`complex`、`bool` 类型，以及受支持的
 NumPy 标量类型或原生字节序的 `np.dtype` 实例。`a.dtype` 返回规范名称字符串。
 `a.astype(dtype)` 始终创建独立副本。浮点到整数向零截断，越界、NaN 或无穷大
 转整数时抛出 OverflowError。缩小浮点精度时可能发生舍入。
@@ -100,6 +101,34 @@ Python 整数标量通常保留数组类型，整数数组和 Python 浮点标�
 整数运算保留越界检查，不会自动回绕。整数求和和平方和的结果按有符号或
 无符号 64 位检查，布尔求和返回真值个数。浮点求和及平方和用 `float64` 累加。
 本项目的溢出、除零和累加规则与 NumPy 部分默认行为不同。
+
+### 半精度和复数
+
+```python
+from zigo import Array
+
+h = Array([1.5, 2.0], dtype="float16")
+assert h.nbytes == 4
+assert (h + 1j).dtype == "complex64"
+
+z = Array([1+2j, 3-4j], dtype="complex64")
+assert z.real.tolist() == [1.0, 3.0]
+assert z.imag.tolist() == [2.0, -4.0]
+assert z.conj().tolist() == [1-2j, 3+4j]
+assert z.sum_squares() == -10-20j
+assert (z * z.conj()).real.tolist() == [5.0, 25.0]
+```
+
+`float16` 每个元素占 2 字节，四则运算使用 `float32` 计算后舍入到半精度。
+`complex64` 的实部和虚部各为 `float32`，`complex128` 的两个分量各为 `float64`。
+复数数组的 `.real`、`.imag` 是共享存储的只读视图。`.conj()` 和 `.conjugate()`
+返回独立数组。将复数数组用 `astype` 转为实数会丢弃虚部并发出 RuntimeWarning。
+若只需要实部，可直接使用 `.real`。
+
+复数求和、平方和与均值使用 `complex128` 累加。`sum_squares()` 计算各元素
+自身平方之和。计算模长平方之和可用 `(z * z.conj()).real.sum()`。
+`min()` 和 `max()` 先比较实部，实部相同时比较虚部。支持 NumPy 零拷贝导入
+及导出，半精度和两种复数的缓冲区格式依次为 `e`、`Zf` 和 `Zd`。
 
 ## 存储与视图
 
@@ -212,6 +241,7 @@ uv build
 - `build.zig` 从 sysconfig 读取头文件路径和扩展后缀，用 translate-c 导入 Python.h。
 - `src/python.zig` 封装 CPython 宏的等价实现、参数解析、返回值和异常转换。
 - `src/main.zig` 注册方法并导出 C 调用约定的 `PyInit__native` 入口。
+- `src/complex.zig` 定义复数内存布局和算术运算。
 - `src/dtype.zig` 定义类型、格式、类型提升及数值转换规则。
 - `src/scalar.zig` 处理 Python 标量与 Zig 数值之间的转换。
 - `src/storage.zig` 管理自有内存和借用缓冲区的生命周期。

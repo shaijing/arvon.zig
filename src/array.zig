@@ -80,6 +80,9 @@ fn output(obj: Object, comptime T: type) []align(1) T {
 }
 
 fn convert(t: Type, view: ArrayView, dtype: DType) Object {
+    if (view.dtype.isComplex() and !dtype.isComplex() and dtype != .boolean) {
+        if (c.PyErr_WarnEx(c.PyExc_RuntimeWarning, "Casting complex values to real discards the imaginary part", 1) < 0) return null;
+    }
     const result = allocate(t, view.len(), dtype);
     if (result == null) return null;
     if (view.dtype == dtype) {
@@ -112,7 +115,7 @@ fn astype(obj: Object, arg: Object) callconv(.c) Object {
     return convert(obj.*.ob_type, header(obj).view, scalar.dtype(arg) orelse return null);
 }
 
-fn inferSequence(source: Object, n: Count) DType {
+fn inferSequence(source: Object, n: Count) ?DType {
     if (n == 0 or source.*.ob_type == &c.PyRange_Type) return .int64;
     var inferred: DType = .boolean;
     var i: Count = 0;
@@ -121,8 +124,9 @@ fn inferSequence(source: Object, n: Count) DType {
             c.PyList_GetItem(source, i)
         else
             c.PyTuple_GetItem(source, i);
+        if (item == null) return null;
         inferred = inferred.promote(scalar.infer(item) orelse .int64);
-        if (inferred == .float64) break;
+        if (inferred == .complex128) break;
     }
     return inferred;
 }
@@ -184,7 +188,7 @@ fn construct(t: Type, args: Object, kwargs: Object) callconv(.c) Object {
     defer if (!direct) py.decref(seq);
     const n = c.PyObject_Size(seq);
     if (n < 0) return null;
-    const dtype = requested orelse inferSequence(seq, n);
+    const dtype = requested orelse (inferSequence(seq, n) orelse return null);
     const iter = c.PyObject_GetIter(seq);
     if (iter == null) return null;
     defer py.decref(iter);
@@ -220,12 +224,16 @@ fn subscript(obj: Object, key: Object) callconv(.c) Object {
     var step: Count = undefined;
     if (c.PySlice_Unpack(key, &start, &stop, &step) != 0) return null;
     const n = c.PySlice_AdjustIndices(length(obj), &start, &stop, step);
+    return share(obj, header(obj).view.slice(start, n, step));
+}
+
+fn share(obj: Object, view: ArrayView) Object {
     const result = c.PyType_GenericAlloc(obj.*.ob_type, 0);
     if (result == null) return null;
     const src = header(obj);
     const dest = header(result);
     dest.storage = src.storage;
-    dest.view = src.view.slice(start, n, step);
+    dest.view = view;
     dest.owner = if (src.owner != null) src.owner else obj;
     c.Py_IncRef(dest.owner);
     return result;
@@ -270,9 +278,12 @@ fn resultType(comptime op: core.Op, a: ?ArrayView, b: ?ArrayView, other: Object)
         // Python scalars have weak precision: a float32 array stays float32.
         const kind = scalar.infer(other) orelse return null;
         if (dtype == .boolean) dtype = kind;
-        if (kind.isFloat() and !dtype.isFloat()) dtype = .float64;
+        if (kind.isComplex() and !dtype.isComplex()) {
+            dtype = if (dtype == .float16 or dtype == .float32) .complex64 else .complex128;
+        }
+        if (kind.isFloat() and !dtype.isFloat() and !dtype.isComplex()) dtype = .float64;
     }
-    if (op == .div and !dtype.isFloat()) return .float64;
+    if (op == .div and !dtype.isFloat() and !dtype.isComplex()) return .float64;
     if (dtype == .boolean and op == .floor_div) return .int8;
     return dtype;
 }
@@ -287,7 +298,7 @@ fn calculate(comptime T: type, op: core.Op, result: Object, a: ?ArrayView, b: ?A
             switch (err) {
                 error.Overflow => _ = py.overflow("Array result outside dtype range"),
                 error.DivisionByZero => _ = py.fail(c.PyExc_ZeroDivisionError, "division by zero"),
-                error.InvalidOperation => _ = py.fail(c.PyExc_TypeError, "unsupported boolean operation"),
+                error.InvalidOperation => _ = py.fail(c.PyExc_TypeError, "unsupported operation for dtype"),
             }
             return false;
         };
@@ -307,6 +318,7 @@ fn binary(comptime op: core.Op) c.binaryfunc {
             if (a != null and b != null and length(right) != n)
                 return py.fail(c.PyExc_ValueError, "Array lengths must match");
             const dtype = resultType(op, a, b, other) orelse return py.notImplemented();
+            if (dtype.isComplex() and op == .floor_div) return py.fail(c.PyExc_TypeError, "complex floor division is not supported");
             if (dtype == .boolean and op == .sub) return py.fail(c.PyExc_TypeError, "boolean subtraction is not supported");
             const result = allocate(array.*.ob_type, @intCast(n), dtype);
             if (result == null) return null;
@@ -341,11 +353,46 @@ fn reduce(comptime op: core.Reduction) c.PyCFunction {
     }.apply;
 }
 
-fn property(comptime field: enum { shape, strides, offset, base, ndim, itemsize, nbytes, dtype }) c.PyGetSetDef {
+fn component(obj: Object, imaginary: bool) Object {
+    var view = header(obj).view;
+    if (!view.dtype.isComplex()) {
+        if (!imaginary) {
+            c.Py_IncRef(obj);
+            return obj;
+        }
+        const zeros = allocate(obj.*.ob_type, view.len(), view.dtype);
+        if (zeros != null) @memset(header(zeros).storage.owned, 0);
+        return zeros;
+    }
+    view.dtype = if (view.dtype == .complex64) .float32 else .float64;
+    if (imaginary and view.len() != 0) view.offset += @intCast(view.dtype.width());
+    return share(obj, view);
+}
+
+fn conjugate(obj: Object, _: Object) callconv(.c) Object {
+    const view = header(obj).view;
+    if (!view.dtype.isComplex()) return copyArray(obj, null);
+    const result = allocate(obj.*.ob_type, view.len(), view.dtype);
+    if (result == null) return null;
+    switch (view.dtype) {
+        inline .complex64, .complex128 => |d| {
+            for (output(result, d.Type()), 0..) |*dest, i| {
+                const v = view.read(d.Type(), i);
+                dest.* = .{ .re = v.re, .im = -v.im };
+            }
+        },
+        else => unreachable,
+    }
+    return result;
+}
+
+fn property(comptime field: enum { shape, strides, offset, base, ndim, itemsize, nbytes, dtype, real, imag }) c.PyGetSetDef {
     return .{ .name = @tagName(field), .get = struct {
         fn get(obj: Object, _: ?*anyopaque) callconv(.c) Object {
             const h = header(obj);
             return switch (field) {
+                .real => component(obj, false),
+                .imag => component(obj, true),
                 .shape => c.Py_BuildValue("(n)", h.view.shape[0]),
                 .strides => c.Py_BuildValue("(n)", h.view.strides[0]),
                 .offset => py.integer(h.view.offset),
@@ -365,8 +412,11 @@ fn property(comptime field: enum { shape, strides, offset, base, ndim, itemsize,
 }
 
 var properties = [_]c.PyGetSetDef{
-    property(.shape), property(.strides),  property(.offset), property(.base),
-    property(.ndim),  property(.itemsize), property(.nbytes), property(.dtype),
+    property(.real),   property(.imag),
+    property(.shape),  property(.strides),
+    property(.offset), property(.base),
+    property(.ndim),   property(.itemsize),
+    property(.nbytes), property(.dtype),
     .{},
 };
 
@@ -387,6 +437,8 @@ var methods = [_]c.PyMethodDef{
     py.noArgs("min", reduce(.min), "Return the least element."),
     py.noArgs("max", reduce(.max), "Return the greatest element."),
     py.unaryMethod("astype", astype, "Copy to the requested numeric dtype."),
+    py.noArgs("conj", conjugate, "Return the elementwise complex conjugate."),
+    py.noArgs("conjugate", conjugate, "Return the elementwise complex conjugate."),
     py.noArgs("copy", copyArray, "Return an independent contiguous Array."),
     py.noArgs("tolist", toList, "Copy the elements to a Python list."),
     .{},

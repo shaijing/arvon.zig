@@ -1,4 +1,6 @@
 const std = @import("std");
+pub const Complex = @import("complex.zig").Complex;
+pub const isComplex = @import("complex.zig").isComplex;
 pub const DType = @import("dtype.zig").DType;
 pub const cast = @import("dtype.zig").cast;
 pub const ArrayView = @import("array_view.zig").ArrayView;
@@ -31,6 +33,14 @@ test "checked reductions" {
 pub const Op = enum { add, sub, mul, floor_div, div };
 
 pub fn arithmetic(comptime T: type, op: Op, a: T, b: T) error{ Overflow, DivisionByZero, InvalidOperation }!T {
+    if (comptime isComplex(T)) return switch (op) {
+        .add => a.add(b),
+        .sub => a.sub(b),
+        .mul => a.mul(b),
+        .div => a.div(b),
+        .floor_div => error.InvalidOperation,
+    };
+    if (T == f16) return @floatCast(try arithmetic(f32, op, a, b));
     if (T == bool) return switch (op) {
         .add => a or b,
         .mul => a and b,
@@ -61,10 +71,30 @@ pub fn compute(comptime op: Op, a: i64, b: i64) !i64 {
 }
 
 pub const Reduction = enum { sum, squares, min, max, mean };
-pub const Result = union(enum) { signed: i64, unsigned: u64, float: f64, boolean: bool };
+pub const Result = union(enum) { signed: i64, unsigned: u64, float: f64, boolean: bool, complex: Complex(f64) };
 
 fn reduceTyped(comptime d: DType, view: ArrayView, op: Reduction) error{Overflow}!Result {
     const T = d.Type();
+    if (comptime d.isComplex()) {
+        var total = Complex(f64){ .re = 0, .im = 0 };
+        for (0..view.len()) |i| {
+            const v = try cast(Complex(f64), view.read(T, i));
+            switch (op) {
+                .sum, .mean => total = total.add(v),
+                .squares => total = total.add(v.mul(v)),
+                .min, .max => {
+                    if (v.isNan()) return .{ .complex = v };
+                    if (i == 0 or (if (op == .min) v.less(total) else total.less(v))) total = v;
+                },
+            }
+        }
+        if (op == .mean) {
+            const n: f64 = @floatFromInt(view.len());
+            total.re /= n;
+            total.im /= n;
+        }
+        return .{ .complex = total };
+    }
     if (op == .min or op == .max) {
         var best = view.read(T, 0);
         for (1..view.len()) |i| {

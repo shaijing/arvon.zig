@@ -1,10 +1,10 @@
-from array import array
-from importlib.machinery import ExtensionFileLoader
 import gc
 import math
 import operator
 import unittest
 import weakref
+from array import array
+from importlib.machinery import ExtensionFileLoader
 
 import zigo
 
@@ -60,7 +60,7 @@ class ExtensionTests(unittest.TestCase):
 DTYPES = {
     "bool": "?", "int8": "b", "int16": "h", "int32": "i", "int64": "q",
     "uint8": "B", "uint16": "H", "uint32": "I", "uint64": "Q",
-    "float32": "f", "float64": "d",
+    "float16": "e", "float32": "f", "float64": "d", "complex64": "Zf", "complex128": "Zd",
 }
 
 
@@ -78,7 +78,7 @@ class DTypeTests(unittest.TestCase):
         self.assertEqual(A(a, dtype=bool).tolist(), [True] * 3)
         self.assertEqual(a.astype(float).dtype, "float64")
         self.assertEqual(A(dtype="uint16").dtype, "uint16")
-        for bad in ["bad", "complex64", object()]:
+        for bad in ["bad", "complex32", object()]:
             with self.assertRaises(TypeError):
                 A([1], dtype=bad)
         with self.assertRaises(TypeError):
@@ -88,7 +88,7 @@ class DTypeTests(unittest.TestCase):
         import struct
         for dtype, fmt in DTYPES.items():
             with self.subTest(dtype=dtype):
-                width = struct.calcsize(fmt)
+                width = struct.calcsize(fmt.replace("Z", "2"))
                 a = zigo.Array([0, 1, 0, 1], dtype)
                 self.assertEqual(a.dtype, dtype)
                 self.assertEqual((a.itemsize, a.nbytes), (width, 4 * width))
@@ -104,6 +104,61 @@ class DTypeTests(unittest.TestCase):
                 self.assertEqual(zigo.sum_squares(a), 2)
                 self.assertEqual(zigo.Array.from_buffer(memoryview(a)).dtype, dtype)
                 self.assertEqual(zigo.Array([], dtype).sum(), 0)
+
+    def test_float16(self):
+        a = zigo.Array([1.0001, 65504, 2**-24, -0.0], "float16")
+        self.assertEqual(a.tolist(), [1.0, 65504.0, 2**-24, 0.0])
+        self.assertEqual(math.copysign(1, a[-1]), -1.0)
+        self.assertEqual(a.nbytes, 8)
+        self.assertEqual(a[::2].strides, (4,))
+        self.assertEqual((a + 0.5).dtype, "float16")
+        self.assertEqual((a + 1j).dtype, "complex64")
+        self.assertEqual(a.astype("float32").tolist(), a.tolist())
+        self.assertEqual(zigo.Array([65504, 65504], "float16").sum(), 131008.0)
+        self.assertTrue(math.isinf(zigo.Array([1e6], "float16")[0]))
+
+    def test_complex_math(self):
+        A = zigo.Array
+        self.assertEqual(A([1, 2.0, 3j]).dtype, "complex128")
+        self.assertEqual(A([1], dtype=complex).dtype, "complex128")
+        for dtype in ["complex64", "complex128"]:
+            a = A([1+2j, 2-3j, 3], dtype)
+            self.assertIsInstance(a[0], complex)
+            self.assertEqual(a.conj().tolist(), [1-2j, 2+3j, 3])
+            self.assertEqual(a.conjugate().tolist(), a.conj().tolist())
+            self.assertEqual((a * a.conj()).tolist(), [5, 13, 9])
+            self.assertEqual((a + 0.5).dtype, dtype)
+            self.assertEqual((a / 1j).tolist(), [2-1j, -3-2j, -3j])
+            self.assertEqual((2j - a).tolist(), [-1, -2+5j, -3+2j])
+            self.assertAlmostEqual((1 / a)[1], 1 / (2-3j), places=6)
+            self.assertEqual(a[::-1].sum(), 6-1j)
+            self.assertEqual(a.sum_squares(), 1-8j)
+            self.assertEqual(zigo.sum_squares(a), 1-8j)
+            self.assertEqual(a.mean(), (6-1j)/3)
+            b = A([1-3j, 1+2j, 1-5j], dtype)
+            self.assertEqual((b.min(), b.max()), (1-5j, 1+2j))
+            with self.assertRaises(TypeError):
+                a // 2
+            with self.assertRaises(ZeroDivisionError):
+                a / 0j
+            with self.assertWarns(RuntimeWarning):
+                self.assertEqual(a.astype("float32").tolist(), [1, 2, 3])
+            self.assertEqual(A([0j, 1j], dtype).astype(bool).tolist(), [False, True])
+
+    def test_component_views(self):
+        for dtype, component in [("complex64", "float32"), ("complex128", "float64")]:
+            a = zigo.Array([1+2j, 3+4j, 5+6j], dtype)
+            v = a[::-1].imag
+            self.assertIs(v.base, a)
+            self.assertEqual(v.dtype, component)
+            self.assertEqual(v.offset, a.itemsize * 2 + v.itemsize)
+            self.assertEqual(v.strides, (-a.itemsize,))
+            self.assertEqual(a.real.tolist(), [1, 3, 5])
+            del a
+            self.assertEqual(v.tolist(), [6, 4, 2])
+            self.assertEqual(v.sum(), 12)
+            self.assertEqual(v.copy().tolist(), v.tolist())
+            self.assertEqual(zigo.Array([], dtype).imag.tolist(), [])
 
     def test_scalar_and_promotion(self):
         a = zigo.Array([1, 2], "int16")
@@ -370,6 +425,31 @@ class BorrowTests(unittest.TestCase):
 
 @unittest.skipIf(np is None, "install zigo[numpy] for NumPy interoperability tests")
 class NumPyTests(unittest.TestCase):
+    def test_numpy_components(self):
+        for dtype in [np.complex64, np.complex128]:
+            source = np.array([1+2j, -3+4j, 5-6j], dtype=dtype)
+            a = zigo.Array.from_buffer(source)
+            v = np.asarray(a[::-1].imag, copy=False)
+            self.assertTrue(np.shares_memory(source, v))
+            self.assertTrue(np.shares_memory(source, np.asarray(a.real, copy=False)))
+            self.assertFalse(v.flags.writeable)
+            source[2] = 1-7j
+            self.assertEqual(v[0], -7)
+            np.testing.assert_allclose(np.asarray(a / (2+4j)), source / (2+4j))
+            np.testing.assert_allclose(np.asarray((3+2j) / a), (3+2j) / source)
+            self.assertEqual(a.sum_squares(), np.sum(source**2))
+
+    def test_unaligned_complex_and_half_buffers(self):
+        for dtype in [np.float16, np.complex64, np.complex128]:
+            raw = bytearray(1 + 4 * np.dtype(dtype).itemsize)
+            source = np.frombuffer(raw, dtype=dtype, offset=1)
+            source[:] = [0.5, -2, 1, 5]
+            if dtype != np.float16:
+                source.imag[:] = [4, -6, 7, 3]
+            a = zigo.Array.from_buffer(source)
+            self.assertTrue(np.shares_memory(np.asarray(a, copy=False), source))
+            self.assertEqual(a[::-1].tolist(), source[::-1].tolist())
+
     def test_dtype_roundtrips(self):
         for dtype in DTYPES:
             with self.subTest(dtype=dtype):
@@ -395,6 +475,10 @@ class NumPyTests(unittest.TestCase):
                 x, y = zigo.Array(a), zigo.Array(b)
                 for op in [operator.add, operator.sub, operator.mul, operator.floordiv, operator.truediv]:
                     if left == right == "bool" and op is operator.sub:
+                        continue
+                    if op is operator.floordiv and (left.startswith("complex") or right.startswith("complex")):
+                        with self.assertRaises(TypeError):
+                            op(x, y)
                         continue
                     with self.subTest(left=left, right=right, op=op):
                         expected = op(a, b)
@@ -458,7 +542,7 @@ class NumPyTests(unittest.TestCase):
         self.assertTrue(np.shares_memory(source, np.asarray(a, copy=False)))
 
     def test_incompatible(self):
-        for dtype in [np.float16, np.complex64, np.dtype("i8").newbyteorder("S")]:
+        for dtype in [np.dtype("i8").newbyteorder("S"), np.dtype("c8").newbyteorder("S")]:
             with self.subTest(dtype=dtype), self.assertRaises(TypeError):
                 zigo.Array.from_buffer(np.arange(4, dtype=dtype))
         with self.assertRaises(TypeError):
