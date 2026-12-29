@@ -1,4 +1,4 @@
-//! Exactly one root Array owns each Storage. Derived arrays keep that root
+//! Exactly one root Tensor owns each Storage. Derived tensors keep that root
 //! alive through a Python reference, so GC sees each exporter edge just once.
 const std = @import("std");
 const py = @import("python.zig");

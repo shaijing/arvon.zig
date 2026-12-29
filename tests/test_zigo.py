@@ -19,7 +19,10 @@ except ModuleNotFoundError as exc:
 class ExtensionTests(unittest.TestCase):
     def test_native(self):
         self.assertIsInstance(zigo._native.__loader__, ExtensionFileLoader)
-        self.assertIs(zigo.Array, zigo._native.Array)
+        self.assertIs(zigo.Tensor, zigo._native.Tensor)
+        self.assertEqual(zigo.Tensor.__name__, "Tensor")
+        self.assertEqual(zigo.Tensor.__module__, "zigo")
+        self.assertEqual(repr(zigo.Tensor([1, 2])[::-1]), "zigo.Tensor([2, 1])")
         self.assertIs(zigo.sum_i64, zigo._native.sum_i64)
         self.assertIs(zigo.sum_squares, zigo._native.sum_squares)
 
@@ -66,30 +69,30 @@ DTYPES = {
 
 class DTypeTests(unittest.TestCase):
     def test_inference_and_cast(self):
-        A = zigo.Array
+        Tensor = zigo.Tensor
         for values, dtype in [
             ([], "int64"), ([True, False], "bool"), ([True, 1], "int64"),
             ([1, 0.25], "float64"), (iter([1.5, 2]), "float64"),
             (array("f", [0.5]), "float32"),
         ]:
-            self.assertEqual(A(values).dtype, dtype)
-        a = A([1.5, -2.9, 3], dtype="float32")
+            self.assertEqual(Tensor(values).dtype, dtype)
+        a = Tensor([1.5, -2.9, 3], dtype="float32")
         self.assertEqual(a[::-1].astype(int).tolist(), [3, -2, 1])
-        self.assertEqual(A(a, dtype=bool).tolist(), [True] * 3)
+        self.assertEqual(Tensor(a, dtype=bool).tolist(), [True] * 3)
         self.assertEqual(a.astype(float).dtype, "float64")
-        self.assertEqual(A(dtype="uint16").dtype, "uint16")
+        self.assertEqual(Tensor(dtype="uint16").dtype, "uint16")
         for bad in ["bad", "complex32", object()]:
             with self.assertRaises(TypeError):
-                A([1], dtype=bad)
+                Tensor([1], dtype=bad)
         with self.assertRaises(TypeError):
-            A([1], "int8", dtype="uint16")
+            Tensor([1], "int8", dtype="uint16")
 
     def test_layout(self):
         import struct
         for dtype, fmt in DTYPES.items():
             with self.subTest(dtype=dtype):
                 width = struct.calcsize(fmt.replace("Z", "2"))
-                a = zigo.Array([0, 1, 0, 1], dtype)
+                a = zigo.Tensor([0, 1, 0, 1], dtype)
                 self.assertEqual(a.dtype, dtype)
                 self.assertEqual((a.itemsize, a.nbytes), (width, 4 * width))
                 self.assertEqual(memoryview(a).format, fmt)
@@ -102,11 +105,11 @@ class DTypeTests(unittest.TestCase):
                 self.assertEqual(b.mean(), 1.0)
                 self.assertEqual((a.min(), a.max()), (0, 1))
                 self.assertEqual(zigo.sum_squares(a), 2)
-                self.assertEqual(zigo.Array.from_buffer(memoryview(a)).dtype, dtype)
-                self.assertEqual(zigo.Array([], dtype).sum(), 0)
+                self.assertEqual(zigo.Tensor.from_buffer(memoryview(a)).dtype, dtype)
+                self.assertEqual(zigo.Tensor([], dtype).sum(), 0)
 
     def test_float16(self):
-        a = zigo.Array([1.0001, 65504, 2**-24, -0.0], "float16")
+        a = zigo.Tensor([1.0001, 65504, 2**-24, -0.0], "float16")
         self.assertEqual(a.tolist(), [1.0, 65504.0, 2**-24, 0.0])
         self.assertEqual(math.copysign(1, a[-1]), -1.0)
         self.assertEqual(a.nbytes, 8)
@@ -114,15 +117,15 @@ class DTypeTests(unittest.TestCase):
         self.assertEqual((a + 0.5).dtype, "float16")
         self.assertEqual((a + 1j).dtype, "complex64")
         self.assertEqual(a.astype("float32").tolist(), a.tolist())
-        self.assertEqual(zigo.Array([65504, 65504], "float16").sum(), 131008.0)
-        self.assertTrue(math.isinf(zigo.Array([1e6], "float16")[0]))
+        self.assertEqual(zigo.Tensor([65504, 65504], "float16").sum(), 131008.0)
+        self.assertTrue(math.isinf(zigo.Tensor([1e6], "float16")[0]))
 
     def test_complex_math(self):
-        A = zigo.Array
-        self.assertEqual(A([1, 2.0, 3j]).dtype, "complex128")
-        self.assertEqual(A([1], dtype=complex).dtype, "complex128")
+        Tensor = zigo.Tensor
+        self.assertEqual(Tensor([1, 2.0, 3j]).dtype, "complex128")
+        self.assertEqual(Tensor([1], dtype=complex).dtype, "complex128")
         for dtype in ["complex64", "complex128"]:
-            a = A([1+2j, 2-3j, 3], dtype)
+            a = Tensor([1+2j, 2-3j, 3], dtype)
             self.assertIsInstance(a[0], complex)
             self.assertEqual(a.conj().tolist(), [1-2j, 2+3j, 3])
             self.assertEqual(a.conjugate().tolist(), a.conj().tolist())
@@ -135,7 +138,7 @@ class DTypeTests(unittest.TestCase):
             self.assertEqual(a.sum_squares(), 1-8j)
             self.assertEqual(zigo.sum_squares(a), 1-8j)
             self.assertEqual(a.mean(), (6-1j)/3)
-            b = A([1-3j, 1+2j, 1-5j], dtype)
+            b = Tensor([1-3j, 1+2j, 1-5j], dtype)
             self.assertEqual((b.min(), b.max()), (1-5j, 1+2j))
             with self.assertRaises(TypeError):
                 a // 2
@@ -143,11 +146,11 @@ class DTypeTests(unittest.TestCase):
                 a / 0j
             with self.assertWarns(RuntimeWarning):
                 self.assertEqual(a.astype("float32").tolist(), [1, 2, 3])
-            self.assertEqual(A([0j, 1j], dtype).astype(bool).tolist(), [False, True])
+            self.assertEqual(Tensor([0j, 1j], dtype).astype(bool).tolist(), [False, True])
 
     def test_component_views(self):
         for dtype, component in [("complex64", "float32"), ("complex128", "float64")]:
-            a = zigo.Array([1+2j, 3+4j, 5+6j], dtype)
+            a = zigo.Tensor([1+2j, 3+4j, 5+6j], dtype)
             v = a[::-1].imag
             self.assertIs(v.base, a)
             self.assertEqual(v.dtype, component)
@@ -158,11 +161,11 @@ class DTypeTests(unittest.TestCase):
             self.assertEqual(v.tolist(), [6, 4, 2])
             self.assertEqual(v.sum(), 12)
             self.assertEqual(v.copy().tolist(), v.tolist())
-            self.assertEqual(zigo.Array([], dtype).imag.tolist(), [])
+            self.assertEqual(zigo.Tensor([], dtype).imag.tolist(), [])
 
     def test_scalar_and_promotion(self):
-        a = zigo.Array([1, 2], "int16")
-        b = zigo.Array([2, 3], "float32")
+        a = zigo.Tensor([1, 2], "int16")
+        b = zigo.Tensor([2, 3], "float32")
         self.assertEqual((a + b).dtype, "float32")
         self.assertEqual((a + 1).dtype, "int16")
         self.assertEqual((a * 1.25).dtype, "float64")
@@ -185,35 +188,35 @@ class DTypeTests(unittest.TestCase):
                 dtype = ("int" if signed else "uint") + str(bits)
                 lo = -(2**(bits-1)) if signed else 0
                 hi = 2**(bits-int(signed)) - 1
-                a = zigo.Array([lo, hi], dtype)
+                a = zigo.Tensor([lo, hi], dtype)
                 self.assertEqual(a.tolist(), [lo, hi])
                 for value in [lo - 1, hi + 1]:
                     with self.assertRaises(OverflowError):
-                        zigo.Array([value], dtype)
+                        zigo.Tensor([value], dtype)
                 with self.assertRaises(OverflowError):
                     a + 1
                 with self.assertRaises(OverflowError):
                     a - 1
-        self.assertEqual(zigo.Array([250, 250], "uint8").sum(), 500)
+        self.assertEqual(zigo.Tensor([250, 250], "uint8").sum(), 500)
         with self.assertRaises(OverflowError):
-            zigo.Array([256]).astype("uint8")
+            zigo.Tensor([256]).astype("uint8")
         with self.assertRaises(OverflowError):
-            zigo.Array([2**64 - 1, 1], "uint64").sum()
+            zigo.Tensor([2**64 - 1, 1], "uint64").sum()
         with self.assertRaises(OverflowError):
-            zigo.Array([2**32], "uint64").sum_squares()
+            zigo.Tensor([2**32], "uint64").sum_squares()
 
     def test_float_values(self):
-        a = zigo.Array([0.5, 1.25], "float32")
+        a = zigo.Tensor([0.5, 1.25], "float32")
         self.assertIsInstance(a[0], float)
         self.assertEqual(a.sum_squares(), 1.8125)
         for value in [math.nan, math.inf, -math.inf]:
             with self.assertRaises(OverflowError):
-                zigo.Array([value]).astype("int32")
-        b = zigo.Array([2.0, math.nan])
+                zigo.Tensor([value]).astype("int32")
+        b = zigo.Tensor([2.0, math.nan])
         self.assertTrue(math.isnan(b.min()) and math.isnan(b.max()))
 
     def test_bool(self):
-        a = zigo.Array([True, False])
+        a = zigo.Tensor([True, False])
         self.assertIs(a[0], True)
         self.assertEqual((a + a[::-1]).tolist(), [True, True])
         self.assertEqual((a * a[::-1]).tolist(), [False, False])
@@ -224,20 +227,20 @@ class DTypeTests(unittest.TestCase):
 class BFloat16Tests(unittest.TestCase):
     def test_rounding_and_range(self):
         midpoint = 1 + 2**-8
-        a = zigo.Array([1, midpoint, midpoint + 2**-52, 1 + 3 * 2**-8, -0.0], "bf16")
+        a = zigo.Tensor([1, midpoint, midpoint + 2**-52, 1 + 3 * 2**-8, -0.0], "bf16")
         self.assertEqual((a.dtype, a.itemsize, a.nbytes), ("bfloat16", 2, 10))
         self.assertEqual(a.bf16_bits().tolist(), [0x3f80, 0x3f80, 0x3f81, 0x3f82, 0x8000])
         self.assertEqual(a.tolist(), [1, 1, 1 + 2**-7, 1 + 2**-6, -0.0])
         self.assertEqual(math.copysign(1, a[-1]), -1)
-        limits = zigo.Array([2**-134, 2**-133, 2**-126, 1e30, 1e39, -math.inf, math.nan], "bfloat16")
+        limits = zigo.Tensor([2**-134, 2**-133, 2**-126, 1e30, 1e39, -math.inf, math.nan], "bfloat16")
         self.assertEqual(limits.bf16_bits()[:3].tolist(), [0, 1, 128])
         self.assertTrue(math.isfinite(limits[3]))
         self.assertEqual(limits[4:6].tolist(), [math.inf, -math.inf])
         self.assertTrue(math.isnan(limits[6]))
-        self.assertEqual(zigo.Array([2**63 + 2**55 + 1], "bf16").bf16_bits()[0], 0x5f01)
+        self.assertEqual(zigo.Tensor([2**63 + 2**55 + 1], "bf16").bf16_bits()[0], 0x5f01)
 
     def test_ops_and_reductions(self):
-        a = zigo.Array([1.5, -2.0, 4.0], "bfloat16")
+        a = zigo.Tensor([1.5, -2.0, 4.0], "bfloat16")
         self.assertEqual((a + 0.5).dtype, "bfloat16")
         self.assertEqual((a - 1).tolist(), [0.5, -3.0, 3.0])
         self.assertEqual((a * a[::-1]).tolist(), [6, 4, 6])
@@ -247,20 +250,20 @@ class BFloat16Tests(unittest.TestCase):
         self.assertEqual(a.mean(), 3.5 / 3)
         self.assertEqual(a.sum_squares(), 22.25)
         self.assertEqual(zigo.sum_squares(a[::-1]), 22.25)
-        self.assertEqual(zigo.Array([256, 1, -256], "bf16").sum(), 1)
-        self.assertEqual(zigo.Array(dtype="bf16").sum(), 0.0)
-        self.assertTrue(math.isnan(zigo.Array([1, math.nan], "bf16").max()))
+        self.assertEqual(zigo.Tensor([256, 1, -256], "bf16").sum(), 1)
+        self.assertEqual(zigo.Tensor(dtype="bf16").sum(), 0.0)
+        self.assertTrue(math.isnan(zigo.Tensor([1, math.nan], "bf16").max()))
         with self.assertRaises(ZeroDivisionError):
             a / 0
 
     def test_cast_and_promotion(self):
-        a = zigo.Array([1.5, 2], "bf16")
+        a = zigo.Tensor([1.5, 2], "bf16")
         for dtype, result in [
             ("bool", "bfloat16"), ("int8", "bfloat16"), ("uint16", "float32"),
             ("int32", "float64"), ("float16", "float32"), ("float32", "float32"),
             ("float64", "float64"), ("complex64", "complex64"), ("complex128", "complex128"),
         ]:
-            other = zigo.Array([1, 1], dtype)
+            other = zigo.Tensor([1, 1], dtype)
             self.assertEqual((a + other).dtype, result)
             self.assertEqual((other + a).tolist(), [2.5, 3])
         self.assertEqual((a + 1j).dtype, "complex64")
@@ -268,11 +271,11 @@ class BFloat16Tests(unittest.TestCase):
         self.assertEqual(a.astype("float16").astype("bf16").tolist(), a.tolist())
         self.assertEqual(a.astype("float32").tolist(), a.tolist())
         with self.assertRaises(OverflowError):
-            zigo.Array([math.inf], "bf16").astype("int64")
+            zigo.Tensor([math.inf], "bf16").astype("int64")
 
     def test_raw_views(self):
         raw = array("H", [0x3f80, 0x7f81, 0x8000])
-        a = zigo.Array.from_bf16_bits(raw)
+        a = zigo.Tensor.from_bf16_bits(raw)
         self.assertEqual(a[0], 1)
         self.assertTrue(math.isnan(a[1]))
         self.assertEqual(a.copy().bf16_bits().tolist(), list(raw))
@@ -284,9 +287,9 @@ class BFloat16Tests(unittest.TestCase):
         with self.assertRaises(BufferError):
             memoryview(a)
         with self.assertRaises(TypeError):
-            zigo.Array.from_bf16_bits(array("h", [0]))
+            zigo.Tensor.from_bf16_bits(array("h", [0]))
         with self.assertRaises(TypeError):
-            zigo.Array([1]).bf16_bits()
+            zigo.Tensor([1]).bf16_bits()
         del a
         with self.assertRaises(BufferError):
             raw.append(0)
@@ -294,38 +297,38 @@ class BFloat16Tests(unittest.TestCase):
         raw.append(0)
 
 
-class ArrayTests(unittest.TestCase):
+class TensorTests(unittest.TestCase):
     def test_constructor(self):
         for data in [[1, 2], (1, 2), range(1, 3), iter([1, 2]), array("q", [1, 2]),
-                     memoryview(array("q", [1, 0, 2]))[::2], zigo.Array([1, 2])]:
-            a = zigo.Array(data)
+                     memoryview(array("q", [1, 0, 2]))[::2], zigo.Tensor([1, 2])]:
+            a = zigo.Tensor(data)
             self.assertEqual(a.tolist(), [1, 2])
             self.assertEqual(list(a), [1, 2])
             self.assertEqual(len(a), 2)
-            self.assertEqual(repr(a), "zigo.Array([1, 2])")
+            self.assertEqual(repr(a), "zigo.Tensor([1, 2])")
         for source in [[1, 2], array("q", [1, 2])]:
-            a = zigo.Array(source)
+            a = zigo.Tensor(source)
             source[0] = 100
             self.assertEqual(a[0], 1)
 
     def test_invalid_input(self):
         for value in [1, None, [object()], ["3"], iter([1, None])]:
             with self.assertRaises(TypeError):
-                zigo.Array(value)
+                zigo.Tensor(value)
         with self.assertRaises(OverflowError):
-            zigo.Array([2**63])
+            zigo.Tensor([2**63])
         with self.assertRaises(TypeError):
-            zigo.Array(data=[1])
+            zigo.Tensor(data=[1])
 
         def broken():
             yield 1
             raise RuntimeError("iterator failed")
 
         with self.assertRaisesRegex(RuntimeError, "iterator failed"):
-            zigo.Array(broken())
+            zigo.Tensor(broken())
 
     def test_indexing(self):
-        a = zigo.Array(range(6))
+        a = zigo.Tensor(range(6))
         self.assertEqual(a[-1], 5)
         self.assertEqual(a[::-2].tolist(), [5, 3, 1])
         self.assertEqual(a[1:-1].tolist(), [1, 2, 3, 4])
@@ -338,7 +341,7 @@ class ArrayTests(unittest.TestCase):
             a[0] = 0
 
     def test_buffer_lifetime(self):
-        view = memoryview(zigo.Array([-1, 0, 1]))
+        view = memoryview(zigo.Tensor([-1, 0, 1]))
         self.assertTrue(view.readonly)
         self.assertEqual(view.format, "q")
         self.assertEqual(view.shape, (3,))
@@ -350,7 +353,7 @@ class ArrayTests(unittest.TestCase):
             view[0] = 9
 
     def test_ops(self):
-        a, b = zigo.Array([3, -5]), zigo.Array([2, 2])
+        a, b = zigo.Tensor([3, -5]), zigo.Tensor([2, 2])
         self.assertEqual((a + b).tolist(), [5, -3])
         self.assertEqual((a - b).tolist(), [1, -7])
         self.assertEqual((a * b).tolist(), [6, -10])
@@ -361,27 +364,27 @@ class ArrayTests(unittest.TestCase):
         self.assertEqual(a.tolist(), [3, -5])
 
     def test_op_errors(self):
-        a = zigo.Array([1, 0])
+        a = zigo.Tensor([1, 0])
         with self.assertRaises(ValueError):
-            a + zigo.Array([1])
+            a + zigo.Tensor([1])
         with self.assertRaises(TypeError):
             a * object()
         with self.assertRaises(ZeroDivisionError):
             10 // a
         with self.assertRaises(OverflowError):
-            zigo.Array([2**63 - 1]) + 1
+            zigo.Tensor([2**63 - 1]) + 1
         with self.assertRaises(OverflowError):
-            zigo.Array([-2**63]) // -1
+            zigo.Tensor([-2**63]) // -1
 
     def test_stats(self):
-        a = zigo.Array([-4, 2, 5])
+        a = zigo.Tensor([-4, 2, 5])
         self.assertEqual((a.min(), a.max(), a.sum(), a.mean()), (-4, 5, 3, 1.0))
         self.assertEqual(a.sum_squares(), 45)
-        large = zigo.Array([2**62, 2**62])
+        large = zigo.Tensor([2**62, 2**62])
         self.assertEqual(large.mean(), float(2**62))
         with self.assertRaises(OverflowError):
             large.sum()
-        empty = zigo.Array()
+        empty = zigo.Tensor()
         self.assertEqual(empty.sum(), 0)
         self.assertEqual(memoryview(empty).tolist(), [])
         for method in [empty.min, empty.max, empty.mean]:
@@ -389,9 +392,9 @@ class ArrayTests(unittest.TestCase):
                 method()
 
 
-class ArrayViewTests(unittest.TestCase):
+class TensorViewTests(unittest.TestCase):
     def test_layout(self):
-        a = zigo.Array(range(10))
+        a = zigo.Tensor(range(10))
         b = a[1::2][::-1]
         self.assertIsNone(a.base)
         self.assertIs(b.base, a)
@@ -406,7 +409,7 @@ class ArrayViewTests(unittest.TestCase):
             b.offset = 0
 
     def test_strided_math(self):
-        a = zigo.Array(range(10))[::-2]
+        a = zigo.Tensor(range(10))[::-2]
         b = a[::-1]
         self.assertEqual((a + b).tolist(), [10] * 5)
         self.assertEqual((2 * a - 1).tolist(), [17, 13, 9, 5, 1])
@@ -415,14 +418,14 @@ class ArrayViewTests(unittest.TestCase):
         self.assertEqual((a.min(), a.max(), a.mean()), (1, 9, 5.0))
         self.assertEqual((zigo.sum_i64(a), zigo.sum_squares(a)), (25, 165))
         with self.assertRaises(OverflowError):
-            zigo.Array([2**63 - 1, 0, 1])[::2].sum()
+            zigo.Tensor([2**63 - 1, 0, 1])[::2].sum()
 
     def test_copy_and_pin(self):
         source = array("q", range(8))
-        a = zigo.Array.from_buffer(source)
+        a = zigo.Tensor.from_buffer(source)
         b = a[::-1][1::2]
         self.assertIs(a.base, source)
-        snapshots = [b.copy(), zigo.Array(b), b + 0]
+        snapshots = [b.copy(), zigo.Tensor(b), b + 0]
         del a
         source[6] = -6
         self.assertEqual(b[0], -6)
@@ -439,11 +442,11 @@ class ArrayViewTests(unittest.TestCase):
         source.append(1)
 
     def test_degenerate_views(self):
-        a = zigo.Array(range(6))
+        a = zigo.Tensor(range(6))
         for step in [2**100, -2**100]:
             b = a[::step][::-1]
             self.assertEqual(b.tolist(), list(range(6))[::step][::-1])
-        for b in [a[4:2], a[1:1:-1][::-1], zigo.Array()[::-1]]:
+        for b in [a[4:2], a[1:1:-1][::-1], zigo.Tensor()[::-1]]:
             self.assertEqual(memoryview(b).tolist(), [])
             self.assertEqual(b.sum(), 0)
             self.assertEqual(b.copy().tolist(), [])
@@ -454,7 +457,7 @@ class ArrayViewTests(unittest.TestCase):
 
         data = Owner("q", range(5))
         ref = weakref.ref(data)
-        data.view = zigo.Array.from_buffer(data)[::-1]
+        data.view = zigo.Tensor.from_buffer(data)[::-1]
         del data
         gc.collect()
         self.assertIsNone(ref())
@@ -463,7 +466,7 @@ class ArrayViewTests(unittest.TestCase):
 class InteropTests(unittest.TestCase):
     def test_view_reinterprets_bits(self):
         source = array("H", [0x3F80, 0x4000, 0x7FC1])
-        raw = zigo.Array.from_buffer(source)
+        raw = zigo.Tensor.from_buffer(source)
         a = raw[::-1].view(dtype="bf16")
         self.assertIs(a.base, raw)
         self.assertEqual(a.strides, (-2,))
@@ -476,7 +479,7 @@ class InteropTests(unittest.TestCase):
             a.view("uint8")
 
     def test_view_resize(self):
-        a = zigo.Array([1, 2, 3], "uint32")
+        a = zigo.Tensor([1, 2, 3], "uint32")
         b = a[1:].view("uint8")
         self.assertEqual((b.offset, b.strides, b.shape), (4, (1,), (8,)))
         self.assertEqual(b.view("uint32").tolist(), [2, 3])
@@ -486,10 +489,10 @@ class InteropTests(unittest.TestCase):
 
     def test_raw_range_and_pin(self):
         raw = bytearray(b"x" + array("H", [0x3F80, 0x4000]).tobytes() + b"y")
-        a = zigo.Array.from_buffer(raw, dtype="bf16", offset=1, count=2)
+        a = zigo.Tensor.from_buffer(raw, dtype="bf16", offset=1, count=2)
         self.assertEqual(a.tolist(), [1, 2])
         self.assertEqual(a.offset, 1)
-        self.assertEqual(zigo.Array.from_buffer(a, "uint16")[1], 0x4000)
+        self.assertEqual(zigo.Tensor.from_buffer(a, "uint16")[1], 0x4000)
         raw[1:3] = array("H", [0x4040]).tobytes()
         self.assertEqual(a[0], 3)
         with self.assertRaises(BufferError):
@@ -498,22 +501,22 @@ class InteropTests(unittest.TestCase):
         raw.append(0)
         for count, offset in [(-2, 0), (1, -1), (0, 8), (4, 0), (-1, 0)]:
             with self.assertRaises(ValueError):
-                zigo.Array.from_buffer(raw, "bf16", count=count, offset=offset)
+                zigo.Tensor.from_buffer(raw, "bf16", count=count, offset=offset)
         raw.append(0)
         with self.assertRaises(BufferError):
-            zigo.Array.from_buffer(memoryview(raw)[::2], "bf16")
+            zigo.Tensor.from_buffer(memoryview(raw)[::2], "bf16")
 
     def test_dlpack_capsule_ownership(self):
         raw = array("H", [0x7FC1, 0x4000])
-        a = zigo.Array.from_buffer(raw, "bf16")
+        a = zigo.Tensor.from_buffer(raw, "bf16")
         self.assertEqual(a.__dlpack_device__(), (1, 0))
         unused = a.__dlpack__(max_version=(1, 0), copy=False)
         del unused
-        snapshot = zigo.Array.from_dlpack(a.__dlpack__())
+        snapshot = zigo.Tensor.from_dlpack(a.__dlpack__())
         capsule = a.__dlpack__(max_version=(1, 0), copy=False)
-        b = zigo.Array.from_dlpack(capsule)[::-1]
+        b = zigo.Tensor.from_dlpack(capsule)[::-1]
         with self.assertRaises(BufferError):
-            zigo.Array.from_dlpack(capsule)
+            zigo.Tensor.from_dlpack(capsule)
         del a, capsule
         gc.collect()
         raw[1] = 0x4040
@@ -527,11 +530,11 @@ class InteropTests(unittest.TestCase):
     def test_dlpack_legacy_and_errors(self):
         class Legacy:
             def __dlpack__(self):
-                return zigo.Array([1, 2]).__dlpack__()
+                return zigo.Tensor([1, 2]).__dlpack__()
 
-        self.assertEqual(zigo.Array.from_dlpack(Legacy()).tolist(), [1, 2])
-        a = zigo.Array([])
-        self.assertEqual(zigo.Array.from_dlpack(a.__dlpack__()).tolist(), [])
+        self.assertEqual(zigo.Tensor.from_dlpack(Legacy()).tolist(), [1, 2])
+        a = zigo.Tensor([])
+        self.assertEqual(zigo.Tensor.from_dlpack(a.__dlpack__()).tolist(), [])
         for kwargs in [{"copy": False}, {"stream": 1}, {"dl_device": (2, 0)}]:
             with self.assertRaises(BufferError):
                 a.__dlpack__(**kwargs)
@@ -544,7 +547,7 @@ class InteropTests(unittest.TestCase):
         except ModuleNotFoundError:
             self.skipTest("install PyTorch for BF16 DLPack tests")
         t = torch.tensor([1, 2, 3], dtype=torch.bfloat16)
-        a = zigo.Array.from_dlpack(t[::2])
+        a = zigo.Tensor.from_dlpack(t[::2])
         t[0] = 4
         self.assertEqual(a.tolist(), [4, 3])
         out = torch.from_dlpack(a)
@@ -559,7 +562,7 @@ class InteropTests(unittest.TestCase):
 class BorrowTests(unittest.TestCase):
     def test_pin_until_last_view_released(self):
         data = array("q", [1, 2])
-        a = zigo.Array.from_buffer(data)
+        a = zigo.Tensor.from_buffer(data)
         data[0] = 10
         self.assertEqual(a.tolist(), [10, 2])
         view = memoryview(a)
@@ -575,19 +578,19 @@ class BorrowTests(unittest.TestCase):
 
         owner = Owner("q", [1])
         ref = weakref.ref(owner)
-        owner.view = zigo.Array.from_buffer(owner)
+        owner.view = zigo.Tensor.from_buffer(owner)
         del owner
         gc.collect()
         self.assertIsNone(ref())
 
     def test_no_implicit_copy(self):
         with self.assertRaises(TypeError):
-            zigo.Array.from_buffer([1, 2])
+            zigo.Tensor.from_buffer([1, 2])
         wrong = array("d", [1.0])
         with self.assertRaises(TypeError):
-            zigo.Array.from_buffer(memoryview(wrong).cast("B").cast("d", shape=[1, 1]))
+            zigo.Tensor.from_buffer(memoryview(wrong).cast("B").cast("d", shape=[1, 1]))
         wrong.append(2.0)
-        a = zigo.Array.from_buffer(array("q"))
+        a = zigo.Tensor.from_buffer(array("q"))
         self.assertEqual(a.tolist(), [])
         self.assertEqual(a.sum(), 0)
 
@@ -598,7 +601,7 @@ class NumPyTests(unittest.TestCase):
         for dtype in DTYPES:
             with self.subTest(dtype=dtype):
                 raw = np.arange(6).astype(dtype)
-                a = zigo.Array.from_dlpack(raw[::-2])
+                a = zigo.Tensor.from_dlpack(raw[::-2])
                 self.assertEqual(a.dtype, dtype)
                 b = np.from_dlpack(a, copy=False)
                 self.assertTrue(np.shares_memory(raw, b))
@@ -612,7 +615,7 @@ class NumPyTests(unittest.TestCase):
         raw = np.arange(6)
         raw.flags.writeable = False
         ref = weakref.ref(raw)
-        a = zigo.Array.from_dlpack(raw)
+        a = zigo.Tensor.from_dlpack(raw)
         del raw
         self.assertIsNotNone(ref())
         self.assertEqual(a.tolist(), list(range(6)))
@@ -620,12 +623,12 @@ class NumPyTests(unittest.TestCase):
         gc.collect()
         self.assertIsNone(ref())
         with self.assertRaises(BufferError):
-            zigo.Array.from_dlpack(np.zeros((2, 2)))
-        self.assertEqual(np.from_dlpack(zigo.Array([]), copy=False).size, 0)
+            zigo.Tensor.from_dlpack(np.zeros((2, 2)))
+        self.assertEqual(np.from_dlpack(zigo.Tensor([]), copy=False).size, 0)
 
     def test_bfloat16_raw_numpy(self):
         raw = np.array([0x3f80, 0x4000, 0x4040], dtype=np.uint16)
-        a = zigo.Array.from_bf16_bits(raw)
+        a = zigo.Tensor.from_bf16_bits(raw)
         view = np.asarray(a[::-1].bf16_bits(), copy=False)
         self.assertTrue(np.shares_memory(view, raw))
         self.assertFalse(view.flags.writeable)
@@ -634,12 +637,12 @@ class NumPyTests(unittest.TestCase):
         raw[2] = 0x4080
         self.assertEqual(a[-1], 4)
         self.assertEqual(view[0], 0x4080)
-        self.assertEqual(zigo.Array.from_buffer(raw).dtype, "uint16")
+        self.assertEqual(zigo.Tensor.from_buffer(raw).dtype, "uint16")
 
     def test_numpy_components(self):
         for dtype in [np.complex64, np.complex128]:
             source = np.array([1+2j, -3+4j, 5-6j], dtype=dtype)
-            a = zigo.Array.from_buffer(source)
+            a = zigo.Tensor.from_buffer(source)
             v = np.asarray(a[::-1].imag, copy=False)
             self.assertTrue(np.shares_memory(source, v))
             self.assertTrue(np.shares_memory(source, np.asarray(a.real, copy=False)))
@@ -657,7 +660,7 @@ class NumPyTests(unittest.TestCase):
             source[:] = [0.5, -2, 1, 5]
             if dtype != np.float16:
                 source.imag[:] = [4, -6, 7, 3]
-            a = zigo.Array.from_buffer(source)
+            a = zigo.Tensor.from_buffer(source)
             self.assertTrue(np.shares_memory(np.asarray(a, copy=False), source))
             self.assertEqual(a[::-1].tolist(), source[::-1].tolist())
 
@@ -665,14 +668,14 @@ class NumPyTests(unittest.TestCase):
         for dtype in DTYPES:
             with self.subTest(dtype=dtype):
                 source = np.arange(6).astype(dtype)
-                a = zigo.Array.from_buffer(source)
+                a = zigo.Tensor.from_buffer(source)
                 view = np.asarray(a[::-2], copy=False)
                 self.assertTrue(np.shares_memory(source, view))
                 self.assertEqual(view.dtype, source.dtype)
                 self.assertEqual(a.dtype, dtype)
-                self.assertEqual(zigo.Array(source[::-2]).dtype, dtype)
-                self.assertEqual(zigo.Array(source[::-2]).tolist(), source[::-2].tolist())
-                self.assertEqual(zigo.Array([1], dtype=source.dtype).dtype, dtype)
+                self.assertEqual(zigo.Tensor(source[::-2]).dtype, dtype)
+                self.assertEqual(zigo.Tensor(source[::-2]).tolist(), source[::-2].tolist())
+                self.assertEqual(zigo.Tensor([1], dtype=source.dtype).dtype, dtype)
                 self.assertEqual(a.astype(source.dtype.type).dtype, dtype)
                 source[-1] = 0
                 self.assertEqual(view[0], 0)
@@ -683,7 +686,7 @@ class NumPyTests(unittest.TestCase):
             for right in DTYPES:
                 a = np.array([1, 2, 3], dtype=left)
                 b = np.array([1, 1, 1], dtype=right)
-                x, y = zigo.Array(a), zigo.Array(b)
+                x, y = zigo.Tensor(a), zigo.Tensor(b)
                 for op in [operator.add, operator.sub, operator.mul, operator.floordiv, operator.truediv]:
                     if left == right == "bool" and op is operator.sub:
                         continue
@@ -699,8 +702,8 @@ class NumPyTests(unittest.TestCase):
 
     def test_roundtrip(self):
         source = np.arange(6, dtype=np.int64)[1:5]
-        borrowed = zigo.Array.from_buffer(source)
-        copied = zigo.Array(source)
+        borrowed = zigo.Tensor.from_buffer(source)
+        copied = zigo.Tensor(source)
         exported = np.asarray(borrowed, copy=False)
         self.assertTrue(np.shares_memory(source, exported))
         self.assertFalse(np.shares_memory(source, np.asarray(copied, copy=False)))
@@ -718,7 +721,7 @@ class NumPyTests(unittest.TestCase):
 
     def test_nested_zero_copy(self):
         source = np.arange(12, dtype=np.int64)
-        a = zigo.Array.from_buffer(source)
+        a = zigo.Tensor.from_buffer(source)
         b = a[2:11:2][::-1]
         result = np.asarray(b, copy=False)
         self.assertTrue(np.shares_memory(result, source))
@@ -734,7 +737,7 @@ class NumPyTests(unittest.TestCase):
         owner = np.arange(4, dtype=np.int64)
         owner.flags.writeable = False
         ref = weakref.ref(owner)
-        exported = np.asarray(zigo.Array.from_buffer(owner), copy=False)
+        exported = np.asarray(zigo.Tensor.from_buffer(owner), copy=False)
         del owner
         gc.collect()
         self.assertIsNotNone(ref())
@@ -744,10 +747,10 @@ class NumPyTests(unittest.TestCase):
         self.assertIsNone(ref())
 
     def test_empty_and_unaligned(self):
-        empty = zigo.Array.from_buffer(np.empty(0, dtype=np.int64))
+        empty = zigo.Tensor.from_buffer(np.empty(0, dtype=np.int64))
         self.assertEqual(np.asarray(empty, copy=False).shape, (0,))
         source = np.frombuffer(bytearray(17), offset=1, dtype=np.int64)
-        a = zigo.Array.from_buffer(source)
+        a = zigo.Tensor.from_buffer(source)
         source[:] = [3, -5]
         self.assertEqual(a.sum(), -2)
         self.assertTrue(np.shares_memory(source, np.asarray(a, copy=False)))
@@ -755,13 +758,13 @@ class NumPyTests(unittest.TestCase):
     def test_incompatible(self):
         for dtype in [np.dtype("i8").newbyteorder("S"), np.dtype("c8").newbyteorder("S")]:
             with self.subTest(dtype=dtype), self.assertRaises(TypeError):
-                zigo.Array.from_buffer(np.arange(4, dtype=dtype))
+                zigo.Tensor.from_buffer(np.arange(4, dtype=dtype))
         with self.assertRaises(TypeError):
-            zigo.Array.from_buffer(np.zeros((2, 3), dtype=np.int64))
+            zigo.Tensor.from_buffer(np.zeros((2, 3), dtype=np.int64))
         strided = np.arange(6, dtype=np.int64)[::2]
         with self.assertRaises(BufferError):
-            zigo.Array.from_buffer(strided)
-        self.assertEqual(zigo.Array(strided).tolist(), [0, 2, 4])
+            zigo.Tensor.from_buffer(strided)
+        self.assertEqual(zigo.Tensor(strided).tolist(), [0, 2, 4])
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ pub const isComplex = @import("complex.zig").isComplex;
 pub const BFloat16 = @import("dtype.zig").BFloat16;
 pub const DType = @import("dtype.zig").DType;
 pub const cast = @import("dtype.zig").cast;
-pub const ArrayView = @import("array_view.zig").ArrayView;
+pub const TensorView = @import("tensor_view.zig").TensorView;
 
 fn wideSum(values: []align(1) const i64) i128 {
     // Even a maximum-length slice of i64 values fits in an i128 accumulator.
@@ -14,7 +14,7 @@ fn wideSum(values: []align(1) const i64) i128 {
 }
 
 pub fn sum(values: []align(1) const i64) error{Overflow}!i64 {
-    return sumView(ArrayView.init(values));
+    return sumView(TensorView.init(values));
 }
 
 pub fn sumSquares(values: []align(1) const i64) error{Overflow}!i64 {
@@ -75,7 +75,7 @@ pub fn compute(comptime op: Op, a: i64, b: i64) !i64 {
 pub const Reduction = enum { sum, squares, min, max, mean };
 pub const Result = union(enum) { signed: i64, unsigned: u64, float: f64, boolean: bool, complex: Complex(f64) };
 
-fn reduceTyped(comptime d: DType, view: ArrayView, op: Reduction) error{Overflow}!Result {
+fn reduceTyped(comptime d: DType, view: TensorView, op: Reduction) error{Overflow}!Result {
     const T = d.Type();
     if (comptime d.isComplex()) {
         var total = Complex(f64){ .re = 0, .im = 0 };
@@ -148,17 +148,17 @@ fn reduceTyped(comptime d: DType, view: ArrayView, op: Reduction) error{Overflow
     return .{ .signed = try cast(i64, total) };
 }
 
-pub fn reduce(view: ArrayView, op: Reduction) error{Overflow}!Result {
+pub fn reduce(view: TensorView, op: Reduction) error{Overflow}!Result {
     return switch (view.dtype) {
         inline else => |d| reduceTyped(d, view, op),
     };
 }
 
 pub fn mean(values: []align(1) const i64) f64 {
-    return meanView(ArrayView.init(values));
+    return meanView(TensorView.init(values));
 }
 
-test "array arithmetic" {
+test "tensor arithmetic" {
     try std.testing.expectEqual(10, try compute(.add, 3, 7));
     try std.testing.expectError(error.Overflow, compute(.add, std.math.maxInt(i64), 1));
     try std.testing.expectEqual(-3, try compute(.floor_div, -5, 2));
@@ -167,18 +167,18 @@ test "array arithmetic" {
     try std.testing.expectEqual(1.5, mean(&.{ 1, 2 }));
 }
 
-fn wideSumView(view: ArrayView) i128 {
+fn wideSumView(view: TensorView) i128 {
     if (view.contiguous()) |values| return wideSum(values);
     var total: i128 = 0;
     for (0..view.len()) |i| total += view.at(i);
     return total;
 }
 
-pub fn sumView(view: ArrayView) error{Overflow}!i64 {
+pub fn sumView(view: TensorView) error{Overflow}!i64 {
     return std.math.cast(i64, wideSumView(view)) orelse error.Overflow;
 }
 
-pub fn squaresView(view: ArrayView) error{Overflow}!i64 {
+pub fn squaresView(view: TensorView) error{Overflow}!i64 {
     if (view.contiguous()) |values| return sumSquares(values);
     var total: i64 = 0;
     for (0..view.len()) |i| {
@@ -188,7 +188,7 @@ pub fn squaresView(view: ArrayView) error{Overflow}!i64 {
     return total;
 }
 
-pub fn meanView(view: ArrayView) f64 {
+pub fn meanView(view: TensorView) f64 {
     const total: f64 = @floatFromInt(wideSumView(view));
     return total / @as(f64, @floatFromInt(view.len()));
 }

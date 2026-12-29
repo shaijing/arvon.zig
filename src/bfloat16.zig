@@ -62,7 +62,7 @@ pub const BFloat16 = extern struct {
         return fromBits(sign | (exponent + rounded(fraction, 45)));
     }
 
-    /// All supported array integers fit in a u64 magnitude.
+    /// The magnitude of every supported integer fits in a u64.
     pub fn fromInt(value: anytype) BFloat16 {
         const magnitude: u64 = @intCast(@abs(value));
         if (magnitude <= 255) return fromF32(@floatFromInt(value));

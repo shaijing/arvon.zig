@@ -1,7 +1,7 @@
 # zigo
 
 使用 Zig 和 Python.h 编写的 CPython 原生扩展。普通 Python 解释器会自动加载
-`zigo._native`，包入口导出 `Array`、`sum_i64` 和 `sum_squares`。
+`zigo._native`，包入口导出 `Tensor`、`sum_i64` 和 `sum_squares`。
 
 ## 目录结构
 
@@ -21,7 +21,7 @@ Zig 单元测试与对应的 Zig 源码放在一起。`uv sync` 通过 setuptool
 
 ```sh
 uv sync
-.venv/bin/python -c 'import zigo; print(zigo.Array([40, 2]).sum())'
+.venv/bin/python -c 'import zigo; print(zigo.Tensor([40, 2]).sum())'
 zig build test
 ```
 
@@ -30,16 +30,16 @@ zig build test
 再启动新的 Python 进程。默认使用 `.venv/bin/python`，也可以用
 `zig build -Dpython=/path/to/python` 指定解释器。
 
-## Zig 原生数组
+## Zig 原生张量
 
-`zigo.Array` 是一维、定长、只读的数值数组。它接受列表、元组、
-`range`、生成器和其他数值可迭代对象。无参数构造得到空数组。
+`zigo.Tensor` 是一维、定长、只读的数值张量。它接受列表、元组、
+`range`、生成器和其他数值可迭代对象。无参数构造得到空张量。
 
 ```python
-from zigo import Array, sum_i64
+from zigo import Tensor, sum_i64
 
-a = Array([1, 2, 3])
-b = Array(range(3))
+a = Tensor([1, 2, 3])
+b = Tensor(range(3))
 assert (a + b).tolist() == [1, 3, 5]
 assert (10 - 2 * a).tolist() == [8, 6, 4]
 assert (a // 2).tolist() == [0, 1, 1]
@@ -51,21 +51,21 @@ view = memoryview(a)
 assert view.readonly and view.format == "q"
 ```
 
-`Array(data)` 复制输入，兼容的连续缓冲区可以直接整块复制。元素由
+`Tensor(data)` 复制输入，兼容的连续缓冲区可以直接整块复制。元素由
 独立的 `Storage` 管理。切片共享存储，读取时无需复制。
-反复计算时请复用同一个数组，避免每次都从列表重新构造。
+反复计算时请复用同一个张量，避免每次都从列表重新构造。
 
-- `+`、`-`、`*`、`/`、`//` 支持等长数组之间的逐元素运算和双向标量运算。
-  算术运算返回独立数组。`//` 向下取整，复数不支持此运算。`/` 返回浮点或复数数组。
-- 数组长度不等抛出 ValueError，整数越界抛出 OverflowError，除零抛出 ZeroDivisionError。
-- 空数组求和、平方和得到 0，求最小值、最大值或平均值抛出 ValueError。
+- `+`、`-`、`*`、`/`、`//` 支持等长张量之间的逐元素运算和双向标量运算。
+  算术运算返回独立张量。`//` 向下取整，复数不支持此运算。`/` 返回浮点或复数张量。
+- 张量长度不等抛出 ValueError，整数越界抛出 OverflowError，除零抛出 ZeroDivisionError。
+- 空张量求和、平方和得到 0，求最小值、最大值或平均值抛出 ValueError。
   `mean()` 返回 Python 浮点数或复数。
 
 ## 数据类型
 
-`Array(data, dtype=None)` 可以显式指定元素类型。省略 `dtype` 时，纯布尔序列推断为
+`Tensor(data, dtype=None)` 可以显式指定元素类型。省略 `dtype` 时，纯布尔序列推断为
 `bool`，普通整数序列和空序列默认用 `int64`，包含 Python 浮点数的序列用
-`float64`，包含 Python 复数的序列用 `complex128`。从已有 Array、NumPy 数组或标准库缓冲区构造时保留受支持的类型。
+`float64`，包含 Python 复数的序列用 `complex128`。从已有 Tensor、NumPy 数组或标准库缓冲区构造时保留受支持的类型。
 
 | 类型 | 可用名称 | 每个元素的字节数 |
 |---|---|---|
@@ -76,10 +76,10 @@ assert view.readonly and view.format == "q"
 | 复数 | `complex64`、`complex128` | 8、16 |
 
 ```python
-from zigo import Array
+from zigo import Tensor
 
-a = Array([1, 2, 3], dtype="int16")
-b = Array([0.5, 1.5, 2.5], dtype="float32")
+a = Tensor([1, 2, 3], dtype="int16")
+b = Tensor([0.5, 1.5, 2.5], dtype="float32")
 assert a.nbytes == 6 and b.nbytes == 12
 assert (a + b).dtype == "float32"
 assert (a + b).tolist() == [1.5, 3.5, 5.5]
@@ -93,10 +93,10 @@ NumPy 标量类型或原生字节序的 `np.dtype` 实例。`a.dtype` 返回规�
 `a.astype(dtype)` 始终创建独立副本。浮点到整数向零截断，越界、NaN 或无穷大
 转整数时抛出 OverflowError。缩小浮点精度时可能发生舍入。
 
-混合数组运算按类型提升。例如 `int16 + uint16` 得到 `int32`，
+混合张量运算按类型提升。例如 `int16 + uint16` 得到 `int32`，
 `float32 + int32` 和 `int64 + uint64` 得到 `float64`，后者可能损失整数精度。
-Python 整数标量通常保留数组类型，整数数组和 Python 浮点标量运算得到
-`float64`。布尔数组间的加法和乘法分别表示逻辑或和逻辑与，不支持布尔减法。
+Python 整数标量通常保留张量类型，整数张量和 Python 浮点标量运算得到
+`float64`。布尔张量间的加法和乘法分别表示逻辑或和逻辑与，不支持布尔减法。
 
 整数运算保留越界检查，不会自动回绕。整数求和和平方和的结果按有符号或
 无符号 64 位检查，布尔求和返回真值个数。浮点求和及平方和用 `float64` 累加。
@@ -109,9 +109,9 @@ Python 整数标量通常保留数组类型，整数数组和 Python 浮点标�
 float16。实现完全使用 Zig，无需 Rust、NumPy 或专用 CPU 指令。
 
 ```python
-from zigo import Array
+from zigo import Tensor
 
-a = Array([1.0, 1.5, -2.0], dtype="bf16")
+a = Tensor([1.0, 1.5, -2.0], dtype="bf16")
 assert a.nbytes == 6
 assert a.bf16_bits().tolist() == [0x3f80, 0x3fc0, 0xc000]
 assert (a * 2).tolist() == [2.0, 3.0, -4.0]
@@ -122,21 +122,21 @@ assert (a + a.astype("float16")).dtype == "float32"
 从 float32 和 float64 转换时直接按最近值舍入，恰好在中点时选择尾数最低位
 为偶数的结果。过大值变为带符号无穷，极小值可变为次正规数或带符号零。
 数值转换将信号 NaN 静默化。BF16 算术使用 float32 计算后舍入，求和、平方和
-及均值使用 float64 累加。与 8 位整数数组混算保留 BF16，与 float16、float32
-或 16 位整数数组混算提升为 float32，与 32/64 位整数或 float64 数组混算提升为 float64。
+及均值使用 float64 累加。与 8 位整数张量混算保留 BF16，与 float16、float32
+或 16 位整数张量混算提升为 float32，与 32/64 位整数或 float64 张量混算提升为 float64。
 
 Python 的标准缓冲区格式没有 BF16 编码，直接调用 `memoryview(a)` 会抛出
 BufferError。使用 `bf16_bits()` 可获得共享内存的只读 uint16 视图，保留所有
-原始位，包括 NaN 载荷。反向使用 `Array.from_bf16_bits(raw)`，可传入 uint16
-的 zigo 数组或一维连续、原生字节序的 uint16 缓冲区。这两个接口只改变解释方式。
+原始位，包括 NaN 载荷。反向使用 `Tensor.from_bf16_bits(raw)`，可传入 uint16
+的 zigo 张量或一维连续、原生字节序的 uint16 缓冲区。这两个接口只改变解释方式。
 需要按数值转换时使用 `astype()`。
 
 ```python
 from array import array
-from zigo import Array
+from zigo import Tensor
 
 raw = array("H", [0x3f80, 0x4000])
-a = Array.from_bf16_bits(raw)
+a = Tensor.from_bf16_bits(raw)
 assert a.tolist() == [1.0, 2.0]
 raw[0] = 0x4040
 assert a[0] == 3.0
@@ -148,21 +148,21 @@ assert memoryview(a.bf16_bits()).readonly
 
 ### 按位查看和借用原始字节
 
-`a.view(dtype)` 共享内存，`a.astype(dtype)` 按数值转换并分配新数组。
+`a.view(dtype)` 共享内存，`a.astype(dtype)` 按数值转换并分配新张量。
 元素宽度相同时，视图保留原有的偏移和步长，包括负步长。改变宽度要求数据
 连续，且总字节数能被新元素宽度整除。
 
-`Array.from_buffer(source, dtype=None, count=-1, offset=0)` 显式指定
+`Tensor.from_buffer(source, dtype=None, count=-1, offset=0)` 显式指定
 `dtype` 时，按本机字节序解释 C 连续的原始字节，忽略源类型和形状。
 `offset` 以字节为单位，`count` 以目标元素为单位，默认读取剩余的全部字节。
 省略 `dtype` 时从源缓冲区推断类型。
 
 ```python
 from array import array
-from zigo import Array
+from zigo import Tensor
 
 raw = array("H", [0, 0x3F80, 0x4000])
-a = Array.from_buffer(raw, dtype="bf16", offset=2, count=2)
+a = Tensor.from_buffer(raw, dtype="bf16", offset=2, count=2)
 assert a.tolist() == [1.0, 2.0]
 assert a.view("uint16").tolist() == [0x3F80, 0x4000]
 assert a.astype("uint16").tolist() == [1, 2]
@@ -172,16 +172,16 @@ assert a[0] == 3.0
 
 ### DLPack 与 PyTorch
 
-`Array.from_dlpack(source)` 接受一维 CPU 张量或只能消费一次的 DLPack
+`Tensor.from_dlpack(source)` 接受一维 CPU 张量或只能消费一次的 DLPack
 胶囊。zigo 直接借用张量的内存，保留步长，最后一个视图销毁时释放借用。
 支持 BF16，无需经过 NumPy 或转换为 float32。PyTorch 和 NumPy 都是可选的。
 
 ```python
 import torch
-from zigo import Array
+from zigo import Tensor
 
 t = torch.tensor([1, 2, 3], dtype=torch.bfloat16)
-a = Array.from_dlpack(t[::2])
+a = Tensor.from_dlpack(t[::2])
 t[0] = 4
 assert a.tolist() == [4.0, 3.0]
 out = torch.from_dlpack(a)
@@ -190,7 +190,7 @@ out[0] = 0
 assert a[0] == 4.0
 ```
 
-zigo 数组只读，DLPack 导出默认创建独立副本，避免可写的消费者修改源内存。
+zigo 张量只读，DLPack 导出默认创建独立副本，避免可写的消费者修改源内存。
 对遵守 DLPack 1.0 只读标记的消费者，可以显式请求零拷贝。
 例如 `np.from_dlpack(a.view("uint16"), copy=False)` 会共享 BF16 原始位。
 旧版胶囊无法表达只读，显式请求共享时会抛出 `BufferError`。
@@ -199,13 +199,13 @@ PyTorch 2.10 可通过共享地址写入数据，请使用默认导出方式。
 ### 半精度和复数
 
 ```python
-from zigo import Array
+from zigo import Tensor
 
-h = Array([1.5, 2.0], dtype="float16")
+h = Tensor([1.5, 2.0], dtype="float16")
 assert h.nbytes == 4
 assert (h + 1j).dtype == "complex64"
 
-z = Array([1+2j, 3-4j], dtype="complex64")
+z = Tensor([1+2j, 3-4j], dtype="complex64")
 assert z.real.tolist() == [1.0, 3.0]
 assert z.imag.tolist() == [2.0, -4.0]
 assert z.conj().tolist() == [1-2j, 3+4j]
@@ -215,8 +215,8 @@ assert (z * z.conj()).real.tolist() == [5.0, 25.0]
 
 `float16` 每个元素占 2 字节，四则运算使用 `float32` 计算后舍入到半精度。
 `complex64` 的实部和虚部各为 `float32`，`complex128` 的两个分量各为 `float64`。
-复数数组的 `.real`、`.imag` 是共享存储的只读视图。`.conj()` 和 `.conjugate()`
-返回独立数组。将复数数组用 `astype` 转为实数会丢弃虚部并发出 RuntimeWarning。
+复数张量的 `.real`、`.imag` 是共享存储的只读视图。`.conj()` 和 `.conjugate()`
+返回独立张量。将复数张量用 `astype` 转为实数会丢弃虚部并发出 RuntimeWarning。
 若只需要实部，可直接使用 `.real`。
 
 复数求和、平方和与均值使用 `complex128` 累加。`sum_squares()` 计算各元素
@@ -224,16 +224,16 @@ assert (z * z.conj()).real.tolist() == [5.0, 25.0]
 `min()` 和 `max()` 先比较实部，实部相同时比较虚部。支持 NumPy 零拷贝导入
 及导出，半精度和两种复数的缓冲区格式依次为 `e`、`Zf` 和 `Zd`。
 
-## 存储与视图
+## 存储与张量视图
 
-`Storage` 管理一块连续的字节存储，或持有外部缓冲区的借用凭据。
-`ArrayView` 记录元素类型、起始地址、形状、字节偏移和字节步长。每个数组有自己的视图，
-切片只创建新视图，并持有根数组的引用。多次切片仍直接引用同一个根数组。
+`Storage` 管理自有内存、借用的缓冲区或 DLPack 张量的生命周期。
+`TensorView` 记录元素类型、起始地址、形状、字节偏移和字节步长。每个张量有自己的视图，
+切片只创建新视图，并持有根张量的引用。多次切片仍直接引用同一个根张量。
 
 ```python
-from zigo import Array
+from zigo import Tensor
 
-a = Array(range(10))
+a = Tensor(range(10))
 b = a[1::2][::-1]
 assert b.tolist() == [9, 7, 5, 3, 1]
 assert b.base is a
@@ -246,12 +246,12 @@ c = b.copy()
 assert c.base is None and c.strides == (8,)
 ```
 
-`base` 对自有根数组为 `None`，对借用的根数组为缓冲区导出对象，对切片为根数组。
-`offset` 相对于根数组的首元素。第 i 个元素的字节位置为
+切片和 `view(dtype)` 的 `base` 指向根张量。通过缓冲区借用的根张量，其 `base` 指向缓冲区导出对象。自有内存和外部 DLPack 导入的根张量的 `base` 为 `None`。
+`offset` 相对于底层存储的起始地址。第 i 个元素的字节位置为
 `offset + i * strides[0]`。当前 `ndim` 为 1，`itemsize` 由 `dtype` 决定。上述属性只读。
 
 切片会保留整块底层内存。若只想长期保留一个小片段，使用 `a[start:stop].copy()`
-创建独立连续数组。只要仍有视图引用借用的存储，源数据的修改就能被视图看到。
+创建独立连续张量。只要仍有视图引用借用的存储，源数据的修改就能被视图看到。
 
 ## NumPy 零拷贝互操作
 
@@ -261,11 +261,11 @@ NumPy 是可选依赖。开发时运行 `uv sync --extra numpy`，从源码安�
 
 ```python
 import numpy as np
-from zigo import Array, sum_i64
+from zigo import Tensor, sum_i64
 
 source = np.arange(5, dtype=np.int64)
-a = Array.from_buffer(source)       # 借用原内存
-snapshot = Array(source)            # 独立副本
+a = Tensor.from_buffer(source)       # 借用原内存
+snapshot = Tensor(source)            # 独立副本
 view = np.asarray(a, copy=False)    # 导出只读 NumPy 视图
 assert np.shares_memory(source, view)
 assert np.shares_memory(source, np.asarray(a[::-2], copy=False))
@@ -277,14 +277,14 @@ assert snapshot[0] == 0
 assert a.sum() == sum_i64(source) == 20
 ```
 
-未指定 `dtype` 时，`Array.from_buffer()` 对外部输入只接受一维、C 连续、原生字节序且类型受支持的缓冲区，
+未指定 `dtype` 时，`Tensor.from_buffer()` 对外部输入只接受一维、C 连续、原生字节序且类型受支持的缓冲区，
 也支持标准库的 `array("q")` 和兼容的 `memoryview`。类型、维度或字节序不符
 会抛出 TypeError，非连续输入会抛出 BufferError。需要转换时可先显式调用
 `np.ascontiguousarray(data)`，这一步可能复制数据。
 
-借用期间，数组会持有源缓冲区，删除源变量不会使视图失效。源数组仍可修改，
+借用期间，张量会持有源缓冲区，删除源变量不会使视图失效。源数组仍可修改，
 读取时请避免并发写入，不要用 `resize(refcheck=False)` 强制重新分配源内存。
-对具有标准缓冲区格式的类型，`np.asarray(a, copy=False)` 同样适用于拥有独立内存的 `Array`。带步长的切片也可零拷贝导出给支持步长的消费者。
+对具有标准缓冲区格式的类型，`np.asarray(a, copy=False)` 同样适用于拥有独立内存的 `Tensor`。带步长的切片也可零拷贝导出给支持步长的消费者。
 
 运行包含 NumPy 的测试可用 `uv run --extra numpy python tests/test_zigo.py`。
 
@@ -299,9 +299,9 @@ assert zigo.sum_i64(values) == 1
 assert zigo.sum_squares(values) == 25
 ```
 
-`sum_i64` 仅接受 `int64`。`sum_squares` 和数组方法 `a.sum()`、`a.sum_squares()`
-支持所有已列出的类型。两个模块函数都接受带步长的 `zigo.Array` 视图，
-外部缓冲区需为一维、连续、原生字节序。空数组的求和与平方和为 0。
+`sum_i64` 仅接受 `int64`。`sum_squares` 和张量方法 `a.sum()`、`a.sum_squares()`
+支持所有已列出的类型。两个模块函数都接受带步长的 `zigo.Tensor` 视图，
+外部缓冲区需为一维、连续、原生字节序。空张量的求和与平方和为 0。
 
 ```sh
 uv sync --reinstall-package zigo
@@ -309,9 +309,9 @@ uv run python benchmarks/bench_batch.py
 uv run python benchmarks/bench_batch.py --sizes 8 1024 1000000 -r 3
 ```
 
-前两组测试复用同一个数组，分别测求和与平方和。第三组从列表开始，分别计入
-`array("q", data)` 和 `zigo.Array(data)` 的转换时间。第四组复用已构造的
-`zigo.Array`，比较模块函数和直接调用数组方法的耗时。如果手上只有 Python 列表，
+前两组测试复用同一个标准库数组，分别测求和与平方和。第三组从列表开始，分别计入
+`array("q", data)` 和 `zigo.Tensor(data)` 的转换时间。第四组复用已构造的
+`zigo.Tensor`，比较模块函数和直接调用张量方法的耗时。如果手上只有 Python 列表，
 只需求和一次，直接使用内置 `sum(data)` 通常更快。
 
 每组先校验结果并预热，再轮换执行顺序，默认取 9 轮耗时中位数。
@@ -340,6 +340,7 @@ uv build
 - `src/dtype.zig` 定义类型、格式、类型提升及数值转换规则。
 - `src/scalar.zig` 处理 Python 标量与 Zig 数值之间的转换。
 - `src/storage.zig` 管理自有内存和借用缓冲区的生命周期。
-- `src/array_view.zig` 负责一维布局、切片组合和元素寻址。
-- `src/array.zig` 定义原生数组类型、序列接口、运算符和只读缓冲区。
+- `src/dlpack.zig` 处理 CPU 张量与 DLPack 胶囊之间的导入和导出。
+- `src/tensor_view.zig` 负责一维布局、切片组合和元素寻址。
+- `src/tensor.zig` 定义原生张量类型、序列接口、运算符和只读缓冲区。
 - `src/root.zig` 实现数值运算和统计计算。

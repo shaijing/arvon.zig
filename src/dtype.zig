@@ -1,4 +1,4 @@
-//! Native-endian scalar types shared by array storage and the buffer protocol.
+//! Native-endian scalar types shared by tensor storage and the buffer protocol.
 const std = @import("std");
 
 pub const BFloat16 = @import("bfloat16.zig").BFloat16;

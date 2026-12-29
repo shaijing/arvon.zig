@@ -1,7 +1,7 @@
 //! Non-owning one-dimensional layout. Offset and strides are bytes,
 //! relative to the start of the original storage, including for nested slices.
 const std = @import("std");
-pub const ArrayView = extern struct {
+pub const TensorView = extern struct {
     const DType = @import("dtype.zig").DType;
 
     data: [*]const u8,
@@ -10,11 +10,11 @@ pub const ArrayView = extern struct {
     strides: [1]isize,
     offset: isize,
 
-    pub fn init(values: []align(1) const i64) ArrayView {
+    pub fn init(values: []align(1) const i64) TensorView {
         return fromBytes(std.mem.sliceAsBytes(values), .int64);
     }
 
-    pub fn fromBytes(bytes: []const u8, dtype: DType) ArrayView {
+    pub fn fromBytes(bytes: []const u8, dtype: DType) TensorView {
         const width = dtype.width();
         return .{
             .data = bytes.ptr,
@@ -25,19 +25,19 @@ pub const ArrayView = extern struct {
         };
     }
 
-    pub fn len(self: ArrayView) usize {
+    pub fn len(self: TensorView) usize {
         return @intCast(self.shape[0]);
     }
 
-    pub fn nbytes(self: ArrayView) usize {
+    pub fn nbytes(self: TensorView) usize {
         return self.len() * self.dtype.width();
     }
 
-    pub fn isContiguous(self: ArrayView) bool {
+    pub fn isContiguous(self: TensorView) bool {
         return self.shape[0] <= 1 or self.strides[0] == self.dtype.width();
     }
 
-    pub fn reinterpret(self: ArrayView, dtype: DType) ?ArrayView {
+    pub fn reinterpret(self: TensorView, dtype: DType) ?TensorView {
         var result = self;
         result.dtype = dtype;
         const width = dtype.width();
@@ -49,36 +49,36 @@ pub const ArrayView = extern struct {
         return result;
     }
 
-    pub fn first(self: ArrayView) [*]const u8 {
+    pub fn first(self: TensorView) [*]const u8 {
         return self.data + @as(usize, @intCast(self.offset));
     }
 
-    pub fn bytesAt(self: ArrayView, i: usize) [*]const u8 {
+    pub fn bytesAt(self: TensorView, i: usize) [*]const u8 {
         std.debug.assert(i < self.len());
         const pos = self.offset + @as(isize, @intCast(i)) * self.strides[0];
         return self.data + @as(usize, @intCast(pos));
     }
 
-    pub fn read(self: ArrayView, comptime T: type, i: usize) T {
+    pub fn read(self: TensorView, comptime T: type, i: usize) T {
         std.debug.assert(@sizeOf(T) == self.dtype.width());
         const ptr = self.bytesAt(i);
         if (T == bool) return ptr[0] != 0;
         return @as(*align(1) const T, @ptrCast(ptr)).*;
     }
 
-    pub fn readAs(self: ArrayView, comptime T: type, i: usize) error{Overflow}!T {
+    pub fn readAs(self: TensorView, comptime T: type, i: usize) error{Overflow}!T {
         return switch (self.dtype) {
             inline else => |d| @import("dtype.zig").cast(T, self.read(d.Type(), i)),
         };
     }
 
-    pub fn contiguous(self: ArrayView) ?[]align(1) const i64 {
+    pub fn contiguous(self: TensorView) ?[]align(1) const i64 {
         if (self.dtype != .int64 or !self.isContiguous()) return null;
         const ptr: [*]align(1) const i64 = @ptrCast(self.first());
         return ptr[0..self.len()];
     }
 
-    pub fn at(self: ArrayView, i: usize) i64 {
+    pub fn at(self: TensorView, i: usize) i64 {
         std.debug.assert(self.dtype == .int64);
         return self.read(i64, i);
     }
@@ -86,7 +86,7 @@ pub const ArrayView = extern struct {
     /// start, count and step have already been normalized by PySlice_AdjustIndices.
     /// A singleton can have a step larger than the representable byte
     /// stride. Its only element is at the offset regardless of stride.
-    pub fn slice(self: ArrayView, start: isize, count: isize, step: isize) ArrayView {
+    pub fn slice(self: TensorView, start: isize, count: isize, step: isize) TensorView {
         var result = self;
         result.shape[0] = count;
         if (count != 0) result.offset += start * self.strides[0];
@@ -100,7 +100,7 @@ pub const ArrayView = extern struct {
 
 test "compose reversed and stepped views" {
     const data = [_]i64{ 0, 1, 2, 3, 4, 5 };
-    const reversed = ArrayView.init(&data).slice(5, 3, -2);
+    const reversed = TensorView.init(&data).slice(5, 3, -2);
     try std.testing.expectEqual(5, reversed.at(0));
     try std.testing.expectEqual(1, reversed.at(2));
     try std.testing.expect(reversed.contiguous() == null);

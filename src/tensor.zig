@@ -1,4 +1,4 @@
-//! Python Array ties an independent layout to its storage lifetime.
+//! Python Tensor ties an independent layout to its storage lifetime.
 const std = @import("std");
 const c = @import("py");
 const py = @import("python.zig");
@@ -10,17 +10,17 @@ const Object = py.Object;
 const Type = [*c]c.PyTypeObject;
 const Count = py.Count;
 const Storage = @import("storage.zig").Storage;
-const ArrayView = core.ArrayView;
+const TensorView = core.TensorView;
 
 const Header = extern struct {
     base: c.PyObject,
     storage: *Storage,
-    view: ArrayView,
+    view: TensorView,
     // Only a root owns storage. Views retain the root, never intermediate views.
     owner: Object,
 };
 
-fn wrap(t: Type, storage: *Storage, view: ArrayView) Object {
+fn wrap(t: Type, storage: *Storage, view: TensorView) Object {
     const obj = c.PyType_GenericAlloc(t, 0);
     if (obj == null) {
         storage.destroy();
@@ -36,7 +36,7 @@ fn wrap(t: Type, storage: *Storage, view: ArrayView) Object {
 fn allocate(t: Type, n: usize, dtype: DType) Object {
     if (n > std.math.maxInt(Count) / dtype.width()) return c.PyErr_NoMemory();
     const storage = Storage.allocate(n * dtype.width()) orelse return c.PyErr_NoMemory();
-    return wrap(t, storage, ArrayView.fromBytes(storage.owned, dtype));
+    return wrap(t, storage, TensorView.fromBytes(storage.owned, dtype));
 }
 
 fn header(obj: Object) *Header {
@@ -57,7 +57,7 @@ fn fromDLPack(cls: Object, source: Object) callconv(.c) Object {
 fn toDLPack(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
     const request = dlpack.Request.parse(args, kwargs) orelse return null;
     if (!request.copy) return request.pack(obj, header(obj).view);
-    const snapshot = copyArray(obj, null);
+    const snapshot = copyTensor(obj, null);
     if (snapshot == null) return null;
     defer py.decref(snapshot);
     return request.pack(snapshot, header(snapshot).view);
@@ -89,7 +89,7 @@ fn borrowBuffer(cls: Object, source: Object, raw: ?DType, count: Count, offset: 
         return py.fail(c.PyExc_ValueError, "buffer range does not fit a whole number of requested elements");
     }
     const size: usize = @intCast(if (count == -1) remaining else count * width);
-    var view = ArrayView.fromBytes(storage.borrowed.bytes()[0..size], dtype);
+    var view = TensorView.fromBytes(storage.borrowed.bytes()[0..size], dtype);
     view.offset = offset;
     return wrap(@ptrCast(cls), storage, view);
 }
@@ -108,7 +108,7 @@ fn viewAs(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
 }
 
 fn bf16Bits(obj: Object, _: Object) callconv(.c) Object {
-    if (header(obj).view.dtype != .bfloat16) return py.fail(c.PyExc_TypeError, "bf16_bits requires a bfloat16 Array");
+    if (header(obj).view.dtype != .bfloat16) return py.fail(c.PyExc_TypeError, "bf16_bits requires a bfloat16 Tensor");
     return reinterpret(obj, .uint16);
 }
 
@@ -145,7 +145,7 @@ fn output(obj: Object, comptime T: type) []align(1) T {
     return ptr[0..h.view.len()];
 }
 
-fn convert(t: Type, view: ArrayView, dtype: DType) Object {
+fn convert(t: Type, view: TensorView, dtype: DType) Object {
     if (view.dtype.isComplex() and !dtype.isComplex() and dtype != .boolean) {
         if (c.PyErr_WarnEx(c.PyExc_RuntimeWarning, "Casting complex values to real discards the imaginary part", 1) < 0) return null;
     }
@@ -172,7 +172,7 @@ fn convert(t: Type, view: ArrayView, dtype: DType) Object {
     return result;
 }
 
-fn copyArray(obj: Object, _: Object) callconv(.c) Object {
+fn copyTensor(obj: Object, _: Object) callconv(.c) Object {
     const view = header(obj).view;
     return convert(obj.*.ob_type, view, view.dtype);
 }
@@ -215,7 +215,7 @@ fn construct(t: Type, args: Object, kwargs: Object) callconv(.c) Object {
     const kw = if (kwargs == null) null else c.PyDict_GetItemString(kwargs, "dtype");
     if (count > 2 or (count == 2 and kw != null) or
         (kwargs != null and c.PyDict_Size(kwargs) != @as(Count, @intFromBool(kw != null))))
-        return py.fail(c.PyExc_TypeError, "expected Array(iterable, dtype=None)");
+        return py.fail(c.PyExc_TypeError, "expected Tensor(iterable, dtype=None)");
     const arg = if (count == 2) c.PyTuple_GetItem(args, 1) else kw;
     const requested: ?DType = if (arg == null or arg == &c._Py_NoneStruct) null else scalar.dtype(arg) orelse return null;
     if (count == 0) return allocate(t, 0, requested orelse .int64);
@@ -230,20 +230,20 @@ fn construct(t: Type, args: Object, kwargs: Object) callconv(.c) Object {
         defer buffer.release();
         const dtype = requested orelse buffer.dtype;
         if (c.PyBuffer_IsContiguous(&buffer.view, 'C') != 0)
-            return convert(t, ArrayView.fromBytes(buffer.bytes(), buffer.dtype), dtype);
+            return convert(t, TensorView.fromBytes(buffer.bytes(), buffer.dtype), dtype);
 
         // Pack external strides without converting through Python scalar objects.
         const n = @as(usize, @intCast(buffer.view.len)) / buffer.dtype.width();
-        const packed_array = allocate(t, n, buffer.dtype);
-        if (packed_array == null) return null;
-        const dest = header(packed_array).storage.owned;
+        const packed_tensor = allocate(t, n, buffer.dtype);
+        if (packed_tensor == null) return null;
+        const dest = header(packed_tensor).storage.owned;
         if (c.PyBuffer_ToContiguous(dest.ptr, &buffer.view, buffer.view.len, 'C') != 0) {
-            py.decref(packed_array);
+            py.decref(packed_tensor);
             return null;
         }
-        if (dtype == buffer.dtype) return packed_array;
-        defer py.decref(packed_array);
-        return convert(t, header(packed_array).view, dtype);
+        if (dtype == buffer.dtype) return packed_tensor;
+        defer py.decref(packed_tensor);
+        return convert(t, header(packed_tensor).view, dtype);
     }
 
     // Snapshot one-shot iterators for inference. Common sized inputs are read directly.
@@ -272,7 +272,7 @@ fn construct(t: Type, args: Object, kwargs: Object) callconv(.c) Object {
 }
 
 fn getItem(obj: Object, index: Count) callconv(.c) Object {
-    if (index < 0 or index >= length(obj)) return py.fail(c.PyExc_IndexError, "Array index out of range");
+    if (index < 0 or index >= length(obj)) return py.fail(c.PyExc_IndexError, "Tensor index out of range");
     const view = header(obj).view;
     return switch (view.dtype) {
         inline else => |d| scalar.box(view.read(d.Type(), @intCast(index))),
@@ -293,7 +293,7 @@ fn subscript(obj: Object, key: Object) callconv(.c) Object {
     return share(obj, header(obj).view.slice(start, n, step));
 }
 
-fn share(obj: Object, view: ArrayView) Object {
+fn share(obj: Object, view: TensorView) Object {
     const result = c.PyType_GenericAlloc(obj.*.ob_type, 0);
     if (result == null) return null;
     const src = header(obj);
@@ -307,12 +307,12 @@ fn share(obj: Object, view: ArrayView) Object {
 
 fn repr(obj: Object) callconv(.c) Object {
     const dtype = header(obj).view.dtype;
-    if (length(obj) > 16) return c.PyUnicode_FromFormat("zigo.Array(<%zd %s values>)", length(obj), dtype.name().ptr);
+    if (length(obj) > 16) return c.PyUnicode_FromFormat("zigo.Tensor(<%zd %s values>)", length(obj), dtype.name().ptr);
     const items = c.PySequence_List(obj);
     if (items == null) return null;
     defer py.decref(items);
-    if (dtype == .int64) return c.PyUnicode_FromFormat("zigo.Array(%R)", items);
-    return c.PyUnicode_FromFormat("zigo.Array(%R, dtype='%s')", items, dtype.name().ptr);
+    if (dtype == .int64) return c.PyUnicode_FromFormat("zigo.Tensor(%R)", items);
+    return c.PyUnicode_FromFormat("zigo.Tensor(%R, dtype='%s')", items, dtype.name().ptr);
 }
 
 fn getBuffer(obj: Object, view: [*c]c.Py_buffer, flags: c_int) callconv(.c) c_int {
@@ -335,17 +335,17 @@ fn getBuffer(obj: Object, view: [*c]c.Py_buffer, flags: c_int) callconv(.c) c_in
     return 0;
 }
 
-fn isArray(obj: Object) bool {
+fn isTensor(obj: Object) bool {
     // Detect reflected operations without caching a type across interpreters.
     return c.PyType_GetSlot(obj.*.ob_type, c.Py_tp_new) == @as(*const anyopaque, @ptrCast(&construct));
 }
 
-fn resultType(comptime op: core.Op, a: ?ArrayView, b: ?ArrayView, other: Object) ?DType {
+fn resultType(comptime op: core.Op, a: ?TensorView, b: ?TensorView, other: Object) ?DType {
     var dtype = (a orelse b.?).dtype;
     if (a != null and b != null) {
         dtype = dtype.promote(b.?.dtype);
     } else {
-        // Python scalars have weak precision: a float32 array stays float32.
+        // Python scalars have weak precision: a float32 tensor stays float32.
         const kind = scalar.infer(other) orelse return null;
         if (dtype == .boolean) dtype = kind;
         if (kind.isComplex() and !dtype.isComplex()) {
@@ -358,15 +358,15 @@ fn resultType(comptime op: core.Op, a: ?ArrayView, b: ?ArrayView, other: Object)
     return dtype;
 }
 
-fn calculate(comptime T: type, op: core.Op, result: Object, a: ?ArrayView, b: ?ArrayView, other: Object) bool {
+fn calculate(comptime T: type, op: core.Op, result: Object, a: ?TensorView, b: ?TensorView, other: Object) bool {
     const value: T = if (a == null or b == null) scalar.unbox(T, other) orelse return false else undefined;
     for (output(result, T), 0..) |*dest, i| {
-        // Promotion guarantees that each array operand fits the result type.
+        // Promotion guarantees that each tensor operand fits the result type.
         const x = if (a) |v| v.readAs(T, i) catch unreachable else value;
         const y = if (b) |v| v.readAs(T, i) catch unreachable else value;
         dest.* = core.arithmetic(T, op, x, y) catch |err| {
             switch (err) {
-                error.Overflow => _ = py.overflow("Array result outside dtype range"),
+                error.Overflow => _ = py.overflow("Tensor result outside dtype range"),
                 error.DivisionByZero => _ = py.fail(c.PyExc_ZeroDivisionError, "division by zero"),
                 error.InvalidOperation => _ = py.fail(c.PyExc_TypeError, "unsupported operation for dtype"),
             }
@@ -379,18 +379,18 @@ fn calculate(comptime T: type, op: core.Op, result: Object, a: ?ArrayView, b: ?A
 fn binary(comptime op: core.Op) c.binaryfunc {
     return struct {
         fn apply(left: Object, right: Object) callconv(.c) Object {
-            const a = arrayView(left);
-            const b = arrayView(right);
+            const a = tensorView(left);
+            const b = tensorView(right);
             if (a == null and b == null) return py.notImplemented();
-            const array = if (a != null) left else right;
+            const tensor = if (a != null) left else right;
             const other = if (a != null) right else left;
-            const n = length(array);
+            const n = length(tensor);
             if (a != null and b != null and length(right) != n)
-                return py.fail(c.PyExc_ValueError, "Array lengths must match");
+                return py.fail(c.PyExc_ValueError, "Tensor lengths must match");
             const dtype = resultType(op, a, b, other) orelse return py.notImplemented();
             if (dtype.isComplex() and op == .floor_div) return py.fail(c.PyExc_TypeError, "complex floor division is not supported");
             if (dtype == .boolean and op == .sub) return py.fail(c.PyExc_TypeError, "boolean subtraction is not supported");
-            const result = allocate(array.*.ob_type, @intCast(n), dtype);
+            const result = allocate(tensor.*.ob_type, @intCast(n), dtype);
             if (result == null) return null;
             const ok = switch (dtype) {
                 inline else => |d| calculate(d.Type(), op, result, a, b, other),
@@ -402,13 +402,13 @@ fn binary(comptime op: core.Op) c.binaryfunc {
     }.apply;
 }
 
-pub fn arrayView(obj: Object) ?ArrayView {
-    return if (isArray(obj)) header(obj).view else null;
+pub fn tensorView(obj: Object) ?TensorView {
+    return if (isTensor(obj)) header(obj).view else null;
 }
 
-pub fn reduction(view: ArrayView, op: core.Reduction) Object {
+pub fn reduction(view: TensorView, op: core.Reduction) Object {
     if (view.len() == 0 and op != .sum and op != .squares)
-        return py.fail(c.PyExc_ValueError, "empty Array");
+        return py.fail(c.PyExc_ValueError, "empty Tensor");
     const result = core.reduce(view, op) catch return py.overflow("reduction exceeds accumulator range");
     return switch (result) {
         inline else => |v| scalar.box(v),
@@ -441,7 +441,7 @@ fn component(obj: Object, imaginary: bool) Object {
 
 fn conjugate(obj: Object, _: Object) callconv(.c) Object {
     const view = header(obj).view;
-    if (!view.dtype.isComplex()) return copyArray(obj, null);
+    if (!view.dtype.isComplex()) return copyTensor(obj, null);
     const result = allocate(obj.*.ob_type, view.len(), view.dtype);
     if (result == null) return null;
     switch (view.dtype) {
@@ -515,7 +515,7 @@ var methods = [_]c.PyMethodDef{
     py.unaryMethod("astype", astype, "Copy to the requested numeric dtype."),
     py.noArgs("conj", conjugate, "Return the elementwise complex conjugate."),
     py.noArgs("conjugate", conjugate, "Return the elementwise complex conjugate."),
-    py.noArgs("copy", copyArray, "Return an independent contiguous Array."),
+    py.noArgs("copy", copyTensor, "Return an independent contiguous Tensor."),
     py.noArgs("tolist", toList, "Copy the elements to a Python list."),
     .{},
 };
@@ -544,7 +544,7 @@ pub fn register(module: Object) bool {
         .{},
     };
     var spec = c.PyType_Spec{
-        .name = "zigo.Array",
+        .name = "zigo.Tensor",
         .basicsize = @sizeOf(Header),
 
         .flags = c.Py_TPFLAGS_DEFAULT | c.Py_TPFLAGS_IMMUTABLETYPE | c.Py_TPFLAGS_HAVE_GC,
@@ -553,5 +553,5 @@ pub fn register(module: Object) bool {
     const t = c.PyType_FromSpec(&spec);
     if (t == null) return false;
     defer py.decref(t);
-    return c.PyModule_AddObjectRef(module, "Array", t) == 0;
+    return c.PyModule_AddObjectRef(module, "Tensor", t) == 0;
 }

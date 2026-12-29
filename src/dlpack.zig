@@ -31,7 +31,7 @@ const DataType = extern struct {
     }
 };
 
-const Tensor = extern struct {
+const DLTensor = extern struct {
     data: ?*anyopaque,
     device: Device,
     ndim: i32,
@@ -41,7 +41,7 @@ const Tensor = extern struct {
     byte_offset: u64,
 };
 const Legacy = extern struct {
-    dl_tensor: Tensor,
+    dl_tensor: DLTensor,
     manager_ctx: ?*anyopaque,
     deleter: ?*const fn (*Legacy) callconv(.c) void,
 };
@@ -50,7 +50,7 @@ const Versioned = extern struct {
     manager_ctx: ?*anyopaque,
     deleter: ?*const fn (*Versioned) callconv(.c) void,
     flags: u64,
-    dl_tensor: Tensor,
+    dl_tensor: DLTensor,
 };
 const read_only = 1;
 const is_copied = 2;
@@ -96,7 +96,7 @@ fn Export(comptime T: type) type {
             py.decref(owner);
         }
 
-        fn create(owner: Object, view: core.ArrayView, copied: bool) Object {
+        fn create(owner: Object, view: core.TensorView, copied: bool) Object {
             const box = allocator.create(@This()) catch return c.PyErr_NoMemory();
             c.Py_IncRef(owner);
             box.owner = owner;
@@ -164,7 +164,7 @@ pub const Request = struct {
         return .{ .versioned = versioned, .copy = want_copy };
     }
 
-    pub fn pack(self: Request, obj: Object, view: core.ArrayView) Object {
+    pub fn pack(self: Request, obj: Object, view: core.TensorView) Object {
         if (self.versioned) return Export(Versioned).create(obj, view, self.copy);
         return Export(Legacy).create(obj, view, true);
     }
@@ -207,7 +207,7 @@ fn requestCapsule(source: Object) Object {
 
 pub const Import = struct {
     managed: Managed,
-    view: core.ArrayView,
+    view: core.TensorView,
 };
 
 pub fn consume(source: Object) ?Import {
@@ -237,7 +237,7 @@ pub fn consume(source: Object) ?Import {
     if (@abs(delta) + dtype.width() > std.math.maxInt(isize) or
         (n > 0 and (tensor.data == null or low <= 0 or first + @max(delta, 0) + width - 1 > std.math.maxInt(usize))))
         return failure(Import, "invalid DLPack address range");
-    const view: core.ArrayView = .{
+    const view: core.TensorView = .{
         .data = if (n == 0) (&[_]u8{}).ptr else @ptrFromInt(@as(usize, @intCast(low))),
         .offset = @intCast(first - low),
         .shape = .{n},
