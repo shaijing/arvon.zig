@@ -1,8 +1,17 @@
 from array import array
 from importlib.machinery import ExtensionFileLoader
+import gc
 import unittest
+import weakref
 
 import zigo
+
+try:
+    import numpy as np
+except ModuleNotFoundError as exc:
+    if exc.name != "numpy":
+        raise
+    np = None
 
 
 class ExtensionTests(unittest.TestCase):
@@ -139,6 +148,97 @@ class ArrayTests(unittest.TestCase):
         for method in [empty.min, empty.max, empty.mean]:
             with self.assertRaises(ValueError):
                 method()
+
+
+class BorrowTests(unittest.TestCase):
+    def test_pin_until_last_view_released(self):
+        data = array("q", [1, 2])
+        a = zigo.Array.from_buffer(data)
+        data[0] = 10
+        self.assertEqual(a.tolist(), [10, 2])
+        view = memoryview(a)
+        del a
+        with self.assertRaises(BufferError):
+            data.append(3)
+        view.release()
+        data.append(3)
+
+    def test_cycle(self):
+        class Owner(array):
+            pass
+
+        owner = Owner("q", [1])
+        ref = weakref.ref(owner)
+        owner.view = zigo.Array.from_buffer(owner)
+        del owner
+        gc.collect()
+        self.assertIsNone(ref())
+
+    def test_no_implicit_copy(self):
+        with self.assertRaises(TypeError):
+            zigo.Array.from_buffer([1, 2])
+        wrong = array("d", [1.0])
+        with self.assertRaises(TypeError):
+            zigo.Array.from_buffer(wrong)
+        wrong.append(2.0)
+        a = zigo.Array.from_buffer(array("q"))
+        self.assertEqual(a.tolist(), [])
+        self.assertEqual(a.sum(), 0)
+
+
+@unittest.skipIf(np is None, "install zigo[numpy] for NumPy interoperability tests")
+class NumPyTests(unittest.TestCase):
+    def test_roundtrip(self):
+        source = np.arange(6, dtype=np.int64)[1:5]
+        borrowed = zigo.Array.from_buffer(source)
+        copied = zigo.Array(source)
+        exported = np.asarray(borrowed, copy=False)
+        self.assertTrue(np.shares_memory(source, exported))
+        self.assertFalse(np.shares_memory(source, np.asarray(copied, copy=False)))
+        self.assertEqual(source.ctypes.data, exported.ctypes.data)
+        self.assertFalse(exported.flags.writeable)
+        source[0] = -1
+        self.assertEqual(borrowed[0], -1)
+        self.assertEqual(exported[0], -1)
+        self.assertEqual(copied[0], 1)
+        self.assertEqual(borrowed.sum(), 8)
+        self.assertEqual(zigo.sum_i64(source), 8)
+        self.assertEqual(zigo.sum_squares(source), 30)
+        self.assertEqual((borrowed * 2).tolist(), [-2, 4, 6, 8])
+        self.assertEqual(borrowed[::-1].tolist(), [4, 3, 2, -1])
+
+    def test_readonly_lifetime(self):
+        owner = np.arange(4, dtype=np.int64)
+        owner.flags.writeable = False
+        ref = weakref.ref(owner)
+        exported = np.asarray(zigo.Array.from_buffer(owner), copy=False)
+        del owner
+        gc.collect()
+        self.assertIsNotNone(ref())
+        self.assertEqual(exported.tolist(), [0, 1, 2, 3])
+        del exported
+        gc.collect()
+        self.assertIsNone(ref())
+
+    def test_empty_and_unaligned(self):
+        empty = zigo.Array.from_buffer(np.empty(0, dtype=np.int64))
+        self.assertEqual(np.asarray(empty, copy=False).shape, (0,))
+        source = np.frombuffer(bytearray(17), offset=1, dtype=np.int64)
+        a = zigo.Array.from_buffer(source)
+        source[:] = [3, -5]
+        self.assertEqual(a.sum(), -2)
+        self.assertTrue(np.shares_memory(source, np.asarray(a, copy=False)))
+
+    def test_incompatible(self):
+        for dtype in [np.int32, np.uint64, np.float64, np.dtype("i8").newbyteorder("S")]:
+            with self.subTest(dtype=dtype), self.assertRaises(TypeError):
+                zigo.Array.from_buffer(np.arange(4, dtype=dtype))
+        with self.assertRaises(TypeError):
+            zigo.Array.from_buffer(np.zeros((2, 3), dtype=np.int64))
+        strided = np.arange(6, dtype=np.int64)[::2]
+        with self.assertRaises(BufferError):
+            zigo.Array.from_buffer(strided)
+        self.assertEqual(zigo.Array(strided).tolist(), [0, 2, 4])
 
 
 if __name__ == "__main__":

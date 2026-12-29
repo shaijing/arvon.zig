@@ -10,6 +10,9 @@ dependencies = []
 [project.scripts]
 zigo = "zigo:main"
 
+[project.optional-dependencies]
+numpy = ["numpy>=2.3.3"]
+
 [build-system]
 requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"

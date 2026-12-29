@@ -51,7 +51,7 @@ view = memoryview(a)
 assert view.readonly and view.format == "q"
 ```
 
-构造时复制输入，连续的 `q` 格式缓冲区可以直接整块复制。元素存放在
+`Array(data)` 复制输入，兼容的连续 int64 缓冲区可以直接整块复制。元素存放在
 CPython 对象尾部，随对象一起释放。视图持有原数组引用，读取时无需复制。
 反复计算时请复用同一个数组，避免每次都从列表重新构造。
 
@@ -60,6 +60,41 @@ CPython 对象尾部，随对象一起释放。视图持有原数组引用，读
 - 数组长度不等抛出 ValueError，整数越界抛出 OverflowError，除零抛出 ZeroDivisionError。
 - 空数组求和、平方和得到 0，求最小值、最大值或平均值抛出 ValueError。
   `mean()` 使用 128 位整数累加，返回 Python 浮点数。
+
+## NumPy 零拷贝互操作
+
+NumPy 是可选依赖。开发时运行 `uv sync --extra numpy`，从源码安装可用
+`python -m pip install '.[numpy]'`。Zig 通过 Python Buffer Protocol 读写
+缓冲区描述信息，编译扩展无需 NumPy 头文件。
+
+```python
+import numpy as np
+from zigo import Array, sum_i64
+
+source = np.arange(5, dtype=np.int64)
+a = Array.from_buffer(source)       # 借用原内存
+snapshot = Array(source)            # 独立副本
+view = np.asarray(a, copy=False)    # 导出只读 NumPy 视图
+assert np.shares_memory(source, view)
+assert not view.flags.writeable
+
+source[0] = 10
+assert a[0] == view[0] == 10
+assert snapshot[0] == 0
+assert a.sum() == sum_i64(source) == 20
+```
+
+`Array.from_buffer()` 只接受一维、C 连续、原生字节序的有符号 int64 缓冲区，
+也支持标准库的 `array("q")` 和兼容的 `memoryview`。类型、维度或字节序不符
+会抛出 TypeError，非连续输入会抛出 BufferError。需要转换时可先显式调用
+`np.ascontiguousarray(data, dtype=np.int64)`，这一步可能复制数据。
+
+借用期间，数组会持有源缓冲区，删除源变量不会使视图失效。源数组仍可修改，
+读取时请避免并发写入，不要用 `resize(refcheck=False)` 强制重新分配源内存。
+`np.asarray(a, copy=False)` 同样适用于拥有独立内存的 `Array`。切片与算术结果
+仍为独立数组。
+
+运行包含 NumPy 的测试可用 `uv run --extra numpy python tests/test_zigo.py`。
 
 ## 批量求和与平方和
 
@@ -73,7 +108,7 @@ assert zigo.sum_squares(values) == 25
 ```
 
 两个函数都接收一个位置参数。输入须为一维、连续、原生字节序的有符号
-64 位整数缓冲区，格式为 `q`，可传 `array("q")` 或对应的 memoryview。
+64 位整数缓冲区，支持 `q` 或宽度为 8 字节的 `l`，可直接传 NumPy int64 数组。
 Zig 借用缓冲区，无需逐个转换 Python 对象。空数组返回 0，最终结果超出
 有符号 64 位范围时抛出 OverflowError。求和使用 128 位累加器，允许中间和越界后抵消。
 

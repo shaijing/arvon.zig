@@ -44,6 +44,20 @@ pub fn unaryMethod(name: [:0]const u8, callback: c.PyCFunction, doc: [:0]const u
     return .{ .ml_name = name, .ml_meth = callback, .ml_flags = c.METH_O, .ml_doc = doc };
 }
 
+// PEP 3118 codes for signed integers. NumPy uses native long on LP64,
+// and can emit an explicit byte order for unaligned views.
+fn int64Format(format: [*c]const u8) bool {
+    if (format == null) return false;
+    const endian = @import("builtin").cpu.arch.endian();
+    const code = switch (format[0]) {
+        '@', '=' => format + 1,
+        '<' => if (endian == .little) format + 1 else return false,
+        '>', '!' => if (endian == .big) format + 1 else return false,
+        else => format,
+    };
+    return (code[0] == 'q' or code[0] == 'l') and code[1] == 0;
+}
+
 pub const IntBuffer = struct {
     view: c.Py_buffer,
 
@@ -51,13 +65,18 @@ pub const IntBuffer = struct {
     // shape and stride information inside the Py_buffer itself.
     pub fn acquire(self: *IntBuffer, obj: Object) bool {
         const v = &self.view;
-        if (c.PyObject_GetBuffer(obj, v, c.PyBUF_FORMAT | c.PyBUF_C_CONTIGUOUS) != 0) return false;
-        if (v.ndim != 1 or v.itemsize != 8 or v.format == null or
-            v.format[0] != 'q' or v.format[1] != 0 or v.len < 0 or
+        if (c.PyObject_GetBuffer(obj, v, c.PyBUF_FORMAT | c.PyBUF_STRIDES) != 0) return false;
+        if (v.ndim != 1 or v.itemsize != 8 or !int64Format(v.format) or
+            v.len < 0 or
             @rem(v.len, 8) != 0 or (v.len > 0 and v.buf == null))
         {
             self.release();
-            c.PyErr_SetString(c.PyExc_TypeError, "expected a contiguous 1-D signed int64 buffer (format 'q')");
+            c.PyErr_SetString(c.PyExc_TypeError, "expected a contiguous 1-D native-endian signed int64 buffer");
+            return false;
+        }
+        if (c.PyBuffer_IsContiguous(v, 'C') == 0) {
+            self.release();
+            c.PyErr_SetString(c.PyExc_BufferError, "expected a C-contiguous buffer");
             return false;
         }
         return true;

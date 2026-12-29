@@ -1,5 +1,5 @@
-//! Immutable, variable-size CPython object. Elements live immediately after
-//! PyVarObject, so normal heap-type destruction frees the entire allocation.
+//! Read-only int64 arrays either own inline elements or hold an exporter
+//! alive through a Py_buffer. Only owned arrays are written during construction.
 const std = @import("std");
 const c = @import("py");
 const py = @import("python.zig");
@@ -7,11 +7,17 @@ const core = @import("zigo");
 const Object = py.Object;
 const Type = [*c]c.PyTypeObject;
 const Count = py.Count;
-const Header = c.PyVarObject;
+const Header = extern struct {
+    base: c.PyVarObject,
+    count: Count,
+    borrowed: ?*py.IntBuffer,
+};
 
 fn allocate(t: Type, n: usize) Object {
     if (n > (std.math.maxInt(Count) - @sizeOf(Header)) / 8) return c.PyErr_NoMemory();
-    return c.PyType_GenericAlloc(t, @intCast(n));
+    const obj = c.PyType_GenericAlloc(t, @intCast(n));
+    if (obj != null) header(obj).count = @intCast(n);
+    return obj;
 }
 
 fn header(obj: Object) *Header {
@@ -19,10 +25,57 @@ fn header(obj: Object) *Header {
 }
 
 fn length(obj: Object) callconv(.c) Count {
-    return header(obj).ob_size;
+    return header(obj).count;
 }
 
-fn elements(obj: Object) []align(1) i64 {
+fn fromBuffer(cls: Object, source: Object) callconv(.c) Object {
+    if (source.*.ob_type == @as(Type, @ptrCast(cls))) {
+        c.Py_IncRef(source);
+        return source;
+    }
+    // Keep the Py_buffer at a stable address from acquisition through release.
+    const buffer = std.heap.c_allocator.create(py.IntBuffer) catch return c.PyErr_NoMemory();
+    if (!buffer.acquire(source)) {
+        std.heap.c_allocator.destroy(buffer);
+        return null;
+    }
+    // No inline elements: ob_size stays zero, count is the logical length.
+    const obj = allocate(@ptrCast(cls), 0);
+    if (obj == null) {
+        buffer.release();
+        std.heap.c_allocator.destroy(buffer);
+        return null;
+    }
+    header(obj).borrowed = buffer;
+    header(obj).count = @intCast(buffer.values().len);
+    return obj;
+}
+
+fn traverse(obj: Object, visit: c.visitproc, arg: ?*anyopaque) callconv(.c) c_int {
+    const status = visit.?(@ptrCast(obj.*.ob_type), arg);
+    if (status != 0) return status;
+    if (header(obj).borrowed) |buffer| return visit.?(buffer.view.obj, arg);
+    return 0;
+}
+
+fn dealloc(obj: Object) callconv(.c) void {
+    const t = obj.*.ob_type;
+    c.PyObject_GC_UnTrack(obj);
+    if (header(obj).borrowed) |buffer| {
+        buffer.release();
+        std.heap.c_allocator.destroy(buffer);
+    }
+    c.PyObject_GC_Del(obj);
+    py.decref(@ptrCast(t));
+}
+
+fn elements(obj: Object) []align(1) const i64 {
+    if (header(obj).borrowed) |buffer| return buffer.values();
+    return ownedElements(obj);
+}
+
+fn ownedElements(obj: Object) []align(1) i64 {
+    std.debug.assert(header(obj).borrowed == null);
     const bytes: [*]u8 = @ptrCast(obj);
     const ptr: [*]align(1) i64 = @ptrCast(bytes + @sizeOf(Header));
     return ptr[0..@intCast(length(obj))];
@@ -30,7 +83,7 @@ fn elements(obj: Object) []align(1) i64 {
 
 fn copy(t: Type, values: []align(1) const i64) Object {
     const result = allocate(t, values.len);
-    if (result != null) @memcpy(elements(result), values);
+    if (result != null) @memcpy(ownedElements(result), values);
     return result;
 }
 
@@ -62,7 +115,7 @@ fn construct(t: Type, args: Object, kwargs: Object) callconv(.c) Object {
         if (n < 0) return null;
         const result = allocate(t, @intCast(n));
         if (result == null) return null;
-        for (elements(result)) |*value| {
+        for (ownedElements(result)) |*value| {
             const item = c.PyIter_Next(iter);
             if (item == null) {
                 py.decref(result);
@@ -118,7 +171,7 @@ fn subscript(obj: Object, key: Object) callconv(.c) Object {
     const result = allocate(obj.*.ob_type, @intCast(n));
     if (result == null) return null;
     const src = elements(obj);
-    for (elements(result), 0..) |*dest, i| {
+    for (ownedElements(result), 0..) |*dest, i| {
         const offset = start + @as(Count, @intCast(i)) * step;
         dest.* = src[@intCast(offset)];
     }
@@ -135,10 +188,10 @@ fn repr(obj: Object) callconv(.c) Object {
 
 fn getBuffer(obj: Object, view: [*c]c.Py_buffer, flags: c_int) callconv(.c) c_int {
     // FillInfo holds a strong reference to obj for the lifetime of the view.
-    if (c.PyBuffer_FillInfo(view, obj, elements(obj).ptr, length(obj) * 8, 1, flags) != 0) return -1;
+    if (c.PyBuffer_FillInfo(view, obj, @constCast(elements(obj).ptr), length(obj) * 8, 1, flags) != 0) return -1;
     view.*.itemsize = 8;
     if (flags & c.PyBUF_FORMAT != 0) view.*.format = @constCast("q");
-    if (flags & c.PyBUF_ND != 0) view.*.shape = &header(obj).ob_size;
+    if (flags & c.PyBUF_ND != 0) view.*.shape = &header(obj).count;
     if (flags & c.PyBUF_STRIDES == c.PyBUF_STRIDES) view.*.strides = &view.*.itemsize;
     return 0;
 }
@@ -168,7 +221,7 @@ fn binary(comptime op: core.Op) c.binaryfunc {
             if (result == null) return null;
             const lhs = if (a) elements(left) else null;
             const rhs = if (b) elements(right) else null;
-            for (elements(result), 0..) |*out, i| {
+            for (ownedElements(result), 0..) |*out, i| {
                 out.* = core.compute(op, if (lhs) |x| x[i] else scalar, if (rhs) |x| x[i] else scalar) catch |err| {
                     py.decref(result);
                     return switch (err) {
@@ -208,6 +261,12 @@ fn toList(obj: Object, _: Object) callconv(.c) Object {
 }
 
 var methods = [_]c.PyMethodDef{
+    .{
+        .ml_name = "from_buffer",
+        .ml_meth = fromBuffer,
+        .ml_flags = c.METH_CLASS | c.METH_O,
+        .ml_doc = "Borrow a contiguous 1-D native int64 buffer without copying.",
+    },
     py.noArgs("sum", reduce(.sum), "Return the checked sum."),
     py.noArgs("sum_squares", reduce(.squares), "Return the checked sum of squares."),
     py.noArgs("mean", reduce(.mean), "Return the arithmetic mean."),
@@ -224,6 +283,8 @@ fn slot(id: c_int, ptr: anytype) c.PyType_Slot {
 pub fn register(module: Object) bool {
     var slots = [_]c.PyType_Slot{
         slot(c.Py_tp_new, &construct),
+        slot(c.Py_tp_traverse, &traverse),
+        slot(c.Py_tp_dealloc, &dealloc),
         slot(c.Py_tp_methods, &methods),
         slot(c.Py_tp_repr, &repr),
         slot(c.Py_mp_subscript, &subscript),
@@ -240,7 +301,7 @@ pub fn register(module: Object) bool {
         .name = "zigo.Array",
         .basicsize = @sizeOf(Header),
         .itemsize = @sizeOf(i64),
-        .flags = c.Py_TPFLAGS_DEFAULT | c.Py_TPFLAGS_IMMUTABLETYPE,
+        .flags = c.Py_TPFLAGS_DEFAULT | c.Py_TPFLAGS_IMMUTABLETYPE | c.Py_TPFLAGS_HAVE_GC,
         .slots = &slots,
     };
     const t = c.PyType_FromSpec(&spec);
