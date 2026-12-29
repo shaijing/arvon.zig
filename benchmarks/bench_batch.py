@@ -31,6 +31,10 @@ def convert_and_sum(values):
     return zigo.sum_i64(array("q", values))
 
 
+def build_and_sum(values):
+    return zigo.Array(values).sum()
+
+
 def compare(label, values, functions, repeat):
     expected = functions[0](values)
     timers = {}
@@ -73,7 +77,9 @@ def main():
         values = array("q", data)
         compare("sum(array)", values, [sum, py_sum, zigo.sum_i64], args.repeat)
         compare("squares(array)", values, [py_squares, sum_generator, zigo.sum_squares], args.repeat)
-        compare("sum(list) including conversion", data, [sum, convert_and_sum], args.repeat)
+        compare("sum(list) including conversion", data, [sum, convert_and_sum, build_and_sum], args.repeat)
+        native = zigo.Array(data)
+        compare("sum(prebuilt Array)", native, [zigo.sum_i64, zigo.Array.sum], args.repeat)
 
 
 if __name__ == "__main__":

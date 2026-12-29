@@ -38,28 +38,10 @@ pub fn Module(comptime name: [:0]const u8, comptime methods: []const c.PyMethodD
     };
 }
 
-pub const Args = [*c]const Object;
 pub const Count = c.Py_ssize_t;
-
-pub fn fastMethod(name: [:0]const u8, callback: c.PyCFunctionFast, doc: [:0]const u8) c.PyMethodDef {
-    // PyMethodDef stores all callback signatures in the same slot.
-    return .{ .ml_name = name, .ml_meth = @ptrCast(callback), .ml_flags = c.METH_FASTCALL, .ml_doc = doc };
-}
 
 pub fn unaryMethod(name: [:0]const u8, callback: c.PyCFunction, doc: [:0]const u8) c.PyMethodDef {
     return .{ .ml_name = name, .ml_meth = callback, .ml_flags = c.METH_O, .ml_doc = doc };
-}
-
-pub fn parseIntPair(args: Args, count: Count, comptime name: []const u8) ?[2]i64 {
-    if (count != 2) {
-        c.PyErr_SetString(c.PyExc_TypeError, name ++ "() takes exactly two positional arguments");
-        return null;
-    }
-    const a = c.PyLong_AsLongLong(args[0]);
-    if (a == -1 and c.PyErr_Occurred() != null) return null;
-    const b = c.PyLong_AsLongLong(args[1]);
-    if (b == -1 and c.PyErr_Occurred() != null) return null;
-    return .{ a, b };
 }
 
 pub const IntBuffer = struct {
@@ -99,4 +81,21 @@ pub fn integer(value: i64) Object {
 pub fn overflow(message: [:0]const u8) Object {
     c.PyErr_SetString(c.PyExc_OverflowError, message);
     return null;
+}
+
+pub const decref = c.Py_DecRef;
+
+pub fn noArgs(name: [:0]const u8, callback: c.PyCFunction, doc: [:0]const u8) c.PyMethodDef {
+    return .{ .ml_name = name, .ml_meth = callback, .ml_flags = c.METH_NOARGS, .ml_doc = doc };
+}
+
+pub fn fail(exception: Object, message: [:0]const u8) Object {
+    c.PyErr_SetString(exception, message);
+    return null;
+}
+
+pub fn notImplemented() Object {
+    const result = &c._Py_NotImplementedStruct;
+    c.Py_IncRef(result);
+    return result;
 }

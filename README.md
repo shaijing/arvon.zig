@@ -1,7 +1,7 @@
 # zigo
 
 使用 Zig 和 Python.h 编写的 CPython 原生扩展。普通 Python 解释器会自动加载
-`zigo._native`，包入口导出 `zigo.add`。
+`zigo._native`，包入口导出 `Array`、`sum_i64` 和 `sum_squares`。
 
 ## 目录结构
 
@@ -21,7 +21,7 @@ Zig 单元测试与对应的 Zig 源码放在一起。`uv sync` 通过 setuptool
 
 ```sh
 uv sync
-.venv/bin/python -c 'import zigo; print(zigo.add(40, 2))'
+.venv/bin/python -c 'import zigo; print(zigo.Array([40, 2]).sum())'
 zig build test
 ```
 
@@ -30,21 +30,36 @@ zig build test
 再启动新的 Python 进程。默认使用 `.venv/bin/python`，也可以用
 `zig build -Dpython=/path/to/python` 指定解释器。
 
-## 加法基准测试
+## Zig 原生数组
 
-```sh
-uv sync --reinstall-package zigo
-uv run python benchmarks/bench_add.py
+`zigo.Array` 是一维、定长、只读的有符号 64 位整数数组。它接受列表、元组、
+`range`、生成器和其他整数可迭代对象。无参数构造得到空数组。
+
+```python
+from zigo import Array, sum_i64
+
+a = Array([1, 2, 3])
+b = Array(range(3))
+assert (a + b).tolist() == [1, 3, 5]
+assert (10 - 2 * a).tolist() == [8, 6, 4]
+assert (a // 2).tolist() == [0, 1, 1]
+assert a[-1] == 3 and list(a[::-1]) == [3, 2, 1]
+assert (a.min(), a.max(), a.mean()) == (1, 3, 2.0)
+assert a.sum() == sum_i64(a) == 6
+assert a.sum_squares() == 14
+view = memoryview(a)
+assert view.readonly and view.format == "q"
 ```
 
-第一条命令用 setuptools 重新构建 ReleaseFast 扩展，避免测到 `zig build test`
-留下的 Debug 版本。脚本用标准库 timeit 对比直接加法、纯 Python 函数和
-`zigo.add`。两种函数都提前绑定到局部变量，计时包含调用和结果转换。
+构造时复制输入，连续的 `q` 格式缓冲区可以直接整块复制。元素存放在
+CPython 对象尾部，随对象一起释放。视图持有原数组引用，读取时无需复制。
+反复计算时请复用同一个数组，避免每次都从列表重新构造。
 
-每组输入先校验结果并预热，默认测 9 轮，每轮 100 万次。可用
-`-r 3 -n 100000` 缩短测试。结果以纳秒/次显示，最后一列是与纯 Python
-函数的中位耗时之比，越小越快。所有输入和结果均在有符号 64 位范围内，
-纯 Python 函数不做额外的溢出检查。
+- `+`、`-`、`*`、`//` 支持等长数组之间的逐元素运算和双向整数标量运算。
+  运算和切片返回新数组。`//` 按 Python 规则向下取整，不支持浮点除法 `/`。
+- 数组长度不等抛出 ValueError，整数越界抛出 OverflowError，除零抛出 ZeroDivisionError。
+- 空数组求和、平方和得到 0，求最小值、最大值或平均值抛出 ValueError。
+  `mean()` 使用 128 位整数累加，返回 Python 浮点数。
 
 ## 批量求和与平方和
 
@@ -68,8 +83,9 @@ uv run python benchmarks/bench_batch.py
 uv run python benchmarks/bench_batch.py --sizes 8 1024 1000000 -r 3
 ```
 
-前两组测试复用同一个数组，分别测求和与平方和。第三组从列表开始，将
-`array("q", data)` 的转换时间计入 Zig 路径。如果手上只有 Python 列表，
+前两组测试复用同一个数组，分别测求和与平方和。第三组从列表开始，分别计入
+`array("q", data)` 和 `zigo.Array(data)` 的转换时间。第四组复用已构造的
+`zigo.Array`，比较缓冲区接口和直接调用数组方法的耗时。如果手上只有 Python 列表，
 只需求和一次，直接使用内置 `sum(data)` 通常更快。
 
 每组先校验结果并预热，再轮换执行顺序，默认取 9 轮耗时中位数。
@@ -90,10 +106,8 @@ uv build
 
 ## 接口与实现
 
-`zigo.add(a, b)` 通过 `METH_FASTCALL` 直接接收两个位置参数，返回有符号 64 位整数之和。
-参数或结果越界会抛出 OverflowError，参数类型或数量错误会抛出 TypeError。
-
 - `build.zig` 从 sysconfig 读取头文件路径和扩展后缀，用 translate-c 导入 Python.h。
 - `src/python.zig` 封装 CPython 宏的等价实现、参数解析、返回值和异常转换。
 - `src/main.zig` 注册方法并导出 C 调用约定的 `PyInit__native` 入口。
-- `src/root.zig` 实现带溢出检查的加法、求和及平方和。
+- `src/array.zig` 定义原生数组类型、序列接口、运算符和只读缓冲区。
+- `src/root.zig` 实现整数运算和统计计算。
