@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const ArrayView = @import("array_view.zig").ArrayView;
 
 fn wideSum(values: []align(1) const i64) i128 {
     // Even a maximum-length slice of i64 values fits in an i128 accumulator.
@@ -8,7 +9,7 @@ fn wideSum(values: []align(1) const i64) i128 {
 }
 
 pub fn sum(values: []align(1) const i64) error{Overflow}!i64 {
-    return std.math.cast(i64, wideSum(values)) orelse error.Overflow;
+    return sumView(ArrayView.init(values));
 }
 
 pub fn sumSquares(values: []align(1) const i64) error{Overflow}!i64 {
@@ -41,8 +42,7 @@ pub fn compute(comptime op: Op, a: i64, b: i64) error{ Overflow, DivisionByZero 
 }
 
 pub fn mean(values: []align(1) const i64) f64 {
-    const total: f64 = @floatFromInt(wideSum(values));
-    return total / @as(f64, @floatFromInt(values.len));
+    return meanView(ArrayView.init(values));
 }
 
 test "array arithmetic" {
@@ -52,4 +52,30 @@ test "array arithmetic" {
     try std.testing.expectError(error.DivisionByZero, compute(.floor_div, 0, 0));
     try std.testing.expectError(error.Overflow, compute(.floor_div, std.math.minInt(i64), -1));
     try std.testing.expectEqual(1.5, mean(&.{ 1, 2 }));
+}
+
+fn wideSumView(view: ArrayView) i128 {
+    if (view.contiguous()) |values| return wideSum(values);
+    var total: i128 = 0;
+    for (0..view.len()) |i| total += view.at(i);
+    return total;
+}
+
+pub fn sumView(view: ArrayView) error{Overflow}!i64 {
+    return std.math.cast(i64, wideSumView(view)) orelse error.Overflow;
+}
+
+pub fn squaresView(view: ArrayView) error{Overflow}!i64 {
+    if (view.contiguous()) |values| return sumSquares(values);
+    var total: i64 = 0;
+    for (0..view.len()) |i| {
+        const value = view.at(i);
+        total = try std.math.add(i64, total, try std.math.mul(i64, value, value));
+    }
+    return total;
+}
+
+pub fn meanView(view: ArrayView) f64 {
+    const total: f64 = @floatFromInt(wideSumView(view));
+    return total / @as(f64, @floatFromInt(view.len()));
 }

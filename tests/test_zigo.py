@@ -150,6 +150,77 @@ class ArrayTests(unittest.TestCase):
                 method()
 
 
+class ArrayViewTests(unittest.TestCase):
+    def test_layout(self):
+        a = zigo.Array(range(10))
+        b = a[1::2][::-1]
+        self.assertIsNone(a.base)
+        self.assertIs(b.base, a)
+        self.assertEqual((b.ndim, b.dtype, b.itemsize), (1, "int64", 8))
+        self.assertEqual((b.shape, b.strides, b.offset, b.nbytes), ((5,), (-16,), 72, 40))
+        self.assertEqual(b.tolist(), [9, 7, 5, 3, 1])
+        self.assertEqual(memoryview(b).strides, (-16,))
+        self.assertEqual(memoryview(b).tolist(), b.tolist())
+        self.assertFalse(memoryview(b).c_contiguous)
+        self.assertEqual(b[-1], 1)
+        with self.assertRaises(AttributeError):
+            b.offset = 0
+
+    def test_strided_math(self):
+        a = zigo.Array(range(10))[::-2]
+        b = a[::-1]
+        self.assertEqual((a + b).tolist(), [10] * 5)
+        self.assertEqual((2 * a - 1).tolist(), [17, 13, 9, 5, 1])
+        self.assertEqual((20 // b).tolist(), [20, 6, 4, 2, 2])
+        self.assertEqual((a.sum(), a.sum_squares()), (25, 165))
+        self.assertEqual((a.min(), a.max(), a.mean()), (1, 9, 5.0))
+        self.assertEqual((zigo.sum_i64(a), zigo.sum_squares(a)), (25, 165))
+        with self.assertRaises(OverflowError):
+            zigo.Array([2**63 - 1, 0, 1])[::2].sum()
+
+    def test_copy_and_pin(self):
+        source = array("q", range(8))
+        a = zigo.Array.from_buffer(source)
+        b = a[::-1][1::2]
+        self.assertIs(a.base, source)
+        snapshots = [b.copy(), zigo.Array(b), b + 0]
+        del a
+        source[6] = -6
+        self.assertEqual(b[0], -6)
+        for snapshot in snapshots:
+            self.assertIsNone(snapshot.base)
+            self.assertEqual(snapshot.strides, (8,))
+            self.assertEqual(snapshot.tolist(), [6, 4, 2, 0])
+        exported = memoryview(b)
+        del b
+        with self.assertRaises(BufferError):
+            source.append(1)
+        self.assertEqual(exported.tolist(), [-6, 4, 2, 0])
+        exported.release()
+        source.append(1)
+
+    def test_degenerate_views(self):
+        a = zigo.Array(range(6))
+        for step in [2**100, -2**100]:
+            b = a[::step][::-1]
+            self.assertEqual(b.tolist(), list(range(6))[::step][::-1])
+        for b in [a[4:2], a[1:1:-1][::-1], zigo.Array()[::-1]]:
+            self.assertEqual(memoryview(b).tolist(), [])
+            self.assertEqual(b.sum(), 0)
+            self.assertEqual(b.copy().tolist(), [])
+
+    def test_cycle_through_slice(self):
+        class Owner(array):
+            pass
+
+        data = Owner("q", range(5))
+        ref = weakref.ref(data)
+        data.view = zigo.Array.from_buffer(data)[::-1]
+        del data
+        gc.collect()
+        self.assertIsNone(ref())
+
+
 class BorrowTests(unittest.TestCase):
     def test_pin_until_last_view_released(self):
         data = array("q", [1, 2])
@@ -206,6 +277,20 @@ class NumPyTests(unittest.TestCase):
         self.assertEqual(zigo.sum_squares(source), 30)
         self.assertEqual((borrowed * 2).tolist(), [-2, 4, 6, 8])
         self.assertEqual(borrowed[::-1].tolist(), [4, 3, 2, -1])
+
+    def test_nested_zero_copy(self):
+        source = np.arange(12, dtype=np.int64)
+        a = zigo.Array.from_buffer(source)
+        b = a[2:11:2][::-1]
+        result = np.asarray(b, copy=False)
+        self.assertTrue(np.shares_memory(result, source))
+        self.assertEqual(result.strides, (-16,))
+        self.assertEqual(result.ctypes.data, source.ctypes.data + b.offset)
+        self.assertFalse(result.flags.writeable)
+        self.assertFalse(np.shares_memory(result, np.asarray(b.copy())))
+        del a, b
+        source[8] = -8
+        self.assertEqual(result.tolist(), [10, -8, 6, 4, 2])
 
     def test_readonly_lifetime(self):
         owner = np.arange(4, dtype=np.int64)

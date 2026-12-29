@@ -1,5 +1,4 @@
-//! Read-only int64 arrays either own inline elements or hold an exporter
-//! alive through a Py_buffer. Only owned arrays are written during construction.
+//! Python Array ties an independent layout to its storage lifetime.
 const std = @import("std");
 const c = @import("py");
 const py = @import("python.zig");
@@ -7,17 +6,33 @@ const core = @import("zigo");
 const Object = py.Object;
 const Type = [*c]c.PyTypeObject;
 const Count = py.Count;
+const Storage = @import("storage.zig").Storage;
+const ArrayView = core.ArrayView;
+
 const Header = extern struct {
-    base: c.PyVarObject,
-    count: Count,
-    borrowed: ?*py.IntBuffer,
+    base: c.PyObject,
+    storage: *Storage,
+    view: ArrayView,
+    // Only a root owns storage. Views retain the root, never intermediate views.
+    owner: Object,
 };
 
-fn allocate(t: Type, n: usize) Object {
-    if (n > (std.math.maxInt(Count) - @sizeOf(Header)) / 8) return c.PyErr_NoMemory();
-    const obj = c.PyType_GenericAlloc(t, @intCast(n));
-    if (obj != null) header(obj).count = @intCast(n);
+fn wrap(t: Type, storage: *Storage) Object {
+    const obj = c.PyType_GenericAlloc(t, 0);
+    if (obj == null) {
+        storage.destroy();
+        return null;
+    }
+    const h = header(obj);
+    h.storage = storage;
+    h.view = ArrayView.init(storage.values());
+    h.owner = null;
     return obj;
+}
+
+fn allocate(t: Type, n: usize) Object {
+    if (n > std.math.maxInt(Count) / @sizeOf(i64)) return c.PyErr_NoMemory();
+    return wrap(t, Storage.allocate(n) orelse return c.PyErr_NoMemory());
 }
 
 fn header(obj: Object) *Header {
@@ -25,7 +40,7 @@ fn header(obj: Object) *Header {
 }
 
 fn length(obj: Object) callconv(.c) Count {
-    return header(obj).count;
+    return header(obj).view.shape[0];
 }
 
 fn fromBuffer(cls: Object, source: Object) callconv(.c) Object {
@@ -33,52 +48,44 @@ fn fromBuffer(cls: Object, source: Object) callconv(.c) Object {
         c.Py_IncRef(source);
         return source;
     }
-    // Keep the Py_buffer at a stable address from acquisition through release.
-    const buffer = std.heap.c_allocator.create(py.IntBuffer) catch return c.PyErr_NoMemory();
-    if (!buffer.acquire(source)) {
-        std.heap.c_allocator.destroy(buffer);
-        return null;
-    }
-    // No inline elements: ob_size stays zero, count is the logical length.
-    const obj = allocate(@ptrCast(cls), 0);
-    if (obj == null) {
-        buffer.release();
-        std.heap.c_allocator.destroy(buffer);
-        return null;
-    }
-    header(obj).borrowed = buffer;
-    header(obj).count = @intCast(buffer.values().len);
-    return obj;
+    return wrap(@ptrCast(cls), Storage.borrow(source) orelse return null);
 }
 
 fn traverse(obj: Object, visit: c.visitproc, arg: ?*anyopaque) callconv(.c) c_int {
     const status = visit.?(@ptrCast(obj.*.ob_type), arg);
     if (status != 0) return status;
-    if (header(obj).borrowed) |buffer| return visit.?(buffer.view.obj, arg);
-    return 0;
+    const h = header(obj);
+    const ref = if (h.owner != null) h.owner else h.storage.exporter();
+    return if (ref != null) visit.?(ref, arg) else 0;
 }
 
 fn dealloc(obj: Object) callconv(.c) void {
     const t = obj.*.ob_type;
     c.PyObject_GC_UnTrack(obj);
-    if (header(obj).borrowed) |buffer| {
-        buffer.release();
-        std.heap.c_allocator.destroy(buffer);
-    }
+    const h = header(obj);
+    if (h.owner != null) py.decref(h.owner) else h.storage.destroy();
     c.PyObject_GC_Del(obj);
     py.decref(@ptrCast(t));
 }
 
-fn elements(obj: Object) []align(1) const i64 {
-    if (header(obj).borrowed) |buffer| return buffer.values();
-    return ownedElements(obj);
+// Only freshly allocated outputs can be written.
+fn ownedElements(obj: Object) []i64 {
+    const h = header(obj);
+    std.debug.assert(h.owner == null);
+    return h.storage.owned;
 }
 
-fn ownedElements(obj: Object) []align(1) i64 {
-    std.debug.assert(header(obj).borrowed == null);
-    const bytes: [*]u8 = @ptrCast(obj);
-    const ptr: [*]align(1) i64 = @ptrCast(bytes + @sizeOf(Header));
-    return ptr[0..@intCast(length(obj))];
+fn copyArray(obj: Object, _: Object) callconv(.c) Object {
+    const view = header(obj).view;
+    const result = allocate(obj.*.ob_type, view.len());
+    if (result == null) return null;
+    const dest = ownedElements(result);
+    if (view.contiguous()) |data| {
+        @memcpy(dest, data);
+    } else {
+        for (dest, 0..) |*item, i| item.* = view.at(i);
+    }
+    return result;
 }
 
 fn copy(t: Type, values: []align(1) const i64) Object {
@@ -93,6 +100,7 @@ fn construct(t: Type, args: Object, kwargs: Object) callconv(.c) Object {
         return py.fail(c.PyExc_TypeError, "Array() accepts at most one positional iterable");
     if (count == 0) return allocate(t, 0);
     const source = c.PyTuple_GetItem(args, 0);
+    if (source.*.ob_type == t) return copyArray(source, null);
     // Copy a matching buffer directly, without boxing each integer.
     if (c.PyObject_CheckBuffer(source) != 0) {
         var buffer: py.IntBuffer = undefined;
@@ -154,7 +162,7 @@ fn construct(t: Type, args: Object, kwargs: Object) callconv(.c) Object {
 fn getItem(obj: Object, index: Count) callconv(.c) Object {
     // The sequence protocol already normalizes negative indices.
     if (index < 0 or index >= length(obj)) return py.fail(c.PyExc_IndexError, "Array index out of range");
-    return py.integer(elements(obj)[@intCast(index)]);
+    return py.integer(header(obj).view.at(@intCast(index)));
 }
 
 fn subscript(obj: Object, key: Object) callconv(.c) Object {
@@ -168,13 +176,14 @@ fn subscript(obj: Object, key: Object) callconv(.c) Object {
     var step: Count = undefined;
     if (c.PySlice_Unpack(key, &start, &stop, &step) != 0) return null;
     const n = c.PySlice_AdjustIndices(length(obj), &start, &stop, step);
-    const result = allocate(obj.*.ob_type, @intCast(n));
+    const result = c.PyType_GenericAlloc(obj.*.ob_type, 0);
     if (result == null) return null;
-    const src = elements(obj);
-    for (ownedElements(result), 0..) |*dest, i| {
-        const offset = start + @as(Count, @intCast(i)) * step;
-        dest.* = src[@intCast(offset)];
-    }
+    const src = header(obj);
+    const dest = header(result);
+    dest.storage = src.storage;
+    dest.view = src.view.slice(start, n, step);
+    dest.owner = if (src.owner != null) src.owner else obj;
+    c.Py_IncRef(dest.owner);
     return result;
 }
 
@@ -187,12 +196,18 @@ fn repr(obj: Object) callconv(.c) Object {
 }
 
 fn getBuffer(obj: Object, view: [*c]c.Py_buffer, flags: c_int) callconv(.c) c_int {
-    // FillInfo holds a strong reference to obj for the lifetime of the view.
-    if (c.PyBuffer_FillInfo(view, obj, @constCast(elements(obj).ptr), length(obj) * 8, 1, flags) != 0) return -1;
+    const layout = &header(obj).view;
+    const wants_strides = flags & c.PyBUF_STRIDES == c.PyBUF_STRIDES;
+    const contiguous_flags = (c.PyBUF_C_CONTIGUOUS | c.PyBUF_F_CONTIGUOUS | c.PyBUF_ANY_CONTIGUOUS) & ~c.PyBUF_STRIDES;
+    if (!layout.isContiguous() and (!wants_strides or flags & contiguous_flags != 0)) {
+        c.PyErr_SetString(c.PyExc_BufferError, "a contiguous buffer requires a copy of this view");
+        return -1;
+    }
+    if (c.PyBuffer_FillInfo(view, obj, @constCast(layout.first()), length(obj) * 8, 1, flags) != 0) return -1;
     view.*.itemsize = 8;
     if (flags & c.PyBUF_FORMAT != 0) view.*.format = @constCast("q");
-    if (flags & c.PyBUF_ND != 0) view.*.shape = &header(obj).count;
-    if (flags & c.PyBUF_STRIDES == c.PyBUF_STRIDES) view.*.strides = &view.*.itemsize;
+    if (flags & c.PyBUF_ND != 0) view.*.shape = &layout.shape;
+    if (wants_strides) view.*.strides = &layout.strides;
     return 0;
 }
 
@@ -219,10 +234,10 @@ fn binary(comptime op: core.Op) c.binaryfunc {
             }
             const result = allocate(array.*.ob_type, @intCast(n));
             if (result == null) return null;
-            const lhs = if (a) elements(left) else null;
-            const rhs = if (b) elements(right) else null;
+            const lhs = if (a) header(left).view else null;
+            const rhs = if (b) header(right).view else null;
             for (ownedElements(result), 0..) |*out, i| {
-                out.* = core.compute(op, if (lhs) |x| x[i] else scalar, if (rhs) |x| x[i] else scalar) catch |err| {
+                out.* = core.compute(op, if (lhs) |x| x.at(i) else scalar, if (rhs) |x| x.at(i) else scalar) catch |err| {
                     py.decref(result);
                     return switch (err) {
                         error.Overflow => py.overflow("Array result exceeds signed 64-bit range"),
@@ -235,19 +250,25 @@ fn binary(comptime op: core.Op) c.binaryfunc {
     }.apply;
 }
 
-fn reduce(comptime op: enum { sum, squares, min, max, mean }) c.PyCFunction {
+const Reduction = enum { sum, squares, min, max, mean };
+
+pub fn arrayView(obj: Object) ?ArrayView {
+    return if (isArray(obj)) header(obj).view else null;
+}
+
+fn reduce(comptime op: Reduction) c.PyCFunction {
     return struct {
         fn apply(obj: Object, _: Object) callconv(.c) Object {
-            const values = elements(obj);
-            if (values.len == 0 and op != .sum and op != .squares)
+            const view = header(obj).view;
+            if (view.len() == 0 and op != .sum and op != .squares)
                 return py.fail(c.PyExc_ValueError, "empty Array");
             const result = switch (op) {
-                .sum => core.sum(values),
-                .squares => core.sumSquares(values),
-                .mean => return c.PyFloat_FromDouble(core.mean(values)),
+                .sum => core.sumView(view),
+                .squares => core.squaresView(view),
+                .mean => return c.PyFloat_FromDouble(core.meanView(view)),
                 .min, .max => {
-                    var best = values[0];
-                    for (values[1..]) |value| best = if (op == .min) @min(best, value) else @max(best, value);
+                    var best = view.at(0);
+                    for (1..view.len()) |i| best = if (op == .min) @min(best, view.at(i)) else @max(best, view.at(i));
                     return py.integer(best);
                 },
             };
@@ -255,6 +276,35 @@ fn reduce(comptime op: enum { sum, squares, min, max, mean }) c.PyCFunction {
         }
     }.apply;
 }
+
+fn property(comptime field: enum { shape, strides, offset, base, ndim, itemsize, nbytes, dtype }) c.PyGetSetDef {
+    return .{ .name = @tagName(field), .get = struct {
+        fn get(obj: Object, _: ?*anyopaque) callconv(.c) Object {
+            const h = header(obj);
+            return switch (field) {
+                .shape => c.Py_BuildValue("(n)", h.view.shape[0]),
+                .strides => c.Py_BuildValue("(n)", h.view.strides[0]),
+                .offset => py.integer(h.view.offset),
+                .base => blk: {
+                    const base = if (h.owner != null) h.owner else h.storage.exporter();
+                    const ref: Object = if (base != null) base else &c._Py_NoneStruct;
+                    c.Py_IncRef(ref);
+                    break :blk ref;
+                },
+                .ndim => py.integer(1),
+                .itemsize => py.integer(8),
+                .nbytes => py.integer(length(obj) * 8),
+                .dtype => c.PyUnicode_FromString("int64"),
+            };
+        }
+    }.get };
+}
+
+var properties = [_]c.PyGetSetDef{
+    property(.shape), property(.strides),  property(.offset), property(.base),
+    property(.ndim),  property(.itemsize), property(.nbytes), property(.dtype),
+    .{},
+};
 
 fn toList(obj: Object, _: Object) callconv(.c) Object {
     return c.PySequence_List(obj);
@@ -272,6 +322,7 @@ var methods = [_]c.PyMethodDef{
     py.noArgs("mean", reduce(.mean), "Return the arithmetic mean."),
     py.noArgs("min", reduce(.min), "Return the least element."),
     py.noArgs("max", reduce(.max), "Return the greatest element."),
+    py.noArgs("copy", copyArray, "Return an independent contiguous Array."),
     py.noArgs("tolist", toList, "Copy the elements to a Python list."),
     .{},
 };
@@ -286,6 +337,7 @@ pub fn register(module: Object) bool {
         slot(c.Py_tp_traverse, &traverse),
         slot(c.Py_tp_dealloc, &dealloc),
         slot(c.Py_tp_methods, &methods),
+        slot(c.Py_tp_getset, &properties),
         slot(c.Py_tp_repr, &repr),
         slot(c.Py_mp_subscript, &subscript),
         slot(c.Py_sq_length, &length),
@@ -300,7 +352,7 @@ pub fn register(module: Object) bool {
     var spec = c.PyType_Spec{
         .name = "zigo.Array",
         .basicsize = @sizeOf(Header),
-        .itemsize = @sizeOf(i64),
+
         .flags = c.Py_TPFLAGS_DEFAULT | c.Py_TPFLAGS_IMMUTABLETYPE | c.Py_TPFLAGS_HAVE_GC,
         .slots = &slots,
     };

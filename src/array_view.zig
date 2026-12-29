@@ -1,0 +1,71 @@
+//! Non-owning one-dimensional int64 layout. Offset and strides are bytes,
+//! relative to the start of the original storage, including for nested slices.
+const std = @import("std");
+pub const ArrayView = extern struct {
+    const width = @sizeOf(i64);
+
+    data: [*]align(1) const i64,
+    shape: [1]isize,
+    strides: [1]isize,
+    offset: isize,
+
+    pub fn init(values: []align(1) const i64) ArrayView {
+        return .{
+            .data = values.ptr,
+            .shape = .{@intCast(values.len)},
+            .strides = .{width},
+            .offset = 0,
+        };
+    }
+
+    pub fn len(self: ArrayView) usize {
+        return @intCast(self.shape[0]);
+    }
+
+    pub fn isContiguous(self: ArrayView) bool {
+        return self.shape[0] <= 1 or self.strides[0] == width;
+    }
+
+    pub fn first(self: ArrayView) [*]align(1) const i64 {
+        return self.data + @as(usize, @intCast(@divExact(self.offset, width)));
+    }
+
+    pub fn contiguous(self: ArrayView) ?[]align(1) const i64 {
+        if (!self.isContiguous()) return null;
+        return self.first()[0..self.len()];
+    }
+
+    pub fn at(self: ArrayView, i: usize) i64 {
+        std.debug.assert(i < self.len());
+        const pos = self.offset + @as(isize, @intCast(i)) * self.strides[0];
+        return self.data[@intCast(@divExact(pos, width))];
+    }
+
+    /// start, count and step have already been normalized by PySlice_AdjustIndices.
+    /// A singleton can have a step larger than the representable byte
+    /// stride. Its only element is at the offset regardless of stride.
+    pub fn slice(self: ArrayView, start: isize, count: isize, step: isize) ArrayView {
+        var result = self;
+        result.shape[0] = count;
+        if (count != 0) result.offset += start * self.strides[0];
+        result.strides[0] = std.math.mul(isize, self.strides[0], step) catch blk: {
+            std.debug.assert(count <= 1);
+            break :blk width;
+        };
+        return result;
+    }
+};
+
+test "compose reversed and stepped views" {
+    const data = [_]i64{ 0, 1, 2, 3, 4, 5 };
+    const reversed = ArrayView.init(&data).slice(5, 3, -2);
+    try std.testing.expectEqual(5, reversed.at(0));
+    try std.testing.expectEqual(1, reversed.at(2));
+    try std.testing.expect(reversed.contiguous() == null);
+    const nested = reversed.slice(2, 2, -1);
+    try std.testing.expectEqual(8, nested.offset);
+    try std.testing.expectEqual(16, nested.strides[0]);
+    try std.testing.expectEqual(3, nested.at(1));
+    try std.testing.expectEqual(5, reversed.slice(0, 1, std.math.maxInt(isize)).at(0));
+    try std.testing.expectEqual(0, reversed.slice(-1, 0, -1).len());
+}
