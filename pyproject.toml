@@ -29,3 +29,8 @@ cache-keys = [
   { file = "build.zig*" },
   { file = "src/*.zig" },
 ]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.8",
+]
