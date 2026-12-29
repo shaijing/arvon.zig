@@ -3,6 +3,7 @@ name = "zigo"
 version = "0.1.0"
 description = "A CPython extension written in Zig"
 readme = "README.md"
+license-files = ["vendor/mimalloc/LICENSE"]
 requires-python = ">=3.14"
 authors = [{ name = "shaijing", email = "lingyu@science4ai.com" }]
 dependencies = []
@@ -28,6 +29,9 @@ cache-keys = [
   { file = "MANIFEST.in" },
   { file = "build.zig*" },
   { file = "src/**/*.zig" },
+  { file = "vendor/mimalloc/**/*" },
+  { env = "ZIGO_MIMALLOC" },
+  { env = "ZIGO_STORAGE_CACHE" },
 ]
 
 [dependency-groups]

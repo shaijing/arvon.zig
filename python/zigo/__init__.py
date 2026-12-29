@@ -7,15 +7,18 @@ from ._native import (
     add,
     cuda_available,
     div,
+    empty_cache,
     exp,
     floor_divide,
     log,
     matmul,
     max,
     mean,
+    memory_stats,
     min,
     mul,
     neg,
+    reset_peak_memory_stats,
     sqrt,
     sub,
     sum,
@@ -23,9 +26,9 @@ from ._native import (
 )
 
 __all__ = [
-    "Tensor", "abs", "add", "autocast", "cuda_available", "div", "exp",
-    "floor_divide", "log", "matmul", "max", "mean", "min", "mul", "neg",
-    "sqrt", "sub", "sum", "sum_squares",
+    "Tensor", "abs", "add", "autocast", "cuda_available", "div", "empty_cache", "exp",
+    "floor_divide", "log", "matmul", "max", "mean", "memory_stats", "min", "mul", "neg",
+    "reset_peak_memory_stats", "sqrt", "sub", "sum", "sum_squares",
 ]
 
 _autocast_dtype = ContextVar("zigo_autocast_dtype", default=None)

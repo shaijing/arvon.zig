@@ -195,6 +195,7 @@ pub fn meanView(view: TensorView) f64 {
 
 pub const dispatch = @import("dispatch/dispatcher.zig");
 pub const shutdownThreadPool = @import("kernels/cpu/parallel.zig").shutdown;
+pub const emptyScratchCache = @import("kernels/cpu/parallel.zig").emptyCache;
 pub const TensorIterator = @import("core/iterator.zig").TensorIterator;
 pub const ReductionPlan = @import("ops/reduction.zig").Plan;
 pub const MatmulPlan = @import("ops/matmul.zig").Plan;
@@ -212,8 +213,12 @@ test {
 }
 
 pub const GradNode = @import("dispatch/autograd.zig").Node;
+pub const memory = @import("allocator.zig");
+pub const storage_cache = @import("core/storage_cache.zig");
 pub const Storage = @import("core/storage.zig").Storage;
 test {
     _ = @import("dispatch/autograd.zig");
     _ = @import("core/storage.zig");
+    _ = storage_cache;
+    _ = memory;
 }

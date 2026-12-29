@@ -21,9 +21,14 @@ def probe(package_root):
             os.environ["ZIGO_NUM_THREADS"] = limit
             zigo.add(x, 2, out=y)
             assert y[0] == y[-1] == 3
+            zigo.matmul(a, a, out=out)
+            assert out[0, 0] == out[-1, -1] == 128
+            assert a.copy().shape == a.shape
 
     x = zigo.Tensor([1], "float32").expand(524_288)
     y = x.copy()
+    a = zigo.Tensor([1], "float16").expand(128, 128).copy()
+    out = a.copy()
     initial = threads()
     exercise()
     pooled = threads()

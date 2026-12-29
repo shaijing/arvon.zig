@@ -1,0 +1,3 @@
+# Preserve upstream whitespace in vendored sources.
+*.h -whitespace linguist-vendored
+*.c -whitespace linguist-vendored

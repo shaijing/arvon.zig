@@ -6,6 +6,8 @@ const pool = @import("pool.zig");
 pub const Error = pool.Error;
 pub const Work = pool.Work;
 pub const shutdown = pool.shutdown;
+pub const Submission = pool.Submission;
+pub const emptyCache = pool.emptyCache;
 const max_threads = pool.max_threads;
 const grain = 128 * 1024;
 

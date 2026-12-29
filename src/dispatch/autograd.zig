@@ -4,7 +4,7 @@ const std = @import("std");
 const core = @import("../root.zig");
 const View = core.TensorView;
 const Operator = @import("operator.zig").Operator;
-const alloc = if (@import("builtin").is_test) std.testing.allocator else std.heap.c_allocator;
+const alloc = core.memory.allocator;
 const axes_count = View.max_rank;
 
 fn snapshot(view: View) ![]f64 {

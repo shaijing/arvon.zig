@@ -1,0 +1,43 @@
+//! Report owned CPU Tensor storage only. Views and imported buffers do not
+//! acquire storage, and Python owns all objects in the returned snapshot.
+const py = @import("py");
+const pyz = @import("../python.zig");
+const core = @import("zigo");
+const cache = core.storage_cache;
+const Object = pyz.Object;
+
+fn insert(dict: Object, key: [:0]const u8, value: Object) bool {
+    if (value == null) return false;
+    defer pyz.decref(value);
+    return py.PyDict_SetItemString(dict, key.ptr, value) == 0;
+}
+
+fn populate(dict: Object) bool {
+    const snapshot = cache.stats();
+    inline for (@typeInfo(@TypeOf(snapshot)).@"struct".field_names) |field| {
+        if (!insert(dict, field, py.PyLong_FromSize_t(@field(snapshot, field)))) return false;
+    }
+    const name = core.memory.name;
+    return insert(dict, "allocator", py.PyUnicode_FromStringAndSize(name.ptr, @intCast(name.len))) and
+        insert(dict, "cache_limit_bytes", py.PyLong_FromSize_t(cache.cache_limit_bytes)) and
+        insert(dict, "max_block_bytes", py.PyLong_FromSize_t(cache.max_block_bytes));
+}
+
+pub fn stats(_: Object, _: Object) callconv(.c) Object {
+    const dict = py.PyDict_New();
+    if (dict == null) return null;
+    if (populate(dict)) return dict;
+    pyz.decref(dict);
+    return null;
+}
+
+pub fn resetPeak(_: Object, _: Object) callconv(.c) Object {
+    cache.resetPeak();
+    return py.Py_NewRef(&py._Py_NoneStruct);
+}
+
+pub fn emptyCache(_: Object, _: Object) callconv(.c) Object {
+    cache.emptyCache();
+    core.emptyScratchCache();
+    return py.Py_NewRef(&py._Py_NoneStruct);
+}

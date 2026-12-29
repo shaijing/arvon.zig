@@ -4,6 +4,11 @@ pub fn build(b: *std.Build) void {
     const target = b.graph.host;
     const optimize = b.standardOptimizeOption(.{});
     const python = b.option([]const u8, "python", "CPython executable") orelse ".venv/bin/python";
+    const mimalloc = b.option(bool, "mimalloc", "Use mimalloc for native allocations") orelse true;
+    const storage_cache = b.option(bool, "storage-cache", "Reuse freed Tensor storage") orelse true;
+    const options = b.addOptions();
+    options.addOption(bool, "mimalloc", mimalloc);
+    options.addOption(bool, "storage_cache", storage_cache);
     const config = b.run(&.{
         python, "-c",
         \\import sys, sysconfig as s
@@ -26,6 +31,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    mod.addOptions("build_options", options);
     const lib = b.addLibrary(.{
         .linkage = .dynamic,
         .name = "_native",
@@ -39,6 +45,25 @@ pub fn build(b: *std.Build) void {
     const root = lib.root_module;
     root.addImport("zigo", mod);
     root.addImport("py", py.createModule());
+    if (mimalloc) addMimalloc(b, root);
+
+    const bench = b.addExecutable(.{
+        .name = "bench-alloc",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("benchmarks/bench_alloc.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+        }),
+    });
+    bench.root_module.addImport("mi", b.createModule(.{
+        .root_source_file = b.path("src/allocators/mimalloc.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    }));
+    addMimalloc(b, bench.root_module);
+    b.step("bench-alloc", "Compare aligned libc and mimalloc allocation").dependOn(&b.addRunArtifact(bench).step);
+
     // CPython resolves the Python C API symbols when it loads the extension.
     lib.linker_allow_shlib_undefined = true;
     const install = b.addInstallFile(lib.getEmittedBin(), filename);
@@ -61,4 +86,15 @@ pub fn build(b: *std.Build) void {
     integration.setEnvironmentVariable("PYTHONPATH", "python");
     integration.addArgs(&.{ "-m", "unittest", "discover", "-s", "tests" });
     test_step.dependOn(&integration.step);
+}
+
+// Keep the allocator private to the extension. Never interpose on
+// Python or another extension's libc allocation functions.
+fn addMimalloc(b: *std.Build, root: *std.Build.Module) void {
+    const mi = b.dependency("mimalloc", .{});
+    root.addIncludePath(mi.path("include"));
+    root.addCSourceFile(.{
+        .file = mi.path("src/static.c"),
+        .flags = &.{ "-DNDEBUG", "-fvisibility=hidden" },
+    });
 }

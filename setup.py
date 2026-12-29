@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -15,6 +16,8 @@ class ZigBuildExt(build_ext):
                 "--prefix", str(output_dir),
                 f"-Dpython={sys.executable}",
                 "-Doptimize=ReleaseFast",
+                f"-Dmimalloc={os.getenv('ZIGO_MIMALLOC', 'true')}",
+                f"-Dstorage-cache={os.getenv('ZIGO_STORAGE_CACHE', 'true')}",
             ],
             check=True,
         )

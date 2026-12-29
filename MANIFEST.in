@@ -1,3 +1,4 @@
 include build.zig build.zig.zon
 recursive-include src *.zig
-include tests/*.py benchmarks/*.py
+include tests/*.py benchmarks/*.py benchmarks/*.zig
+recursive-include vendor/mimalloc *.c *.h LICENSE README.md

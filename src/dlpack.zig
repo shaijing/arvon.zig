@@ -4,7 +4,7 @@ const py = @import("py");
 const pyz = @import("python.zig");
 const core = @import("zigo");
 const Object = pyz.Object;
-const allocator = std.heap.c_allocator;
+const allocator = core.memory.allocator;
 
 const Device = extern struct { kind: c_int, id: i32 };
 const DataType = extern struct {

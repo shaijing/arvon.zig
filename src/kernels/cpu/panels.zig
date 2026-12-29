@@ -1,6 +1,6 @@
 //! Per-call right-hand panels. Preparation completes before consumers
 //! start, so no lock or ready flag is needed in the K loop. Views can be
-//! writable or externally owned; never reuse packed values across calls.
+//! writable or externally owned; reuse capacity but repack every value.
 const std = @import("std");
 const parallel = @import("parallel.zig");
 const Plan = @import("../../ops/matmul.zig").Plan;
@@ -22,7 +22,7 @@ pub fn Shared(comptime Input: type, comptime K: type) type {
         batch_step: usize,
         plan: *const Plan,
 
-        pub fn prepare(allocator: std.mem.Allocator, plan: *const Plan, schedule: Schedule, mc: usize) ?@This() {
+        pub fn prepare(submission: *parallel.Submission, plan: *const Plan, schedule: Schedule, mc: usize) ?@This() {
             if (schedule.workers == 1) return null;
             const batches = plan.left.len();
             const same = broadcast(plan);
@@ -39,7 +39,7 @@ pub fn Shared(comptime Input: type, comptime K: type) type {
             const pitch = std.mem.alignForward(usize, plan.inner * K.nr, alignment);
             const units = copies * panels;
             if (units > max_bytes / @sizeOf(Acc) / pitch) return null;
-            const data = allocator.alignedAlloc(Acc, .@"64", units * pitch) catch return null;
+            const data = submission.buffers().shared.reserve(Acc, units * pitch) catch return null;
             const shared = @This(){
                 .data = data,
                 .pitch = pitch,
@@ -47,7 +47,7 @@ pub fn Shared(comptime Input: type, comptime K: type) type {
                 .batch_step = if (same) 0 else panels,
                 .plan = plan,
             };
-            parallel.dynamic(units, @min(units, schedule.workers), &shared, prepareRange) catch unreachable;
+            submission.dynamic(units, @min(units, schedule.workers), &shared, prepareRange) catch unreachable;
             return shared;
         }
 

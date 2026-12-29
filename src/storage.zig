@@ -1,12 +1,12 @@
 //! A root Tensor owns one adapter. Derived tensors retain the root so the
 //! Python GC sees the exporter edge once, even through nested views.
-const std = @import("std");
 const py = @import("py");
 const pyz = @import("python.zig");
 const Buffer = @import("buffer.zig").Buffer;
 const Managed = @import("dlpack.zig").Managed;
 const core = @import("zigo");
-const allocator = std.heap.c_allocator;
+const allocator = core.memory.allocator;
+const buffers = core.storage_cache.allocator;
 
 const Source = union(enum) {
     owned,
@@ -31,7 +31,7 @@ pub const Storage = struct {
 
     pub fn allocate(n: usize) ?*Storage {
         const self = allocator.create(Storage) catch return null;
-        self.backing = core.Storage.allocate(allocator, n) catch {
+        self.backing = core.Storage.allocate(buffers, n) catch {
             allocator.destroy(self);
             return null;
         };
@@ -75,7 +75,7 @@ pub const Storage = struct {
     }
 
     pub fn destroy(self: *Storage) void {
-        self.backing.deinit(allocator);
+        self.backing.deinit(buffers);
         allocator.destroy(self);
     }
 };

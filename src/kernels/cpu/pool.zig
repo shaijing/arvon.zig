@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const topology = @import("topology.zig");
+const allocator = @import("../../allocator.zig").allocator;
 
 pub const Error = error{ Overflow, DivisionByZero, InvalidOperation };
 pub const Work = *const fn (context: *const anyopaque, worker: usize, start: usize, end: usize) Error!void;
@@ -99,6 +100,34 @@ const Worker = struct {
     }
 };
 
+// Each area grows only to its largest request. GEMM bounds the worker slab
+// by max_threads * 768 KiB and the shared right panel area by 8 MiB.
+const Buffer = struct {
+    bytes: []align(64) u8 = &.{},
+
+    pub fn reserve(self: *Buffer, comptime T: type, len: usize) ![]align(64) T {
+        const size = try std.math.mul(usize, len, @sizeOf(T));
+        if (self.bytes.len < size) {
+            const next = try allocator.alignedAlloc(u8, .@"64", size);
+            allocator.free(self.bytes);
+            self.bytes = next;
+        }
+        return std.mem.bytesAsSlice(T, self.bytes[0..size]);
+    }
+};
+
+const Scratch = struct {
+    per_worker: Buffer = .{},
+    shared: Buffer = .{},
+
+    fn clear(self: *Scratch) void {
+        allocator.free(self.per_worker.bytes);
+        allocator.free(self.shared.bytes);
+        self.* = .{};
+    }
+};
+
+var scratch: Scratch = .{};
 var workers: [max_threads - 1]Worker = undefined;
 var live: usize = 0;
 var owner: Atomic(u32) = .init(0);
@@ -116,14 +145,50 @@ fn acquire() ?u32 {
     if (owner.cmpxchgStrong(old, pid | busy, .acquire, .monotonic) != null) return null;
     // A fork child inherits memory but no live background threads. Forget
     // even a busy parent's slots without joining or locking inherited state.
-    if (old != pid) live = 0;
+    if (old != pid) {
+        live = 0;
+        // An idle fork snapshot owns intact private copies of the buffers.
+        // A busy snapshot can catch an allocation or a free mid-update.
+        if (old & busy != 0) scratch = .{};
+    }
     return pid;
 }
 
-pub fn shutdown() callconv(.c) void {
-    if (builtin.single_threaded) return;
+/// One owner spans both the packing and multiplication phases. A nested
+/// or concurrent caller runs serially with independent, short-lived memory.
+pub const Submission = struct {
+    pid: ?u32 = null,
+    local: Scratch = .{},
+
+    pub fn begin() Submission {
+        return .{ .pid = acquire() };
+    }
+
+    pub fn buffers(self: *Submission) *Scratch {
+        return if (self.pid != null) &scratch else &self.local;
+    }
+
+    pub fn end(self: *Submission) void {
+        if (self.pid) |pid| owner.store(pid, .release) else self.local.clear();
+    }
+
+    pub fn dynamic(self: *const Submission, n: usize, count: usize, context: *const anyopaque, run: Work) Error!void {
+        if (builtin.single_threaded or count == 1 or self.pid == null) return run(context, 0, 0, n);
+        return dispatchLocked(n, count, context, run, true);
+    }
+};
+
+pub fn emptyCache() void {
     const pid = acquire() orelse return;
     defer owner.store(pid, .release);
+    scratch.clear();
+}
+
+pub fn shutdown() callconv(.c) void {
+    const pid = acquire() orelse return;
+    defer owner.store(pid, .release);
+    scratch.clear();
+    if (builtin.single_threaded) return;
     for (workers[0..live]) |*w| w.signal(.stop);
     for (workers[0..live]) |*w| w.thread.join();
     live = 0;
@@ -134,6 +199,10 @@ pub fn dispatch(n: usize, count: usize, context: *const anyopaque, run: Work, st
     if (builtin.single_threaded or count == 1) return run(context, 0, 0, n);
     const pid = acquire() orelse return run(context, 0, 0, n);
     defer owner.store(pid, .release);
+    return dispatchLocked(n, count, context, run, steal);
+}
+
+fn dispatchLocked(n: usize, count: usize, context: *const anyopaque, run: Work, steal: bool) Error!void {
     var batch = Batch{
         .run = run,
         .context = context,
@@ -184,4 +253,43 @@ test "an idle worker can empty other ranges without moving their scratch indices
     batch.execute(0);
     batch.execute(2);
     try std.testing.expect(std.mem.allEqual(usize, &Probe.ids, 1));
+}
+
+test "submissions retain aligned scratch, isolate nested users and release idle memory" {
+    defer shutdown();
+    {
+        var outer = Submission.begin();
+        defer outer.end();
+        const worker = try outer.buffers().per_worker.reserve(f32, 256);
+        const panels = try outer.buffers().shared.reserve(f32, 512);
+        try std.testing.expectEqual(0, @intFromPtr(worker.ptr) % 64);
+        try std.testing.expectEqual(0, @intFromPtr(panels.ptr) % 64);
+        worker[0] = 42;
+        var nested = Submission.begin();
+        defer nested.end();
+        const private = try nested.buffers().per_worker.reserve(f32, 256);
+        private[0] = 3;
+        emptyCache();
+        try std.testing.expectEqual(42, worker[0]);
+        try std.testing.expectEqual(3, private[0]);
+    }
+    const worker_address = @intFromPtr(scratch.per_worker.bytes.ptr);
+    const panel_address = @intFromPtr(scratch.shared.bytes.ptr);
+    try std.testing.expectEqual(1024, scratch.per_worker.bytes.len);
+    try std.testing.expectEqual(2048, scratch.shared.bytes.len);
+    {
+        var next = Submission.begin();
+        defer next.end();
+        const buffers = next.buffers();
+        const worker = try buffers.per_worker.reserve(f64, 64);
+        const panels = try buffers.shared.reserve(f32, 512);
+        try std.testing.expectEqual(worker_address, @intFromPtr(worker.ptr));
+        try std.testing.expectEqual(panel_address, @intFromPtr(panels.ptr));
+        try std.testing.expectEqual(64, worker.len);
+        _ = try buffers.per_worker.reserve(f64, 512);
+    }
+    try std.testing.expectEqual(4096, scratch.per_worker.bytes.len);
+    emptyCache();
+    try std.testing.expectEqual(0, scratch.per_worker.bytes.len);
+    try std.testing.expectEqual(0, scratch.shared.bytes.len);
 }

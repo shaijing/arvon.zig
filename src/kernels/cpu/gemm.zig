@@ -32,20 +32,22 @@ pub fn run(comptime T: type, plan: *const Plan, out: [*]align(1) T) bool {
     // each column panel. Row tasks can then reuse it across the whole block.
     const transpose_a = isa.has_avx2 and plan.row_step == @sizeOf(T) and
         plan.left_step != @sizeOf(T) and plan.rows >= lanes and plan.inner >= lanes;
-    const schedule = Schedule.init(plan.left.len(), plan.rows, plan.cols, plan.inner, K.nr, low or transpose_a);
-    const count = schedule.workers;
+    var schedule = Schedule.init(plan.left.len(), plan.rows, plan.cols, plan.inner, K.nr, low or transpose_a);
     const blocks = cache.blocks(K.nr * @sizeOf(Acc), @sizeOf(Acc));
     const mc = @min(if (low) blocks.halfRows() else blocks.mc, plan.rows);
     const nc = if (low) @min(256, plan.cols) else plan.cols;
     const kc = @min(blocks.kc, plan.inner);
-    const scratch_len = if (low) mc * (kc + nc) else if (transpose_a) mc * kc else 0;
-    const allocator = if (builtin.is_test) std.testing.allocator else if (builtin.link_libc) std.heap.c_allocator else std.heap.page_allocator;
-    // Reserve per-worker storage before any writes. Allocation failure can
-    // still safely fall back to the scalar implementation.
-    const scratch = allocator.alloc(Acc, count * scratch_len) catch return false;
-    defer allocator.free(scratch);
-    const shared = Shared(T, K).prepare(allocator, plan, schedule, mc);
-    defer if (shared) |buf| allocator.free(buf.data);
+    const elements = if (low) mc * (kc + nc) else if (transpose_a) mc * kc else 0;
+    // Keep workers on separate cache lines even for odd matrix dimensions.
+    const scratch_len = std.mem.alignForward(usize, elements, 64 / @sizeOf(Acc));
+    var submission: parallel.Submission = if (schedule.workers > 1 or scratch_len > 0) .begin() else .{};
+    defer submission.end();
+    if (submission.pid == null) schedule.workers = 1;
+    const count = schedule.workers;
+    // Reserve all slices before writing output so failure still permits a
+    // scalar fallback. The shared B area is optional and repacked each call.
+    const scratch = submission.buffers().per_worker.reserve(Acc, count * scratch_len) catch return false;
+    const shared = Shared(T, K).prepare(&submission, plan, schedule, mc);
     const job = Job(T, K){
         .shared = shared,
         .transpose_a = transpose_a,
@@ -58,7 +60,7 @@ pub fn run(comptime T: type, plan: *const Plan, out: [*]align(1) T) bool {
         .scratch = scratch,
         .scratch_len = scratch_len,
     };
-    parallel.dynamic(schedule.units, count, &job, Job(T, K).execute) catch unreachable;
+    submission.dynamic(schedule.units, count, &job, Job(T, K).execute) catch unreachable;
     return true;
 }
 
@@ -270,6 +272,7 @@ fn Kernel(comptime T: type, comptime lanes: usize, comptime bf16: bool) type {
 }
 
 test "packed GEMM covers row, depth and vector tails across blocks" {
+    defer parallel.shutdown();
     const core = @import("../../root.zig");
     inline for (.{ core.DType.float32, core.DType.float64 }) |dtype| {
         const T = dtype.Type();
@@ -296,8 +299,9 @@ test "shared right panels are padded, batch-specific and bounded" {
     const View = @import("../../root.zig").TensorView;
     const K = Kernel(f32, 8, false);
     const Packed = Shared(f32, K);
-    const alloc = std.testing.allocator;
     defer parallel.shutdown();
+    var submission = parallel.Submission.begin();
+    defer submission.end();
 
     // The B view is [2, 3, 17] with a non-unit column stride.
     var values: [2 * 17 * 3]f32 = undefined;
@@ -310,17 +314,18 @@ test "shared right panels are padded, batch-specific and bounded" {
     const left = scalar.broadcastTo(&.{ 2, 96, 3 }).?;
     const plan = try Plan.init(left, right);
     const schedule = Schedule{ .workers = 4, .by_col = false, .grain = 24, .stripes = 4, .units = 8 };
-    const shared = Packed.prepare(alloc, &plan, schedule, 96) orelse return error.TestUnexpectedResult;
-    defer alloc.free(shared.data);
+    const shared = Packed.prepare(&submission, &plan, schedule, 96) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(f32, 48), shared.at(0, 16, 0)[0]);
     try std.testing.expectEqual(@as(f32, 99), shared.at(1, 16, 0)[0]);
     try std.testing.expectEqual(@as(f32, 101), shared.at(1, 16, 0)[2 * K.nr]);
     try std.testing.expectEqual(@as(f32, 0), shared.at(1, 16, 0)[1]);
 
+    values[0] = 123;
     const repeated = try Plan.init(left, right.select(0, 0));
-    const reused = Packed.prepare(alloc, &repeated, schedule, 96) orelse return error.TestUnexpectedResult;
-    defer alloc.free(reused.data);
+    const reused = Packed.prepare(&submission, &repeated, schedule, 96) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(reused.data.ptr == shared.data.ptr);
+    try std.testing.expectEqual(@as(f32, 123), reused.at(0, 0, 0)[0]);
     try std.testing.expect(reused.at(0, 0, 0) == reused.at(1, 0, 0));
     const big = try Plan.init(scalar.broadcastTo(&.{ 2, 96, 4096 }).?, scalar.broadcastTo(&.{ 4096, 1024 }).?);
-    try std.testing.expect(Packed.prepare(alloc, &big, schedule, 96) == null);
+    try std.testing.expect(Packed.prepare(&submission, &big, schedule, 96) == null);
 }

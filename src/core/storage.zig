@@ -4,7 +4,7 @@
 const std = @import("std");
 
 pub const Storage = union(enum) {
-    owned: []u8,
+    owned: []align(64) u8,
     external: struct {
         context: *anyopaque,
         writable: bool,
@@ -12,7 +12,7 @@ pub const Storage = union(enum) {
     },
 
     pub fn allocate(allocator: std.mem.Allocator, n: usize) !Storage {
-        return .{ .owned = try allocator.alloc(u8, n) };
+        return .{ .owned = try allocator.alignedAlloc(u8, .@"64", n) };
     }
 
     /// Transfer responsibility for releasing an external resource. The
@@ -42,6 +42,7 @@ test "owned storage uses the caller allocator and external storage calls its del
     defer owned.deinit(std.testing.allocator);
     try std.testing.expect(owned.writable());
     try std.testing.expectEqual(17, owned.owned.len);
+    try std.testing.expectEqual(0, @intFromPtr(owned.owned.ptr) % 64);
     const Owner = struct {
         releases: usize = 0,
         fn release(raw: *anyopaque) void {

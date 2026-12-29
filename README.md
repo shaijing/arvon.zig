@@ -436,6 +436,64 @@ assert c.base is None and c.strides == (8,)
 切片会保留整块底层内存。若只想长期保留一个小片段，使用 `a[start:stop].copy()`
 创建独立连续张量。只要仍有视图引用借用的存储，源数据的修改就能被视图看到。
 
+## CPU 内存管理
+
+扩展默认静态编译随源码提供的 mimalloc 3.7.3，用于 zigo 自己分配的原生内存。
+CPython 对象仍由 Python 管理，外部缓冲区和 DLPack 张量保留原释放方式。
+自有 Tensor 的数据起始地址按 64 字节对齐，切片首元素和外部数据可以有任意偏移。
+
+最后一个视图或导出引用释放后，Storage 缓存可复用这块内存。默认缓存最多
+16 MiB，每个容量档位最多 16 块，超过 1 MiB 的单块直接交还分配器。
+小块按 64 字节向上取整，超过 256 字节后每翻倍划分为四档。
+
+```python
+import zigo
+
+zigo.empty_cache()
+zigo.reset_peak_memory_stats()
+before = zigo.memory_stats()["allocated_bytes"]
+a = zigo.Tensor(range(1024), "float32")
+v = a[:4]
+del a
+assert zigo.memory_stats()["allocated_bytes"] == before + 4096
+del v
+print(zigo.memory_stats())
+zigo.empty_cache()
+```
+
+`memory_stats()` 返回进程内自有 CPU Tensor 数据的快照。根存储只计一次。
+统计范围不包括外部数据、对象元数据、自动求导节点、GEMM 工作区和显存。
+
+| 字段 | 含义 |
+|---|---|
+| `allocator` | 扩展使用的原生分配器，默认 `mimalloc` |
+| `allocated_bytes`、`peak_allocated_bytes` | 活跃存储的逻辑字节数及其峰值 |
+| `reserved_bytes`、`peak_reserved_bytes` | 活跃块容量与缓存块容量之和及其峰值，包含档位取整 |
+| `cached_bytes` | 可复用的空闲块容量 |
+| `cache_hits`、`cache_misses` | 累计复用和新分配次数，零长度请求不计数 |
+| `cache_limit_bytes`、`max_block_bytes` | 空闲缓存总上限与单块上限，关闭缓存时均为 0 |
+
+`reset_peak_memory_stats()` 将两个峰值重置为当前值，保留命中和未命中次数。
+`empty_cache()` 将空闲 Storage 和空闲线程池的 GEMM 缓冲区交还原生分配器，
+保留使用中的数据。分配器可能继续保留内存，因此进程常驻内存不一定立即下降。
+
+### 构建开关与内存基准
+
+`-Dmimalloc=false` 切换至 libc，`-Dstorage-cache=false` 关闭 Tensor 缓存。
+两者独立，均在构建时生效。通过 setuptools 构建时可分别设置环境变量
+`ZIGO_MIMALLOC=false` 与 `ZIGO_STORAGE_CACHE=false`。
+
+```sh
+zig build bench-alloc
+.venv/bin/python benchmarks/bench_memory.py --sizes 64 1024 16384 262144 1048576 --batch 8 -r 7
+```
+
+第一个基准直接比较两种分配器的 64 字节对齐分配与释放，批量持有 16 块，
+不读写数据区。第二个在临时目录中构建四种 ReleaseFast 扩展，分别在独立进程中
+预热并计时 `Tensor.copy()` 和释放，包含 Python 调用与数据复制。大小以字节为单位，
+`--batch` 指定同时存活的副本数。两者均报告每次操作的耗时中位数和 libc 耗时
+除以 mimalloc 耗时的比值，基准不会替换本地扩展。
+
 ## NumPy 零拷贝互操作
 
 NumPy 是可选依赖。开发时运行 `uv sync --extra numpy`，从源码安装可用
@@ -532,7 +590,10 @@ uv run python benchmarks/bench_batch.py --sizes 8 1024 1000000 -r 3
   自己的任务，完成后可从其他线程领取剩余任务。每块输出由同一线程沿整个归约轴累加。
 - 当多个任务复用右矩阵且打包成本较高时，先并行打包，再共享只读数据。完全广播的
   右矩阵只需打包一份。每次调用最多为共享打包申请 8 MiB，超过预算或分配失败时
-  各线程单独打包。调用结束即释放，修改输入后下次计算会使用新值。
+  各线程单独打包。每次调用重新读取输入并打包，避免复用旧值。
+- 线程池跨调用复用按 64 字节对齐的工作区，每个线程独占一段。工作区和共享打包区
+  按需增长，最多分别保留 24 MiB 和 8 MiB。嵌套调用或线程池忙时使用独立临时缓冲区。
+  解释器退出时释放缓存，也可在空闲时调用 `zigo.empty_cache()`。
 - Linux 上按调用线程允许使用的 CPU 集合选择核心。优先使用物理性能核，再使用
   能效核和 SMT 线程。混合架构上的性能核工作线程会尽量避开调用线程所在的核。
   调用线程的亲和性不变。其他系统由操作系统调度。

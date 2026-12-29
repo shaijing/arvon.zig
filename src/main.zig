@@ -3,10 +3,14 @@ const tensor = @import("tensor.zig");
 const py = @import("py");
 const pyz = @import("python.zig");
 const binding = @import("bindings/dispatch.zig");
+const memory = @import("bindings/memory.zig");
 const core = @import("zigo");
 const ops = tensor.Ops.methods(true);
 const methods = ops[0..ops.len].* ++ [_]py.PyMethodDef{
     pyz.noArgs("cuda_available", binding.cudaAvailable, "Check availability of the optional CUDA matmul backend."),
+    pyz.noArgs("memory_stats", memory.stats, "Return process-wide byte counts and cache statistics for owned CPU Tensor storage."),
+    pyz.noArgs("reset_peak_memory_stats", memory.resetPeak, "Reset both CPU storage peaks to their current values."),
+    pyz.noArgs("empty_cache", memory.emptyCache, "Return unused Tensor storage and idle GEMM scratch buffers to the allocator."),
 };
 const native = pyz.Module("zigo._native", &methods);
 
@@ -15,8 +19,9 @@ const native = pyz.Module("zigo._native", &methods);
 const Cleanup = enum(u8) { empty, registering, ready };
 var cleanup: std.atomic.Value(Cleanup) = .init(.empty);
 
-fn releaseWorkers() callconv(.c) void {
+fn releaseResources() callconv(.c) void {
     core.shutdownThreadPool();
+    core.storage_cache.emptyCache();
     cleanup.store(.empty, .release);
 }
 
@@ -25,7 +30,7 @@ fn registerCleanup() bool {
         if (state == .ready) return true;
         std.atomic.spinLoopHint();
     }
-    const ok = py.Py_AtExit(releaseWorkers) == 0;
+    const ok = py.Py_AtExit(releaseResources) == 0;
     cleanup.store(if (ok) .ready else .empty, .release);
     return ok;
 }
@@ -39,7 +44,7 @@ export fn PyInit__native() callconv(.c) pyz.Object {
     }
     if (!registerCleanup()) {
         pyz.decref(module);
-        return pyz.fail(py.PyExc_RuntimeError, "could not register CPU thread pool cleanup");
+        return pyz.fail(py.PyExc_RuntimeError, "could not register native resource cleanup");
     }
     return module;
 }

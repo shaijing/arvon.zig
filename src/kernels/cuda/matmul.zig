@@ -98,8 +98,8 @@ const Api = struct {
         } else {
             // Pack exactly once before any batch broadcasting. This also
             // supports non-element-aligned and negative host strides.
-            const bytes = std.heap.c_allocator.alloc(u8, src.nbytes()) catch return error.CudaFailure;
-            defer std.heap.c_allocator.free(bytes);
+            const bytes = core.memory.allocator.alloc(u8, src.nbytes()) catch return error.CudaFailure;
+            defer core.memory.allocator.free(bytes);
             const width = src.dtype.width();
             for (0..src.len()) |i| @memcpy(bytes[i * width ..][0..width], src.bytesAt(i)[0..width]);
             if (self.copy(device, bytes.ptr, bytes.len, .host_to_device) != 0) return error.CudaFailure;
