@@ -1,6 +1,7 @@
 //! CPU GEMM. Each worker owns complete output tiles, including the entire
 //! reduction over K. No shared partial sums or cross-thread reductions.
 const std = @import("std");
+const avx2 = @import("avx2.zig");
 const isa = @import("isa.zig");
 const builtin = @import("builtin");
 const cache = @import("cache.zig");
@@ -27,22 +28,27 @@ pub fn run(comptime T: type, plan: *const Plan, out: [*]align(1) T) bool {
     const lanes = comptime isa.vectorLength(Acc) orelse return false;
     if (plan.cols < lanes) return false;
     const K = Kernel(Acc, lanes, isa.has_bf16 and T == @import("../../bfloat16.zig").BFloat16);
-    const schedule = Schedule.init(plan.left.len(), plan.rows, plan.cols, plan.inner, K.nr, low);
+    // Pack a transposed A once per row block instead of gathering it for
+    // each column panel. Row tasks can then reuse it across the whole block.
+    const transpose_a = isa.has_avx2 and plan.row_step == @sizeOf(T) and
+        plan.left_step != @sizeOf(T) and plan.rows >= lanes and plan.inner >= lanes;
+    const schedule = Schedule.init(plan.left.len(), plan.rows, plan.cols, plan.inner, K.nr, low or transpose_a);
     const count = schedule.workers;
     const blocks = cache.blocks(K.nr * @sizeOf(Acc), @sizeOf(Acc));
     const mc = @min(if (low) blocks.halfRows() else blocks.mc, plan.rows);
     const nc = if (low) @min(256, plan.cols) else plan.cols;
     const kc = @min(blocks.kc, plan.inner);
-    const scratch_len = if (low) mc * (kc + nc) else 0;
+    const scratch_len = if (low) mc * (kc + nc) else if (transpose_a) mc * kc else 0;
     const allocator = if (builtin.is_test) std.testing.allocator else if (builtin.link_libc) std.heap.c_allocator else std.heap.page_allocator;
     // Reserve per-worker storage before any writes. Allocation failure can
     // still safely fall back to the scalar implementation.
-    const scratch = allocator.alloc(f32, count * scratch_len) catch return false;
+    const scratch = allocator.alloc(Acc, count * scratch_len) catch return false;
     defer allocator.free(scratch);
     const shared = Shared(T, K).prepare(allocator, plan, schedule, mc);
     defer if (shared) |buf| allocator.free(buf.data);
     const job = Job(T, K){
         .shared = shared,
+        .transpose_a = transpose_a,
         .plan = plan,
         .out = out,
         .mc = mc,
@@ -66,8 +72,9 @@ fn Job(comptime T: type, comptime K: type) type {
         nc: usize,
         kc: usize,
         schedule: Schedule,
+        transpose_a: bool,
         shared: ?Shared(T, K),
-        scratch: []f32,
+        scratch: []Acc,
         scratch_len: usize,
 
         fn execute(raw: *const anyopaque, worker: usize, first: usize, stop: usize) parallel.Error!void {
@@ -101,7 +108,7 @@ fn Job(comptime T: type, comptime K: type) type {
             col: usize,
             m: usize,
             n: usize,
-            scratch: []f32,
+            scratch: []Acc,
         ) void {
             const p = self.plan;
             const a = p.left.position(batch) + @as(isize, @intCast(row)) * p.row_step;
@@ -114,11 +121,16 @@ fn Job(comptime T: type, comptime K: type) type {
             while (depth < p.inner) : (depth += self.kc) {
                 const size = @min(self.kc, p.inner - depth);
                 const base = a + @as(isize, @intCast(depth)) * p.left_step;
-                const mat = if (low) blk: {
-                    for (0..m) |i| {
-                        half.widen(T, scratch[i * size ..][0..size], p.left.data, base + @as(isize, @intCast(i)) * p.row_step, p.left_step);
-                    }
-                    break :blk Matrix{ .data = @ptrCast(scratch.ptr), .row_step = @intCast(size * 4), .left_step = 4, .cols = n };
+                const pack_a = low or self.transpose_a;
+                const mat = if (pack_a) blk: {
+                    if (isa.has_avx2 and self.transpose_a) {
+                        avx2.pack(T, Acc, scratch.ptr, size, m, size, p.left.data, base, p.left_step);
+                    } else if (low) {
+                        for (0..m) |i| {
+                            half.widen(T, scratch[i * size ..][0..size], p.left.data, base + @as(isize, @intCast(i)) * p.row_step, p.left_step);
+                        }
+                    } else unreachable;
+                    break :blk Matrix{ .data = @ptrCast(scratch.ptr), .row_step = @intCast(size * @sizeOf(Acc)), .left_step = @sizeOf(Acc), .cols = if (low) n else p.cols };
                 } else Matrix{ .data = p.left.data, .row_step = p.row_step, .left_step = p.left_step, .cols = p.cols };
                 var j: usize = 0;
                 while (j < n) : (j += K.nr) {
@@ -129,7 +141,7 @@ fn Job(comptime T: type, comptime K: type) type {
                         K.pack(T, &panel, p.right.data, offset, p.right_step, p.col_step, size, width);
                         break :blk &panel;
                     };
-                    K.update(mat, if (low) 0 else base, rhs, c + j, m, depth != 0, size, width);
+                    K.update(mat, if (pack_a) 0 else base, rhs, c + j, m, depth != 0, size, width);
                 }
             }
             if (low) for (0..m) |i| half.narrow(T, dst + i * p.cols, c[i * n ..][0..n]);
@@ -153,6 +165,8 @@ fn Kernel(comptime T: type, comptime lanes: usize, comptime bf16: bool) type {
         }
 
         pub fn pack(comptime Input: type, dst: [*]T, src: [*]const u8, offset: isize, rs: isize, cs: isize, size: usize, width: usize) void {
+            if (isa.has_avx2 and rs == @sizeOf(Input) and cs != @sizeOf(Input) and size >= lanes and width >= lanes)
+                return avx2.pack(Input, T, dst, nr, size, width, src, offset, cs);
             for (0..size) |k| {
                 const base = offset + @as(isize, @intCast(k)) * rs;
                 const row = dst[k * nr ..][0..nr];
@@ -219,7 +233,11 @@ fn Kernel(comptime T: type, comptime lanes: usize, comptime bf16: bool) type {
             safe_rhs: bool,
         ) void {
             var acc: [n][2]V = @splat(@splat(@splat(0)));
-            if (accumulate) {
+            if (isa.has_avx2 and width == nr) {
+                if (accumulate) {
+                    inline for (0..n) |r| acc[r] = @as(*align(1) const [2]V, @ptrCast(c + r * ldc)).*;
+                }
+            } else if (accumulate) {
                 inline for (0..n) |r| {
                     const values: *[nr]T = @ptrCast(&acc[r]);
                     @memcpy(values[0..width], c[r * ldc ..][0..width]);
@@ -238,6 +256,10 @@ fn Kernel(comptime T: type, comptime lanes: usize, comptime bf16: bool) type {
                         }
                     }
                 }
+            }
+            if (isa.has_avx2 and width == nr) {
+                inline for (0..n) |r| @as(*align(1) [2]V, @ptrCast(c + r * ldc)).* = acc[r];
+                return;
             }
             inline for (0..n) |r| {
                 const values: *const [nr]T = @ptrCast(&acc[r]);

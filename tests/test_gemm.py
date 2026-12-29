@@ -137,3 +137,29 @@ class GemmTests(unittest.TestCase):
                         b.fill_(0)
                         self.assertIs(zigo.matmul(a, b, out=out), out)
                         self.assertEqual(out.abs().max(), 0)
+
+    def test_transposed_panels_with_unaligned_inputs(self):
+        # Odd extents exercise the row, column and depth tails. Alternating
+        # signs and distinct values expose swapped lanes and reversed strides.
+        m, k, n = 37, 263, 39
+
+        def view(rows, cols, dtype, width):
+            size = rows * cols
+            t = Tensor.from_buffer(
+                bytearray(1 + size * width), dtype=dtype, offset=1, count=size
+            )
+            t.copy_(Tensor([i % 11 - 5 for i in range(size)], dtype))
+            return t.reshape(rows, cols)
+
+        for dtype, width in (
+            ("float16", 2),
+            ("bfloat16", 2),
+            ("float32", 4),
+            ("float64", 8),
+        ):
+            a = view(k, m, dtype, width).T[:, ::-1]
+            b = view(n, k, dtype, width).T[:, ::-1]
+            expected = a.copy() @ b.copy()
+            for x, y in ((a, b.copy()), (a.copy(), b), (a, b)):
+                with self.subTest(dtype=dtype, strides=(x.strides, y.strides)):
+                    self.assertEqual((x @ y).tolist(), expected.tolist())

@@ -512,6 +512,10 @@ uv run python benchmarks/bench_batch.py --sizes 8 1024 1000000 -r 3
 右矩阵按列分块打包。每个微内核计算最多 6 行、每行两个 SIMD 向量，
 在 AVX2 上对应 float32 的 6×16 或 float64 的 6×8。
 
+- 在支持 AVX2 的目标上，转置后行索引方向连续的输入可在 256 位寄存器中分块转置。
+  float32 使用 8×8 块，float64 使用 4×4 块，float16 和 bfloat16 先扩展为 float32。
+  左矩阵按行块和归约块打包，供多个列块复用。每个工作线程为此最多额外使用
+  384 KiB（float32）或 768 KiB（float64），半精度输入复用已有缓冲区。
 - float16 和 bfloat16 输入按块转换成 float32，在整个归约过程中保留 float32
   累加值，写回时才舍入到原类型。每个工作线程复用一块临时内存，最多 384 KiB。
 - Linux 上首次使用时从 sysfs 读取 CPU 0 的 L1 数据缓存和 L2 容量。
@@ -561,6 +565,8 @@ PYTHONPATH=python uv run --no-project --python .venv/bin/python \
 分别预热并校验结果，计时排除输入构造和转换。每轮轮换执行顺序，报告
 7 轮耗时的中位数、按 `2 × B × M × K × N` 估算的 GFLOP/s 和相对 zigo 的加速比。
 
+- `--layout NN|TN|NT|TT` 的两个字母分别指定左、右矩阵的布局。`N` 表示连续输入，
+  `T` 表示转置视图。例如 `--layout TN` 测试左矩阵转置，逻辑形状和数值保持不变。
 - `--sizes 128 128x256x64 8x64x64x64` 分别指定方阵边长、`MxKxN` 和 `BxMxKxN`。
   左矩阵为 `M×K`，右矩阵为 `K×N`，`B` 表示批大小。
 - `--mode out` 复用输出，`--mode alloc` 将每次分配结果的开销计入耗时。

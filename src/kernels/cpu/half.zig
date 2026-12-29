@@ -4,21 +4,23 @@ const std = @import("std");
 const isa = @import("isa.zig");
 const BF16 = @import("../../bfloat16.zig").BFloat16;
 
+pub inline fn load(comptime T: type, comptime lanes: usize, p: [*]const u8) @Vector(lanes, f32) {
+    const U = @Vector(lanes, u32);
+    const bits = @as(*align(1) const @Vector(lanes, u16), @ptrCast(p)).*;
+    return if (T == f16) @floatCast(@as(@Vector(lanes, f16), @bitCast(bits))) else blk: {
+        const raw = @as(U, bits) << @splat(16);
+        const nan = (raw & @as(U, @splat(0x7fffffff))) > @as(U, @splat(0x7f800000));
+        break :blk @bitCast(@select(u32, nan, raw | @as(U, @splat(0x400000)), raw));
+    };
+}
+
 pub fn widen(comptime T: type, dst: []f32, src: [*]const u8, offset: isize, stride: isize) void {
     const lanes = comptime isa.vectorLength(f32) orelse 1;
-    const V = @Vector(lanes, f32);
-    const U = @Vector(lanes, u32);
     var i: usize = 0;
     if (stride == 2) {
         const p = src + @as(usize, @intCast(offset));
         while (i + lanes <= dst.len) : (i += lanes) {
-            const bits = @as(*align(1) const @Vector(lanes, u16), @ptrCast(p + i * 2)).*;
-            const x: V = if (T == f16) @floatCast(@as(@Vector(lanes, f16), @bitCast(bits))) else blk: {
-                const raw = @as(U, bits) << @splat(16);
-                const nan = (raw & @as(U, @splat(0x7fffffff))) > @as(U, @splat(0x7f800000));
-                break :blk @bitCast(@select(u32, nan, raw | @as(U, @splat(0x400000)), raw));
-            };
-            dst[i..][0..lanes].* = x;
+            dst[i..][0..lanes].* = load(T, lanes, p + i * 2);
         }
     }
     while (i < dst.len) : (i += 1) {

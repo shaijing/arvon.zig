@@ -4,12 +4,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cpu = builtin.cpu;
 const avx512 = builtin.zig_backend == .stage2_llvm and cpu.arch.isX86() and cpu.has(.x86, .avx512f);
+pub const has_avx2 = cpu.arch.isX86() and cpu.has(.x86, .avx2);
 pub const has_bf16 = avx512 and cpu.has(.x86, .avx512bf16);
 
 pub fn vectorLength(comptime T: type) ?comptime_int {
     // GEMM explicitly uses full-width vectors even on targets where the
     // general-purpose autovectorizer prefers 256-bit instructions.
     if (avx512) return 512 / @bitSizeOf(T);
+    if (has_avx2) return 256 / @bitSizeOf(T);
     return std.simd.suggestVectorLength(T);
 }
 

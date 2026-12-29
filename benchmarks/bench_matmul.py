@@ -1,4 +1,4 @@
-"""Compare CPU matmul on shared, contiguous inputs with or without output reuse."""
+"""Compare CPU matmul on shared inputs with or without output reuse."""
 
 import argparse
 import math
@@ -70,8 +70,20 @@ def bench(dims, args, np, torch, zigo):
     elif dtype == "float16":
         expected = expected.astype(dtype)
     timers = {}
+
+    # Transpose after wrapping so BF16 conversion cannot materialize a
+    # contiguous copy of the very layout we want to measure.
+    def operand(name, wrap, data, layout):
+        if layout == "N":
+            return wrap(data)
+        storage = wrap(data.swapaxes(-1, -2).copy())
+        if name == "NumPy":
+            return storage.swapaxes(-1, -2)
+        return storage.transpose(-1, -2)
+
     for name, matmul, wrap in implementations:
-        a, b = wrap(left), wrap(right)
+        a = operand(name, wrap, left, args.layout[0])
+        b = operand(name, wrap, right, args.layout[1])
         scope = {"matmul": matmul, "a": a, "b": b}
         if args.mode == "out":
             out = wrap(np.full(expected.shape, np.nan, dtype=dtype))
@@ -121,6 +133,13 @@ def main():
         choices=("float16", "bfloat16", "float32", "float64"),
         default="float32",
     )
+    parser.add_argument(
+        "--layout",
+        type=str.upper,
+        choices=("NN", "TN", "NT", "TT"),
+        default="NN",
+        help="input layouts for A and B: N for contiguous, T for transposed",
+    )
     parser.add_argument("--mode", choices=("out", "alloc"), default="out")
     parser.add_argument(
         "--threads", type=int, default=1, help="CPU thread limit for all libraries"
@@ -152,7 +171,7 @@ def main():
         f"NumPy {np.__version__}  PyTorch {torch.__version__}"
     )
     print(
-        f"CPU  {args.dtype}  mode={args.mode}  median of {args.repeat} rounds  "
+        f"CPU  {args.dtype}  mode={args.mode}  layout={args.layout}  median of {args.repeat} rounds  "
         f"BLAS threads requested={args.threads}  PyTorch={torch.get_num_threads()}  zigo cap={min(args.threads, 32)}"
     )
     print(

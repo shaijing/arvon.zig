@@ -12,22 +12,22 @@ pub const Schedule = struct {
     stripes: usize,
     units: usize,
 
-    pub fn init(batches: usize, m: usize, n: usize, k: usize, nr: usize, low: bool) Schedule {
+    pub fn init(batches: usize, m: usize, n: usize, k: usize, nr: usize, pack_a: bool) Schedule {
         // Budget work in pairs of vector multiply-adds. Very
         // short reductions need enough output per task to amortize dispatch.
         const panels = (n - 1) / nr + 1;
         const cost = batches * m * panels *| k;
-        const min_work: usize = if (k < 32) 65536 else if (low) 16384 else 24576;
+        const min_work: usize = if (k < 32) 65536 else if (pack_a) 16384 else 24576;
         const limit = parallel.workerCount(cost, min_work);
-        return split(batches, m, n, nr, low, limit);
+        return split(batches, m, n, nr, pack_a, limit);
     }
 
-    fn split(batches: usize, m: usize, n: usize, nr: usize, low: bool, limit: usize) Schedule {
+    fn split(batches: usize, m: usize, n: usize, nr: usize, pack_a: bool, limit: usize) Schedule {
         // Giving each worker full B panels avoids packing them repeatedly.
-        // For half inputs this would repeat the conversion of A, so prefer
+        // When A needs conversion or transposition, avoid repeating it by using
         // row groups unless the output is particularly wide.
         const by_col = n / 2 > m or
-            (!low and m <= 2 * cache.max_mc and n / nr >= limit and n % nr == 0);
+            (!pack_a and m <= 2 * cache.max_mc and n / nr >= limit and n % nr == 0);
         const width = if (by_col) nr else mr;
         const length = if (by_col) n else m;
         const tiles = (length - 1) / width + 1;
