@@ -21,6 +21,32 @@ class Precision(unittest.TestCase):
 
 @unittest.skipUnless(z.cuda_available(), "requires CUDA and cuBLAS")
 class Execution(unittest.TestCase):
+    def test_npp_follows_device_and_stream(self):
+        if not z.cuda_libraries("npps")["npps"]["bindings"]:
+            self.skipTest("requires NPP")
+        devices = range(z.cuda.device_count())
+        original = z.cuda.current_device()
+        for device in (*devices, *reversed(devices)):
+            with self.subTest(device=device), z.cuda.stream(z.cuda.Stream(device)):
+                x = z.Tensor([-2, 4], "float32").cuda()
+                self.assertEqual(x.device, f"cuda:{device}")
+                self.assertEqual(((x + 1) * 2).tolist(), [-2, 10])
+                self.assertEqual(abs(x).tolist(), [2, 4])
+                self.assertEqual((x / x).tolist(), [1, 1])
+            self.assertEqual(z.cuda.current_device(), original)
+
+    def test_bf16_rounding_and_stream_order(self):
+        if not z.cuda_libraries("cudnn")["cudnn"]["bindings"]:
+            self.skipTest("requires cuDNN")
+        values = [1 + 2**-8, 1 + 3 * 2**-8, -0.0, float("inf"), float("-inf")]
+        for dtype in ("float32", "float64"):
+            x = z.Tensor(values * 53, dtype)
+            with z.cuda.stream(z.cuda.Stream()):
+                result = x.cuda().astype("bfloat16")
+            with z.cuda.stream(z.cuda.Stream()):
+                widened = result.astype(dtype)
+            self.assertEqual(widened.tolist(), x.astype("bfloat16").tolist())
+
     def test_cuda_autocast(self):
         if not z.cuda_libraries("cudnn")["cudnn"]["bindings"]:
             self.skipTest("requires cuDNN")

@@ -148,24 +148,28 @@ pub fn broadcast(scope: cuda.Scope, lease: *?Lease, spec: Broadcast, subtract: b
     }
 }
 
-pub fn context(scope: cuda.Scope, api: *const cuda.bindings.Npps) Error!cuda.bindings.NppContext {
-    var ctx: cuda.bindings.NppContext = undefined;
-    try check(api.nppGetStreamContext(&ctx));
-    if (ctx.device != scope.index) return error.DeviceMismatch;
+pub fn context(scope: cuda.Scope) Error!cuda.bindings.NppContext {
+    // NPP's global context can keep the first device after cudaSetDevice.
+    const props = try cuda.deviceProperties(scope.index);
     const stream = try scope.currentStream();
-    ctx.stream = stream.handle;
-    ctx.flags = 0;
-    if (stream.handle != null) {
-        if (stream.api.cudaStreamGetFlags) |flags| try check(flags(stream.handle, &ctx.flags));
-    }
-    ctx.reserved = 0;
-    return ctx;
+    return .{
+        .device = @intCast(scope.index),
+        .threads_per_block = props.threads_per_block,
+        .shared_per_block = props.shared_per_block,
+        .multiprocessors = props.multiprocessors,
+        .threads_per_sm = props.threads_per_sm,
+        .major = props.major,
+        .minor = props.minor,
+        .stream = stream.handle,
+        .flags = stream.flags,
+        .reserved = 0,
+    };
 }
 
 pub fn absolute(scope: cuda.Scope, dtype: DType, n: usize, x: Ptr, dst: Ptr) Error!void {
     const api = cuda.bindings.get(.npps) catch return error.NppUnavailable;
     const abs = if (dtype == .float64) api.nppsAbs_64f_Ctx else api.nppsAbs_32f_Ctx;
-    const ctx = try context(scope, api);
+    const ctx = try context(scope);
     try check(abs(x, dst, n, ctx));
     // NPP preserves -0. Adding positive zero gives Python abs semantics.
     try check(if (dtype == .float64) api.nppsAddC_64f_I_Ctx(0, dst, n, ctx) else api.nppsAddC_32f_I_Ctx(0, dst, n, ctx));
@@ -173,7 +177,7 @@ pub fn absolute(scope: cuda.Scope, dtype: DType, n: usize, x: Ptr, dst: Ptr) Err
 
 pub fn divide(scope: cuda.Scope, dtype: DType, n: usize, x: Ptr, y: Ptr, dst: Ptr) Error!void {
     const api = cuda.bindings.get(.npps) catch return error.NppUnavailable;
-    const ctx = try context(scope, api);
+    const ctx = try context(scope);
     // NPP divides its second operand by its first.
     const div = if (dtype == .float64) api.nppsDiv_64f_Ctx else api.nppsDiv_32f_Ctx;
     try check(div(y, x, dst, n, ctx));
@@ -212,7 +216,7 @@ pub fn scalar(scope: cuda.Scope, comptime op: Operator, index: usize, dtype: DTy
     inline for (.{ f32, f64 }) |F| {
         if (@sizeOf(F) == dtype.width()) {
             const f = scalarOp(F, api, op, index) orelse return error.NppUnavailable;
-            return check(f(x, try weakValue(F, host), dst, n, try context(scope, api)));
+            return check(f(x, try weakValue(F, host), dst, n, try context(scope)));
         }
     }
     unreachable;

@@ -59,7 +59,7 @@ fn complex(comptime op: Operator, s: anytype, args: *const Args(op, .cuda), layo
     const n = layout.len();
     const a = try s.input(args.inputs[0], layout, d);
     const npp = cuda.bindings.get(.npps) catch return error.NppUnavailable;
-    const ctx = try pointwise.context(s.scope, npp);
+    const ctx = try pointwise.context(s.scope);
     const component: DType = if (d == .complex64) .float32 else .float64;
     switch (op) {
         .add, .sub, .mul => {
@@ -134,7 +134,7 @@ pub fn run(comptime op: Operator, s: anytype, args: *const Args(op, .cuda), layo
     if (n == 0) return (try s.scope.currentStream()).zeroAsync(out, dst.nbytes());
     if (layout.dtype.isComplex()) return complex(op, s, args, layout, out);
     const npp = cuda.bindings.get(.npps) catch return error.NppUnavailable;
-    const ctx = try pointwise.context(s.scope, npp);
+    const ctx = try pointwise.context(s.scope);
     const d: DType = if (layout.dtype == .int32 or op == .sum or op == .squares or op == .mean) .float64 else .float32;
     const other = if (args.weak) |i| args.inputs[1 - i] else args.inputs[0];
     const x = try widen(s, npp, ctx, other, if (args.weak == 0) other.layout else layout, d);

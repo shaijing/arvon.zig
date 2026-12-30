@@ -21,7 +21,12 @@ const Key = union(enum) {
     reduction: struct { dtype: DType, op: Reduction, nan: bool },
 };
 const Descriptors = @import("object_cache.zig").Cache(Key, destroy);
-pub const clearHandle = Descriptors.clearHandle;
+const bf16 = @import("bf16.zig");
+
+pub fn clearHandle(owner: Handle) void {
+    bf16.clearHandle(owner);
+    Descriptors.clearHandle(owner);
+}
 
 fn destroy(key: Key, object: Handle) void {
     const api = cuda.bindings.get(.cudnn) catch unreachable;
@@ -74,6 +79,10 @@ fn tensor4d(self: Self, dtype: DType, dims: [4]c_int) Error!Handle {
 }
 
 pub fn convert(self: Self, src: Ptr, from: DType, dst: Ptr, to: DType, n: usize) Error!void {
+    if (from == .bfloat16 or to == .bfloat16) {
+        const props = try cuda.deviceProperties(self.scope.index);
+        if (props.major < 8) return bf16.convert(self.scope, self.lease.handle, props, src, from, dst, to, n);
+    }
     const a = try self.tensor(from, 1, n);
     const c = try self.tensor(to, 1, n);
     // cuDNN's single-element transform also reads double coefficients

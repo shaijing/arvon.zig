@@ -30,8 +30,6 @@ def isolated(script, *args, env=None):
 class CudaLibraryTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "requires Linux dynamic loading")
     def test_automatic_wheels_and_per_library_system_fallback(self):
-        import _ctypes
-
         with tempfile.TemporaryDirectory() as root:
             site = Path(root, "site-packages")
             dist = Path(root, "dist-packages")
@@ -43,10 +41,10 @@ class CudaLibraryTests(unittest.TestCase):
                 dist / "cutensor/lib/libcutensor.so.2",
             ):
                 lib.parent.mkdir(parents=True, exist_ok=True)
-                lib.symlink_to(_ctypes.__file__)
+                lib.symlink_to(arvon._native.__file__)
             # The system candidates must not share a loaded wheel's inode.
             for name in ("libcupti.so.13", "libcurand.so.10"):
-                shutil.copyfile(_ctypes.__file__, Path(root, name))
+                shutil.copyfile(arvon._native.__file__, Path(root, name))
             # A script directory is not a package installation directory.
             unrelated = Path(root, "nvidia/cu13/lib")
             unrelated.mkdir(parents=True)
@@ -100,8 +98,6 @@ class CudaLibraryTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux dynamic loading")
     def test_toolkit_sonames_and_npp_wheel(self):
-        import _ctypes
-
         # Loadable stand-ins keep these tests independent of the installed SDK.
         script = """
             import json, sys, arvon as z
@@ -117,7 +113,7 @@ class CudaLibraryTests(unittest.TestCase):
             def provide(component, soname):
                 path = Path(root, component, "lib", soname)
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.symlink_to(_ctypes.__file__)
+                path.symlink_to(arvon._native.__file__)
 
             provide("cuda_runtime", "libcudart.so.12")
             for major in (12, 13):
@@ -141,14 +137,12 @@ class CudaLibraryTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux dynamic loading")
     def test_major_only_keeps_discovered_paths(self):
-        import _ctypes
-
         with tempfile.TemporaryDirectory() as root:
             site = Path(root, "site-packages")
             for major, part in ((12, "cuda_runtime"), (13, "cu13")):
                 lib = site / "nvidia" / part / "lib" / f"libcudart.so.{major}"
                 lib.parent.mkdir(parents=True)
-                lib.symlink_to(_ctypes.__file__)
+                lib.symlink_to(arvon._native.__file__)
             result = isolated(
                 """
                 import json, sys
@@ -214,10 +208,8 @@ class CudaLibraryTests(unittest.TestCase):
     def test_missing_symbols_are_distinct_from_missing_files(self):
         # A real shared object with no CUDA exports exercises the partial ABI.
         with tempfile.TemporaryDirectory() as root:
-            import _ctypes
-
-            Path(root, "libcurand.so.10").symlink_to(_ctypes.__file__)
-            Path(root, "libcufft.so.12").symlink_to(_ctypes.__file__)
+            Path(root, "libcurand.so.10").symlink_to(arvon._native.__file__)
+            Path(root, "libcufft.so.12").symlink_to(arvon._native.__file__)
             result = isolated(
                 """
                 import json, sys, arvon as z
@@ -236,14 +228,12 @@ class CudaLibraryTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux dynamic loading")
     def test_path_conflicts_and_broken_wheels(self):
-        import _ctypes
-
         with tempfile.TemporaryDirectory() as root:
             wheel = Path(root, "wheel")
             wheel.mkdir()
-            Path(root, "libcurand.so.10").symlink_to(_ctypes.__file__)
+            Path(root, "libcurand.so.10").symlink_to(arvon._native.__file__)
             Path(wheel, "libcurand.so.10").symlink_to("missing")
-            Path(wheel, "libcufft.so.12").symlink_to(_ctypes.__file__)
+            Path(wheel, "libcufft.so.12").symlink_to(arvon._native.__file__)
             Path(wheel, "libnvJitLink.so.13").symlink_to("missing")
             entry = isolated(
                 """

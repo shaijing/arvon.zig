@@ -290,7 +290,6 @@ pub const Npps = struct {
     nppsConvert_32f16s_Sfs_Ctx: ?*const fn (Const, Handle, usize, c_int, c_int, NppContext) callconv(.c) Status,
     nppsConvert_64f32s_Sfs_Ctx: ?*const fn (Const, Handle, usize, c_int, c_int, NppContext) callconv(.c) Status,
     nppsConvert_64f64s_Sfs_Ctx: ?*const fn (Const, Handle, usize, c_int, c_int, NppContext) callconv(.c) Status,
-    nppGetStreamContext: *const fn (*NppContext) callconv(.c) Status,
     nppsAddC_32f_I_Ctx: *const fn (f32, Handle, usize, NppContext) callconv(.c) Status,
     nppsAddC_64f_I_Ctx: *const fn (f64, Handle, usize, NppContext) callconv(.c) Status,
     nppsAbs_32f_Ctx: *const fn (Const, Handle, usize, NppContext) callconv(.c) Status,

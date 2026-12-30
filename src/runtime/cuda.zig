@@ -230,6 +230,41 @@ pub threadlocal var capturing = false;
 threadlocal var device_index: u32 = 0;
 threadlocal var selected: [128]?Stream = @splat(null);
 
+fn deviceAttribute(device: c_int, attribute: c_int) Error!c_int {
+    const driver = bindings.get(.driver) catch return error.CudaUnavailable;
+    var value: c_int = undefined;
+    try abi.check(driver.cuDeviceGetAttribute(&value, attribute, device));
+    return value;
+}
+
+pub const DeviceProperties = struct {
+    threads_per_block: c_int,
+    shared_per_block: usize,
+    multiprocessors: c_int,
+    threads_per_sm: c_int,
+    major: c_int,
+    minor: c_int,
+};
+
+threadlocal var properties: [selected.len]?DeviceProperties = @splat(null);
+
+pub fn deviceProperties(index: u32) Error!DeviceProperties {
+    if (index < properties.len) {
+        if (properties[index]) |cached| return cached;
+    }
+    const device: c_int = @intCast(index);
+    const result = DeviceProperties{
+        .threads_per_block = try deviceAttribute(device, 1),
+        .shared_per_block = @intCast(try deviceAttribute(device, 8)),
+        .multiprocessors = try deviceAttribute(device, 16),
+        .threads_per_sm = try deviceAttribute(device, 39),
+        .major = try deviceAttribute(device, 75),
+        .minor = try deviceAttribute(device, 76),
+    };
+    if (index < properties.len) properties[index] = result;
+    return result;
+}
+
 pub fn currentDevice() u32 {
     return device_index;
 }

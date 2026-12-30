@@ -10,6 +10,8 @@ pub const Stream = struct {
     api: *const abi.Async,
     handle: ?Handle,
     owned: bool,
+    // CUDA 12 can invalidate graph capture when querying a captured stream.
+    flags: c_uint,
 
     pub const Options = struct {
         non_blocking: bool = true,
@@ -24,20 +26,22 @@ pub const Stream = struct {
     fn init(context: abi.Context, api: *const abi.Async, options: Options) Error!Stream {
         var handle: Handle = undefined;
         try abi.check(api.cudaStreamCreateWithPriority(&handle, @intFromBool(options.non_blocking), options.priority));
-        return .{ .context = context, .api = api, .handle = handle, .owned = true };
+        return .{ .context = context, .api = api, .handle = handle, .owned = true, .flags = @intFromBool(options.non_blocking) };
     }
 
     /// The external owner keeps the handle live until all borrowers finish.
     pub fn borrow(api: *const abi.Api, index: u32, handle: ?Handle) Error!Stream {
         const context = try abi.Context.capture(api, index);
         const operations = if (api.streams) |*s| s else return error.CudaUnavailable;
+        var flags: c_uint = 0;
         if (handle) |raw| {
             const get_context = context.driver.ctx.cuStreamGetCtx orelse return error.CudaUnavailable;
             var owner: Handle = undefined;
             try abi.check(get_context(raw, &owner));
             if (owner != context.handle) return error.DeviceMismatch;
+            if (operations.cudaStreamGetFlags) |get_flags| try abi.check(get_flags(raw, &flags));
         }
-        return .{ .context = context, .api = operations, .handle = handle, .owned = false };
+        return .{ .context = context, .api = operations, .handle = handle, .owned = false, .flags = flags };
     }
 
     /// Destroying a stream does not wait for pending memory accesses.
