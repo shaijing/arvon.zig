@@ -1,5 +1,6 @@
 include build.zig build.zig.zon
-recursive-include src *.zig *.c
+recursive-include src *.zig
+recursive-include csrc *.c *.cu
 include tests/*.py benchmarks/*.py benchmarks/*.zig
 recursive-include vendor/mimalloc *.c *.h LICENSE README.md
 include docs/op.md docs/cuda.md docs/cuda-control.md docs/cuda-memory.md

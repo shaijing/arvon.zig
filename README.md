@@ -8,6 +8,8 @@
 ```text
 python/arvon/      # Python 包和公开接口
 src/               # Zig 计算逻辑、CPython 适配和模块注册
+csrc/cuda/         # NVTX 接口和运行时编译的 CUDA 内核
+csrc/cuda/tests/   # NVRTC 测试用 CUDA 源码
 tests/             # Python 集成测试
 docs/op.md         # 算子声明、变换和后端注册设计
 ```

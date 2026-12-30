@@ -78,11 +78,7 @@ fn checkLibrary(comptime id: cuda.LibraryId) !void {
     try testing.expect(v > 0);
 }
 
-const source =
-    \\extern "C" __global__ void add_one(int *data) {
-    \\    data[threadIdx.x] += 1;
-    \\}
-;
+const source = @embedFile("tests/add.cu");
 
 test "NVRTC provides PTX and diagnostic logs without requiring a GPU" {
     _ = try optional(.nvrtc);

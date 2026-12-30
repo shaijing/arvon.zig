@@ -35,6 +35,9 @@ pub fn build(b: *std.Build) void {
         .link_libc = if (target.result.os.tag == .linux) true else null,
     });
     mod.addOptions("build_options", options);
+    // NVRTC compiles the embedded CUDA sources on demand.
+    mod.addAnonymousImport("bf16.cu", .{ .root_source_file = b.path("csrc/cuda/bf16.cu") });
+    mod.addAnonymousImport("tests/add.cu", .{ .root_source_file = b.path("csrc/cuda/tests/add.cu") });
     const lib = b.addLibrary(.{
         .linkage = .dynamic,
         .name = "_native",
@@ -48,7 +51,7 @@ pub fn build(b: *std.Build) void {
     const root = lib.root_module;
     root.addImport("arvon", mod);
     root.addImport("py", py.createModule());
-    root.addCSourceFile(.{ .file = b.path("src/bindings/cuda_nvtx.c") });
+    root.addCSourceFile(.{ .file = b.path("csrc/cuda/nvtx.c") });
     if (mimalloc) addMimalloc(b, root);
 
     const bench = b.addExecutable(.{
