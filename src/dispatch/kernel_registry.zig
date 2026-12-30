@@ -31,37 +31,54 @@ pub const Report = struct {
     count: usize = 0,
 };
 
+// A full implementation covers the group even if a specialized candidate
+// runs first. Several partial kernels alone do not prove complete coverage.
+fn combinedCoverage(comptime kernels: []const type) Coverage {
+    if (kernels.len == 0) return .missing;
+    var level: Coverage = .partial;
+    inline for (kernels) |K| {
+        switch (K.coverage) {
+            .missing => @compileError("registered kernel cannot declare missing coverage: " ++ K.name),
+            .partial => {},
+            .full => level = .full,
+        }
+    }
+    return level;
+}
+
+// Build the coverage matrix during the same pass that validates every bucket.
+const CoverageRow = std.enums.EnumArray(Backend, Coverage);
+const index = blk: {
+    @setEvalBranchQuota(100_000);
+    var rows: [frontend.operators.len]CoverageRow = undefined;
+    var largest: usize = 0;
+    for (frontend.operators, &rows) |op, *row| {
+        row.* = CoverageRow.initUndefined();
+        for (std.meta.tags(Backend)) |backend| {
+            const kernels = collect(catalog, op, backend);
+            const level = combinedCoverage(kernels);
+            if (backend == .cpu and level != .full)
+                @compileError("full kernel coverage required: " ++ @tagName(op) ++ "/cpu");
+            row.set(backend, level);
+            largest = @max(largest, kernels.len);
+        }
+    }
+    break :blk .{ .rows = rows, .max_candidates = largest };
+};
+
+const coverage_table = index.rows;
+const max_candidates = index.max_candidates;
+
+comptime {
+    _ = index;
+}
+
 pub fn coverage(op: Operator, backend: Backend) Coverage {
-    return switch (backend) {
-        .cpu => cpu.coverage(op),
-        .cuda => cuda.coverage(op),
-        .metal => metal.coverage(op),
-    };
+    return coverage_table[@backingInt(op)].get(backend);
 }
 
 pub fn supports(op: Operator, backend: Backend) bool {
     return coverage(op, backend) != .missing;
-}
-
-// All rows, even ones never reached by a test, are checked against the
-// frontend. A backend must opt in to each known gap using an exhaustive
-// switch. An empty bucket cannot silently claim to implement a primitive.
-const max_candidates = blk: {
-    @setEvalBranchQuota(100_000);
-    var largest: usize = 0;
-    for (frontend.operators) |op| {
-        for (std.meta.tags(Backend)) |backend| {
-            const kernels = collect(catalog, op, backend);
-            if ((coverage(op, backend) == .missing) != (kernels.len == 0))
-                @compileError("kernel coverage mismatch: " ++ @tagName(op) ++ "/" ++ @tagName(backend));
-            largest = @max(largest, kernels.len);
-        }
-    }
-    break :blk largest;
-};
-
-comptime {
-    _ = max_candidates;
 }
 
 // The staged CUDA kernel consumes CPU views. All other candidates use
@@ -250,11 +267,25 @@ pub fn scalar(comptime op: Operator, backend: Backend, a: View, detail: *const D
     return value;
 }
 
+test "coverage combines candidates independently of priority" {
+    const Partial = struct {
+        pub const coverage = Coverage.partial;
+    };
+    const Full = struct {
+        pub const coverage = Coverage.full;
+    };
+    try std.testing.expectEqual(Coverage.missing, combinedCoverage(&.{}));
+    try std.testing.expectEqual(Coverage.partial, combinedCoverage(&.{ Partial, Partial }));
+    try std.testing.expectEqual(Coverage.full, combinedCoverage(&.{ Partial, Full }));
+    try std.testing.expectEqual(Coverage.full, combinedCoverage(&.{ Full, Partial }));
+}
+
 test "coverage is per frontend operator and backend" {
     for (frontend.operators) |op| {
         try std.testing.expectEqual(Coverage.full, coverage(op, .cpu));
-        try std.testing.expectEqual(op == .matmul, supports(op, .cuda));
-        try std.testing.expectEqual(op == .matmul, supports(op, .metal));
+        const expected: Coverage = if (op == .matmul) .partial else .missing;
+        try std.testing.expectEqual(expected, coverage(op, .cuda));
+        try std.testing.expectEqual(expected, coverage(op, .metal));
     }
     try std.testing.expect(Bucket(.matmul, .cpu).Choice != Bucket(.matmul, .cuda).Choice);
     try std.testing.expect(Bucket(.add, .cpu).Choice != Bucket(.sub, .cpu).Choice);

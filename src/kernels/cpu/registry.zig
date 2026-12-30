@@ -17,15 +17,12 @@ pub const entries = .{
     Cpu(.matmul), Cpu(.fill),    Cpu(.copy),
 };
 
-pub fn coverage(_: api.Operator) api.Coverage {
-    return .full;
-}
-
 fn Cpu(comptime id: api.Operator) type {
     const kind = frontend.definition(id).schema.kind;
     return struct {
         pub const op = id;
         pub const backend = api.Backend.cpu;
+        pub const coverage = api.Coverage.full;
         pub const name = "cpu." ++ @tagName(op);
         pub const priority: u16 = 100;
 

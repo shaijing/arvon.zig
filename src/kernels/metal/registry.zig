@@ -3,16 +3,11 @@ const api = @import("../../dispatch/kernel_api.zig");
 const matmul = @import("matmul.zig");
 
 pub const entries = .{MpsMatmul};
-pub fn coverage(op: api.Operator) api.Coverage {
-    return switch (op) {
-        .matmul => .partial,
-        .add, .sub, .mul, .div, .floor_div, .neg, .abs, .sqrt, .exp, .log, .sum, .squares, .mean, .min, .max, .fill, .copy => .missing,
-    };
-}
 
 const MpsMatmul = struct {
     pub const op = api.Operator.matmul;
     pub const backend = api.Backend.metal;
+    pub const coverage = api.Coverage.partial;
     pub const name = "metal.mps";
     pub const priority: u16 = 100;
 

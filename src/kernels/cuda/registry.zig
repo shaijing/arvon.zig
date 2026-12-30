@@ -7,18 +7,11 @@ pub const entries = .{ Cublas(false), Cublas(true) };
 pub const available = matmul.available;
 pub const clearIdleHandles = @import("cublas.zig").clearIdleHandles;
 
-// Exhaustive by design. Adding a frontend op requires an explicit decision.
-pub fn coverage(op: api.Operator) api.Coverage {
-    return switch (op) {
-        .matmul => .partial,
-        .add, .sub, .mul, .div, .floor_div, .neg, .abs, .sqrt, .exp, .log, .sum, .squares, .mean, .min, .max, .fill, .copy => .missing,
-    };
-}
-
 fn Cublas(comptime resident: bool) type {
     return struct {
         pub const op = api.Operator.matmul;
         pub const backend = api.Backend.cuda;
+        pub const coverage = api.Coverage.partial;
         pub const memory: api.Backend = if (resident) .cuda else .cpu;
         pub const name = if (resident) "cuda.cublas.resident" else "cuda.cublas.staged";
         pub const priority: u16 = if (resident) 100 else 10;
