@@ -234,19 +234,18 @@ pub fn Call(comptime op: Operator) type {
             if (dst.dtype != self.output.dtype) return true;
             if (schema.kind == .matmul) {
                 // Each converted input has independent storage.
-                return self.target.backend != .cpu or !dst.isContiguous() or
+                return !dst.isContiguous() or
                     !(dst.dtype.isFloat() or dst.dtype.isComplex()) or
                     (self.left().dtype == lhs.layout.dtype and d.overlaps(lhs)) or
                     (self.right().?.dtype == rhs.?.layout.dtype and d.overlaps(rhs.?));
             }
-            if (self.target.backend != .cpu and !dst.isContiguous()) return true;
             const a = self.input(0, lhs);
             const b = if (rhs) |v| self.input(1, v) else null;
             return switch (schema.kind) {
                 .binary => unsafeAlias(d, a) or unsafeAlias(d, b.?),
                 .unary => unsafeAlias(d, a) or (!dst.dtype.isFloat() and !dst.dtype.isComplex()),
                 .matmul => unreachable,
-                .reduction => self.target.backend != .cpu or !dst.isContiguous() or
+                .reduction => !dst.isContiguous() or
                     !(dst.dtype.isFloat() or dst.dtype.isComplex()) or d.overlaps(a) or (b != null and d.overlaps(b.?)),
                 .mutation => unsafeAlias(d, b.?) and !(d.isContiguous() and b.?.isContiguous()),
             };
@@ -254,7 +253,7 @@ pub fn Call(comptime op: Operator) type {
 
         pub fn scalar(self: *const Self, a: View) !Result {
             if (self.meta or self.target.resident()) return error.InvalidOperation;
-            return kernels.scalar(op, self.target.backend, a, &self.detail);
+            return kernels.scalar(op, a, &self.detail);
         }
 
         pub fn scalarResident(self: *const Self, a: Buffer) !Result {
@@ -263,7 +262,7 @@ pub fn Call(comptime op: Operator) type {
                 .cpu => return error.DeviceMismatch,
                 inline else => |backend| {
                     const V = @import("../core/view.zig").View(backend);
-                    return kernels.scalar(op, backend, try V.device(self.left(), a, false), &self.detail);
+                    return kernels.scalar(op, try V.device(self.left(), a, false), &self.detail);
                 },
             }
         }

@@ -10,10 +10,22 @@ import arvon
 class CudaMatmulTests(unittest.TestCase):
     def check_matmul(self, a, b):
         expected = a @ b
-        actual = arvon.matmul(a, b, backend="cuda")
+        actual = arvon.matmul(a.to("cuda"), b.to(device="cuda"), backend="cuda")
+        self.assertEqual(actual.device, "cuda:0")
         self.assertEqual(actual.dtype, expected.dtype)
         self.assertEqual(actual.shape, expected.shape)
         self.assertEqual(actual.tolist(), expected.tolist())
+
+    def test_device_mismatch_before_execution(self):
+        host = arvon.Tensor([[1, 2], [3, 4]], "float32")
+        gpu = host.to("cuda")
+        for fn in (lambda: host + gpu, lambda: gpu + host, lambda: gpu @ host,
+                   lambda: arvon.add(gpu, gpu, out=host), lambda: gpu.neg(out=host),
+                   lambda: gpu.sum(dim=0, out=host[0]), lambda: gpu.sum(backend="cpu")):
+            with self.assertRaisesRegex(ValueError, "to[(]device[)]"):
+                fn()
+        self.assertEqual(host.tolist(), [[1, 2], [3, 4]])
+        self.assertEqual(gpu.tolist(), host.tolist())
 
     def test_precision_and_strided_batches(self):
         for dtype in ("float16", "bfloat16", "float32", "float64"):
@@ -34,13 +46,14 @@ class CudaMatmulTests(unittest.TestCase):
         self.check_matmul(empty, empty.transpose(1, 2))
         self.check_matmul(empty.transpose(1, 2), empty)
         a = arvon.Tensor([[1, 2], [3, 4]], "float64")
-        out = a.T
         expected = a @ a
+        a = a.to("cuda")
+        out = a.T
         self.assertIs(arvon.matmul(a, a, backend="cuda", out=out), out)
         self.assertEqual(out.tolist(), expected.tolist())
 
     def test_unsupported_dtype(self):
-        a = arvon.Tensor([1, 2])
+        a = arvon.Tensor([1, 2]).to("cuda")
         with self.assertRaises(TypeError):
             arvon.matmul(a, a, backend="cuda")
 
@@ -54,6 +67,7 @@ class CudaMatmulTests(unittest.TestCase):
 )
 class CudaTensorTests(unittest.TestCase):
     def check_tensor(self, actual, expected):
+        self.assertEqual(actual.device, "cuda:0")
         self.assertEqual(actual.shape, expected.shape)
         self.assertEqual(actual.dtype, expected.dtype)
         for x, y in zip(actual.reshape(-1).tolist(), expected.reshape(-1).tolist(), strict=True):
@@ -64,7 +78,7 @@ class CudaTensorTests(unittest.TestCase):
         b = arvon.Tensor(range(8), "float64").reshape(4, 2)
         expected = a[:, ::-1] @ b
         self.check_tensor(a.cuda()[:, ::-1] @ b.cuda(), expected)
-        self.check_tensor(arvon.matmul(a[:, ::-1], b, backend="cuda"), expected)
+        self.check_tensor(arvon.matmul(a.to("cuda")[:, ::-1], b.to("cuda"), backend="cuda"), expected)
 
     def test_elementwise(self):
         for dtype in ("float16", "bfloat16", "float32", "float64"):
@@ -74,12 +88,12 @@ class CudaTensorTests(unittest.TestCase):
                 with self.subTest(dtype=dtype, op=op):
                     x = b if op == arvon.abs else a
                     self.check_tensor(op(x.cuda().T), op(x.T))
-                    self.check_tensor(op(x.T, backend="cuda"), op(x.T))
+                    self.check_tensor(op(x.to("cuda").T, backend="cuda"), op(x.T))
             for op in (arvon.add, arvon.sub, arvon.mul, arvon.div, arvon.floor_divide):
                 with self.subTest(dtype=dtype, op=op):
                     expected = op(a[:, ::-1], b)
                     self.check_tensor(op(a.cuda()[:, ::-1], b.cuda()), expected)
-                    self.check_tensor(op(a[:, ::-1], b, backend="cuda"), expected)
+                    self.check_tensor(op(a.to("cuda")[:, ::-1], b.to("cuda"), backend="cuda"), expected)
 
     def test_reductions(self):
         for dtype in ("float16", "bfloat16", "float32", "float64"):
@@ -88,10 +102,10 @@ class CudaTensorTests(unittest.TestCase):
             for op in (arvon.sum, arvon.sum_squares, arvon.min, arvon.max, arvon.mean):
                 with self.subTest(dtype=dtype, op=op):
                     self.assertEqual(op(y), op(x))
-                    self.assertEqual(op(x, backend="cuda"), op(x))
+                    self.assertEqual(op(y, backend="cuda"), op(x))
                     expected = op(x, dim=(0, 2), keepdim=True)
                     self.check_tensor(op(y, dim=(0, 2), keepdim=True), expected)
-                    self.check_tensor(op(x, dim=(0, 2), keepdim=True, backend="cuda"), expected)
+                    self.check_tensor(op(y, dim=(0, 2), keepdim=True, backend="cuda"), expected)
             self.assertEqual(y.sum(dim=1).device, y.device)
 
     def test_scalars_promotion_and_writeback(self):

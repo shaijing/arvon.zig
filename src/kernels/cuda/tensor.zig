@@ -1,6 +1,6 @@
-//! Adapt prepared CPU/CUDA layouts to NVIDIA's dense tensor operations.
-//! Materialize strides on the source device. Only staged calls move tensor
-//! data across PCIe; scalar reductions and division checks read one value.
+//! Pack strided inputs and convert dtypes on the selected CUDA device.
+//! Scalar reductions and division checks read back one value.
+const CudaView = @import("../../core/view.zig").View(.cuda);
 const std = @import("std");
 const cuda = @import("../../runtime/cuda.zig");
 const device = @import("../../core/device.zig");
@@ -16,7 +16,6 @@ const Ptr = [*]u8;
 const Error = api.KernelError;
 
 pub const Scratch = struct {
-    workspace: []u8 = &.{},
     scope: cuda.Scope,
     dnn: ?Dnn = null,
     buffers: [12]Ptr = undefined,
@@ -40,31 +39,16 @@ pub const Scratch = struct {
         return ptr;
     }
 
-    pub fn input(self: *Scratch, view: anytype, layout: *const Layout, dtype: DType) Error!Ptr {
+    pub fn input(self: *Scratch, view: CudaView, layout: *const Layout, dtype: DType) Error!Ptr {
         const n = layout.len();
-        const raw = if (@TypeOf(view).target == .cuda and layout.isContiguous() and view.data.aligned(layout))
+        const raw = if (layout.isContiguous() and view.data.aligned(layout))
             address(view)
         else blk: {
             const ptr = try self.alloc(layout.dtype, n);
-            if (@TypeOf(view).target == .cpu) {
-                if (layout.isContiguous()) {
-                    try self.scope.copyBytes(ptr, view.first(), layout.nbytes(), .upload);
-                } else {
-                    if (self.workspace.len < layout.nbytes()) return error.InvalidOperation;
-                    const data = self.workspace[0..layout.nbytes()];
-                    const w = layout.dtype.width();
-                    for (0..n) |i| {
-                        const pos: usize = @intCast(layout.position(i));
-                        @memcpy(data[i * w ..][0..w], view.data[pos..][0..w]);
-                    }
-                    try self.scope.copyBytes(ptr, data.ptr, data.len, .upload);
-                }
-            } else {
-                const dev = device.Device{ .location = view.data.location };
-                var spill: Layout.Spill = undefined;
-                const dense = Layout.dense(layout.dtype, layout.dims(), &spill);
-                try dev.copy(.{ .location = dev.location, .handle = ptr, .size = layout.nbytes() }, &dense, view.data, layout);
-            }
+            const dev = device.Device{ .location = view.data.location };
+            var spill: Layout.Spill = undefined;
+            const dense = Layout.dense(layout.dtype, layout.dims(), &spill);
+            try dev.copy(.{ .location = dev.location, .handle = ptr, .size = layout.nbytes() }, &dense, view.data, layout);
             break :blk ptr;
         };
         if (layout.dtype == dtype) return raw;
@@ -74,7 +58,7 @@ pub const Scratch = struct {
     }
 };
 
-pub fn address(view: anytype) Ptr {
+pub fn address(view: CudaView) Ptr {
     return @as(Ptr, @ptrCast(view.data.handle)) + @as(usize, @intCast(view.layout.offset));
 }
 
@@ -145,7 +129,7 @@ fn compute(comptime op: api.Operator, s: *Scratch, args: anytype, dtype: DType, 
     }
 }
 
-pub fn Kernel(comptime id: api.Operator, comptime resident: bool) type {
+pub fn Kernel(comptime id: api.Operator) type {
     const kind = frontend.get(id).kind;
     const library = switch (id) {
         .abs, .div, .floor_div => "npp",
@@ -157,13 +141,11 @@ pub fn Kernel(comptime id: api.Operator, comptime resident: bool) type {
         pub const op = id;
         pub const backend = api.Backend.cuda;
         pub const coverage = api.Coverage.partial;
-        pub const memory: api.Backend = if (resident) .cuda else .cpu;
-        pub const name = "cuda." ++ library ++ "." ++ @tagName(id) ++ if (resident) ".resident" else ".staged";
-        pub const priority: u16 = if (resident) 100 else 10;
-        pub const fallback = !resident;
+        pub const name = "cuda." ++ library ++ "." ++ @tagName(id) ++ ".resident";
+        pub const priority: u16 = 100;
 
         pub fn probe(q: *const api.Query(op)) api.Decision {
-            if (q.resident != resident) return .{ .reject = .placement };
+            if (!q.resident) return .{ .reject = .placement };
             if (!q.a.dtype.isFloat() or (q.b != null and !q.b.?.dtype.isFloat())) return .{ .reject = .dtype };
             if (kind == .binary and q.b.?.len() != q.a.len()) return .{ .reject = .layout };
             if (q.dst) |dst| {
@@ -172,19 +154,13 @@ pub fn Kernel(comptime id: api.Operator, comptime resident: bool) type {
                 if (!dst.isContiguous()) return .{ .reject = .layout };
             } else if (kind != .reduction) return .{ .reject = .layout };
             if (q.a.len() > std.math.maxInt(c_int)) return .{ .reject = .layout };
-            var spill: Layout.Spill = undefined;
-            const layout = if (kind == .reduction) grouped(q.detail, &spill) else q.a.*;
-            const bytes = if (resident or q.a.len() == 0) 0 else @max(
-                if (!layout.isContiguous()) q.a.nbytes() else 0,
-                if (q.b != null and !q.b.?.isContiguous()) q.b.?.nbytes() else 0,
-            );
-            return .{ .accept = .{ .shared_bytes = bytes } };
+            return .{ .accept = .{} };
         }
 
-        pub fn run(args: *const api.Prepared(op, memory), ws: *api.Workspace) Error!void {
-            const scope = if (resident) try cuda.Scope.enter(args.a.data.location.cuda) else try cuda.Scope.current();
+        pub fn run(args: *const api.Prepared(op, backend), _: *api.Workspace) Error!void {
+            const scope = try cuda.Scope.enter(args.a.data.location.cuda);
             defer scope.exit();
-            var s = Scratch{ .scope = scope, .workspace = ws.shared };
+            var s = Scratch{ .scope = scope };
             defer s.deinit();
             errdefer scope.synchronizeDefault() catch {};
             const dst = if (kind == .reduction) switch (args.output) {
@@ -201,12 +177,11 @@ pub fn Kernel(comptime id: api.Operator, comptime resident: bool) type {
             const n = dst.len();
             if (n == 0) return;
             const dtype: DType = if (kind == .reduction or dst.layout.dtype == .float64 or args.a.layout.dtype == .float64 or (kind == .binary and args.b.?.layout.dtype == .float64)) .float64 else .float32;
-            const out = if (resident) address(dst) else try s.alloc(dst.layout.dtype, n);
+            const out = address(dst);
             const temp = if (dtype == dst.layout.dtype) out else try s.alloc(dtype, n);
             try compute(op, &s, args, dtype, temp);
             if (dtype != dst.layout.dtype) try (try s.handle()).convert(temp, dtype, out, dst.layout.dtype, n);
             try scope.synchronizeDefault();
-            if (!resident) try scope.copyBytes(@constCast(dst.first()), out, dst.nbytes(), .download);
         }
     };
 }

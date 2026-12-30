@@ -15,7 +15,7 @@ pub fn failure(err: anyerror) Obj {
     return switch (err) {
         error.UnsupportedDeviceCast => pyz.fail(py.PyExc_TypeError, "resident autocast requires a device conversion kernel"),
         error.TrackedMutation => pyz.fail(py.PyExc_RuntimeError, "in-place and out= are disabled while tracking gradients"),
-        error.DeviceMismatch => pyz.fail(py.PyExc_ValueError, "incompatible tensor devices or execution backend"),
+        error.DeviceMismatch => pyz.fail(py.PyExc_ValueError, "tensor devices and backend must match; use .to(device) to move tensors explicitly"),
         error.MetalUnavailable => pyz.fail(py.PyExc_RuntimeError, "Metal or requested GPU unavailable"),
         error.MetalFailure => pyz.fail(py.PyExc_RuntimeError, "Metal execution failed"),
         error.OutOfMemory => py.PyErr_NoMemory(),

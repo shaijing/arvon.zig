@@ -1,5 +1,4 @@
-//! Staged calls upload each input once. Resident calls borrow a dense
-//! device operand or pack it locally before using the same cuBLAS launch.
+//! cuBLAS consumes CUDA views, packing non-contiguous inputs on the GPU.
 const std = @import("std");
 const Layout = @import("../../core/layout.zig").Layout;
 const View = @import("../../core/view.zig").View(.cpu);
@@ -16,25 +15,16 @@ pub fn available() bool {
     return true;
 }
 
-pub fn runStaged(dst: View, a: View, b: View, workspace: []u8) Error!void {
-    return run(dst, a, b, workspace);
-}
-
 pub fn runResident(dst: CudaView, a: CudaView, b: CudaView) Error!void {
-    return run(dst, a, b, &.{});
-}
-
-fn run(dst: anytype, a: @TypeOf(dst), b: @TypeOf(dst), workspace: []u8) Error!void {
-    const resident = @TypeOf(dst).target == .cuda;
-    const scope = if (resident) try cuda.Scope.enter(dst.data.location.cuda) else try cuda.Scope.current();
+    const scope = try cuda.Scope.enter(dst.data.location.cuda);
     defer scope.exit();
     const api = try blas.get(scope);
     if (dst.len() == 0) return;
-    var scratch = tensor.Scratch{ .scope = scope, .workspace = workspace };
+    var scratch = tensor.Scratch{ .scope = scope };
     defer scratch.deinit();
     errdefer scope.synchronizeDefault() catch {};
     const dtype = dst.layout.dtype;
-    const dc = if (resident) tensor.address(dst) else try scratch.alloc(dtype, dst.len());
+    const dc = tensor.address(dst);
     if (a.dims()[a.dims().len - 1] == 0) {
         try scope.zero(dc, dst.nbytes());
         try scope.synchronizeDefault();
@@ -48,7 +38,6 @@ fn run(dst: anytype, a: @TypeOf(dst), b: @TypeOf(dst), workspace: []u8) Error!vo
         const plan = matrix.Plan.initPrepared(left, right, dtype, dst.dims(), &spill.plan);
         try launch(scope, api, &plan, da, db, dc);
     }
-    if (!resident) try scope.copyBytes(@constCast(dst.first()), dc, dst.nbytes(), .download);
 }
 
 fn launch(scope: cuda.Scope, api: *const blas.Api, plan: *const matrix.Plan, da: [*]const u8, db: [*]const u8, dc: [*]u8) Error!void {
@@ -101,6 +90,23 @@ fn submit(api: *const blas.Api, lease: blas.Lease, plan: *const matrix.Plan, da:
     }
 }
 
+// Test fixtures explicitly transfer inputs and results around the device call.
+fn checkGemm(dst: View, a: View, b: View) !void {
+    const device = @import("../../core/device.zig");
+    const allocator = @import("../../allocator.zig").allocator;
+    const dev = device.Device{ .location = .{ .cuda = (try cuda.Scope.current()).index } };
+    var lhs = try dev.allocate(a.nbytes());
+    defer lhs.deinit(allocator);
+    var rhs = try dev.allocate(b.nbytes());
+    defer rhs.deinit(allocator);
+    var result = try dev.allocate(dst.nbytes());
+    defer result.deinit(allocator);
+    try dev.copy(lhs.buffer().?, a.layout, try device.Buffer.host(a), a.layout);
+    try dev.copy(rhs.buffer().?, b.layout, try device.Buffer.host(b), b.layout);
+    try runResident(try CudaView.device(dst.layout, result.buffer().?, true), try CudaView.device(a.layout, lhs.buffer().?, false), try CudaView.device(b.layout, rhs.buffer().?, false));
+    try dev.copy(try device.Buffer.host(dst), dst.layout, result.buffer().?, dst.layout);
+}
+
 test "optional CUDA rectangular GEMM matches row-major multiplication" {
     if (!available()) return error.SkipZigTest;
     defer blas.clearIdleHandles();
@@ -115,10 +121,9 @@ test "optional CUDA rectangular GEMM matches row-major multiplication" {
         const a = View{ .layout = &lhs_layout, .data = std.mem.sliceAsBytes(&left).ptr };
         const b = View{ .layout = &rhs_layout, .data = std.mem.sliceAsBytes(&right).ptr };
         const dst = View{ .layout = &out_layout, .data = std.mem.sliceAsBytes(&result).ptr, .writable = true };
-        var scratch: [@sizeOf(T) * 6]u8 = undefined;
-        try runStaged(dst, a, b, &scratch);
+        try checkGemm(dst, a, b);
         try std.testing.expectEqualSlices(T, &.{ 50, 122 }, &result);
-        try runStaged(dst, a.withLayout(&lhs_layout.slice(1, 2, -1, null)), b, &scratch);
+        try checkGemm(dst, a.withLayout(&lhs_layout.slice(1, 2, -1, null)), b);
         try std.testing.expectEqualSlices(T, &.{ 122, 50 }, &result);
     }
 }
@@ -143,7 +148,7 @@ test "concurrent CUDA submissions remain valid during idle handle cleanup" {
             var result: [1]f32 = undefined;
             const out = View{ .layout = &scalar, .data = std.mem.sliceAsBytes(&result).ptr, .writable = true };
             for (0..5) |_| {
-                try runStaged(out, a, a, &.{});
+                try checkGemm(out, a, a);
                 try std.testing.expectEqual(25, result[0]);
             }
         }

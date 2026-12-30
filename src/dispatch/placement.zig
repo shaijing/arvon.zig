@@ -22,14 +22,13 @@ pub fn resolve(input: ?Location, other: ?Location, output: ?Location, request: i
         .cuda => .cuda,
         .metal => .metal,
     };
-    // Explicit CUDA requests can stage CPU inputs and outputs.
-    if (backend != natural and !(backend == .cuda and location == .cpu)) return error.DeviceMismatch;
+    if (backend != natural) return error.DeviceMismatch;
     return .{ .backend = backend, .location = location };
 }
 
-test "device resolution respects ordinal, weak operands and staged CUDA" {
+test "device resolution respects ordinal, weak operands and explicit backends" {
     try std.testing.expectEqual(ids.Backend.cuda, (try resolve(null, .{ .cuda = 1 }, null, .auto)).backend);
-    try std.testing.expect(!(try resolve(.cpu, .cpu, null, .cuda)).resident());
+    try std.testing.expectError(error.DeviceMismatch, resolve(.cpu, .cpu, null, .cuda));
     try std.testing.expectError(error.DeviceMismatch, resolve(.{ .cuda = 0 }, .{ .cuda = 1 }, null, .auto));
     try std.testing.expectError(error.DeviceMismatch, resolve(.{ .cuda = 0 }, null, .cpu, .auto));
 }

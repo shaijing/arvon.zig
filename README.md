@@ -160,7 +160,8 @@ assert (-out).sum() == 20
   不执行数值计算，不能搭配 `out`，也不会检测除零等数据相关错误。
 - Linux 上可用 `arvon.cuda_available()` 检查 CUDA 运行时、cuBLAS 和 GPU。
   使用 `uv sync --extra cuda` 安装[完整算子依赖](docs/cuda.md#张量算子)。
-  对 CPU 张量显式传入 `backend="cuda"` 会上传输入并同步拷回结果。
+  CUDA 计算要求所有张量输入和 `out` 在同一张 GPU 上。先用 `.to("cuda")` 迁移输入。
+  给 CPU 张量指定 `backend="cuda"` 会抛出 `ValueError`。
   同一 CUDA 设备上的张量直接使用显存，张量结果留在该设备。
 - 一元和二元方法提供尾缀为 `_` 的原地版本。整数输入的 `sqrt`、`exp`、
   `log` 提升为 float64，复数的 `abs` 返回对应精度的实数。
@@ -177,8 +178,8 @@ ARVON_NUM_THREADS=8 .venv/bin/python benchmarks/bench_dispatch.py
 ### 设备和执行计划
 
 `Tensor.device` 返回 `"cpu"`、`"cuda:0"` 或 `"metal:0"` 等位置。
-`.to(device)`、`.cpu()`、`.cuda(index)` 和 `.metal()` 执行同步传输。
-同设备默认返回原对象，可用 `copy=True` 请求独立副本。跨设备运算需要显式搬移数据。
+`.to(device=None, *, copy=False)`、`.cpu()`、`.cuda(index)` 和 `.metal()` 执行同步传输。
+省略设备或指定当前设备时默认返回原对象，可用 `.to(copy=True)` 请求独立副本。跨设备运算需要显式搬移数据。
 CPU 和 CUDA 都注册了 18 个原语。CUDA 的逐元素运算、归约和矩阵乘法支持
 float16、bfloat16、float32 和 float64，包括混合浮点输入。整数和复数计算请使用 CPU。
 CUDA 的 `fill_` 和同类型 `copy_` 也支持非浮点张量。Metal 使用默认设备上的

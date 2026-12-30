@@ -8,7 +8,7 @@
 |---|---|---|
 | 前端定义 · Primitive Registry | 按 `Operator` 注册签名、Schema、抽象求值和变换规则 | 定义 K 维匹配、批次广播、类型提升、`out=` 语义和求导规则 |
 | 调度 · Dispatcher | 解释变换，生成执行要求，确定设备，向后端请求实现 | 把推导出的 M、N、K、类型计划、布局和输出要求交给选定后端 |
-| 后端实现 · Kernel Registry | 按 `(Operator, Backend)` 汇总实现，检查前端声明的覆盖情况，选择适用内核 | CPU 注册 `cpu.matmul`，CUDA 区分常驻与暂存，Metal 注册 `metal.mps`。各后端分别验证对同一份声明的支持 |
+| 后端实现 · Kernel Registry | 按 `(Operator, Backend)` 汇总实现，检查前端声明的覆盖情况，选择适用内核 | CPU 注册 `cpu.matmul`，CUDA 注册 `cuda.cublas.resident`，Metal 注册 `metal.mps`。各后端分别验证对同一份声明的支持 |
 
 Zig 在编译期用同一份原语目录检查各后端的注册关系，生成类型明确的调用入口。运行时只在选定的后端内匹配候选。普通 CPU 调用保留直接调用路径。第 3.1 节定义张量与抽象值的边界，第 6.1 节说明如何验证后端覆盖，九项工作的优先级见[迁移顺序与验收](#9-迁移顺序与验收)。
 
@@ -152,7 +152,7 @@ pub const Storage = union(enum) {
 
 **生命周期**　视图持有根对象，根对象负责释放底层资源。[Python 资源适配器](../src/storage.zig) 管理 Buffer 和 DLPack 生产方的释放回调。只有主机视图可以导出 Python buffer。[DLPack](../src/dlpack.zig) 支持 CPU 和 CUDA，CUDA 交接时同步设备，拒绝不合法的流标识。Metal 暂未接入 DLPack。
 
-**常驻计算**　`Tensor(..., device="cuda:0")` 和 `t.to("metal:0")` 等入口按设备分配存储。同设备矩阵乘法复用常驻输入，输出留在原设备。跨设备传输需要明确请求。CPU 侧可复用原有 Storage 缓存，GPU 资源按各自的设备接口释放。
+**常驻计算**　`Tensor(..., device="cuda:0")` 和 `t.to("metal:0")` 等入口按设备分配存储。同设备计算复用常驻输入，输出留在原设备。跨设备传输需要明确请求。CPU 侧可复用原有 Storage 缓存，GPU 资源按各自的设备接口释放。
 
 ### 3.2 编译期注册
 
@@ -326,7 +326,7 @@ flowchart TD
 | 纯元数据或视图 | 该路径只计算描述符或共享存储，无需数值内核。若 `reshape` 需要复制，复制路径仍须有后端支持 |
 | 部分支持或缺失 | 记录尚未覆盖的算子、dtype、布局或调用模式。其他后端已有实现无法补足本后端的缺口 |
 
-CUDA 为计算原语注册常驻和暂存两种候选，为写入原语注册常驻候选，详见[依赖与类型范围](cuda.md#张量算子)。CUDA 和 Metal 的已注册候选均为 `partial`，未注册的组合自动标为 `missing`。请求未覆盖的后端会明确报错，禁止静默改用 CPU。
+CUDA 为每个原语注册一个常驻候选，详见[依赖与类型范围](cuda.md#张量算子)。CUDA 和 Metal 的已注册候选均为 `partial`，未注册的组合自动标为 `missing`。请求未覆盖的后端会明确报错，禁止静默改用 CPU。
 
 **编译期检查与运行时验证**　`comptime` 能检查注册项存在、签名、优先级和覆盖声明匹配，任意 `probe` 条件能否覆盖所有合法输入还需要测试。由前端提供共用测试用例，每个后端运行同一组用例，核对抽象求值结果、数值误差、输出身份、别名和失败后的写入状态。测试单独记录缺少设备或运行库导致的跳过。
 
@@ -347,7 +347,6 @@ CUDA 为计算原语注册常驻和暂存两种候选，为写入原语注册常
 | `(add, cpu) → Cpu(.add)` | [binary.run](../src/kernels/cpu/binary.zig) | TensorIterator、SIMD 前缀、标量尾部、混合 dtype 及可失败写入前的检查。其他二元原语用同一个工厂生成各自的条目 |
 | `(sum, cpu) → Cpu(.sum)` | [reduction.run](../src/kernels/cpu/reduction.zig) | 归约迭代与累加策略。按 Schema 区分宽标量返回和 Tensor 输出 |
 | `(matmul, cpu) → Cpu(.matmul)` | [matmul.run](../src/kernels/cpu/matmul.zig) | 空输出、K 为零、[GEMM](../src/kernels/cpu/gemm.zig) 与通用乘法。GEMM 继续管理小矩阵、分块、打包、线程池和自动调优 |
-| `(matmul, cuda) → cuda.cublas.staged` | [CUDA matmul](../src/kernels/cuda/matmul.zig) | 接受主机输入，按需整理步长、上传、执行 cuBLAS 和回传。支持混合实浮点输入 |
 | `(matmul, cuda) → cuda.cublas.resident` | [CUDA matmul](../src/kernels/cuda/matmul.zig) | 在同一设备内计算，按需整理输入和临时输出 |
 | `(matmul, metal) → metal.mps` | [Metal matmul](../src/kernels/metal/matmul.zig) | 通过 MPS 执行常驻 float32 矩阵乘法 |
 
@@ -377,7 +376,7 @@ const catalog = cpu.entries ++ cuda.entries ++ metal.entries;
 | `Query(op)` | 通过 `*const Layout` 读取输入输出的类型和布局，同时提供常驻标记和工作区预算。通过 `*const Detail(op)` 借用矩阵或归约计划，其他原语的 `Detail` 为 `void`。查询不接触数据地址 |
 | `K.probe(query) → Decision` | 一次返回 `accept(Needs)` 或 `reject(Reason)`。拒绝原因包括 dtype、布局、存储位置、硬件能力、精度或资源不匹配。只读已知信息，无分配、设备初始化、调优和数据写入 |
 | `Choice` | 仅在当前算子和后端组内有效的候选索引与资源需求。`Needs.shared_bytes` 声明本次调用所需的共享工作区。现有 GEMM 自行管理的 scratch 不再由外层重复申请 |
-| `Prepared(op, memory)` | 包含 `View(memory)` 和借用的算子计划。`memory` 默认为候选后端。暂存式 cuBLAS 接收主机视图，常驻式 cuBLAS 接收 CUDA 视图 |
+| `Prepared(op, memory)` | 包含 `View(memory)` 和借用的算子计划。注册表在编译期要求 `memory` 与候选后端一致，cuBLAS 只能接收 CUDA 视图 |
 | `K.run(args, workspace)` | 执行一次。错误直接向上传递。跨调用不得保存其中的视图或临时区地址 |
 
 以下为静态候选选择的最小实现。省略目录构造、诊断收集和工作区分配。`Choice` 在类型声明中引用 `op` 与 `backend`，使不同组的选择结果在 Zig 中具有不同类型，无需为每次调用保存这两个运行时字段。
@@ -405,13 +404,11 @@ fn Bucket(comptime op: Operator, comptime backend: Backend) type {
 
         pub fn run(
             choice: Choice,
-            args: anytype,
+            args: *const Prepared(op, backend),
             ws: *Workspace,
         ) KernelError!void {
             inline for (kernels, 0..) |K, i| {
                 if (choice.index == i) {
-                    if (comptime @TypeOf(args.*) != Prepared(op, memoryOf(K)))
-                        return error.DeviceMismatch;
                     return K.run(args, ws);
                 }
             }
@@ -434,7 +431,7 @@ fn Bucket(comptime op: Operator, comptime backend: Backend) type {
 | 调用 | 输入存储 | 执行实现 | 输出存储 |
 |---|---|---|---|
 | 当前默认 `a @ b` | CPU | CPU | CPU |
-| 显式请求 [CUDA 计算](cuda.md#张量算子) | CPU | CUDA，临时上传并回传 | CPU |
+| `matmul(a, b, backend="cuda")` | CPU | 设备不匹配，抛出 `ValueError` | 无 |
 | `a @ b`，两者常驻同一 CUDA 设备 | CUDA | CUDA，直接借用设备内存 | 同一 CUDA 设备 |
 | `a @ b`，两者常驻兼容的 Metal 设备且有可用内核 | Metal | Metal | 同一 Metal 设备 |
 
@@ -443,7 +440,7 @@ fn Bucket(comptime op: Operator, comptime backend: Backend) type {
 ### 6.3 Backend Fallback 与失败边界
 
 1. 先完成参数校验和语义推导。形状错误、只读目标或非法类型转换直接报错。
-2. 确定执行后端。默认按输入存储推导，跨设备操作需显式传输。CPU 张量可以显式请求暂存式 CUDA 计算。
+2. 确定执行后端。默认按输入存储推导，跨设备操作需显式传输。显式后端必须与张量设备一致，迁移方式见[显式设备迁移](cuda.md#显式设备迁移)。
 3. 在选定后端内按优先级过滤候选。相同结果语义的候选可交给调优器选择。硬件能力、精度与确定性约束优先于速度。
 4. 候选全部明确拒绝且尚未执行时，查询选定后端的 `fallback`。回退使用同一组内排在最后的候选，不能重新发起选择或改变后端。当前没有启用递归分解，全部候选拒绝即报错。
 5. 显式 CUDA 请求禁止静默切换到 CPU。区分 `UnsupportedBackend`、`CudaUnavailable`、`CudaFailure`。设备故障或已产生副作用后停止执行。

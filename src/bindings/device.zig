@@ -140,10 +140,10 @@ pub fn Api(comptime T: type) type {
 
         fn to(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
             const names = pyz.keywordNames(&.{ "device", "copy" });
-            var arg: Object = null;
+            var arg: Object = &py._Py_NoneStruct;
             var force: c_int = 0;
-            if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "O|$p:to", &names, &arg, &force) == 0) return null;
-            const target = parse(arg) orelse return null;
+            if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "|O$p:to", &names, &arg, &force) == 0) return null;
+            const target = if (arg == &py._Py_NoneStruct) T.location(obj) else parse(arg) orelse return null;
             if (target == .cpu and T.location(obj) == .cpu and force != 0) return copyTensor(obj, null);
             return transfer(obj, target, force != 0);
         }
@@ -166,7 +166,7 @@ pub fn Api(comptime T: type) type {
 
         pub const methods = [_]py.PyMethodDef{
             pyz.noArgs("copy", copyTensor, "Return an independent contiguous Tensor."),
-            pyz.keywords("to", to, 0, "Move to a device. copy=True forces an independent tensor."),
+            pyz.keywords("to", to, 0, "to(device=None, *, copy=False) returns self on the same device unless copy=True."),
             pyz.noArgs("cpu", cpu, "Transfer to CPU memory."),
             pyz.keywords("cuda", accelerator(.cuda), 0, "Transfer to CUDA memory on the selected device."),
             pyz.keywords("metal", accelerator(.metal), 0, "Transfer to a Metal buffer on the selected device."),

@@ -19,8 +19,7 @@ class DispatchModeTests(unittest.TestCase):
             x.matmul(y, backend="meta")
         with self.assertRaises(TypeError):
             x.neg(out=x, backend="meta")
-        self.assertEqual(arvon.explain("neg", x, backend="cuda")["kernel"], "cuda.cutensor.neg.staged")
-        for key in ("invalid", "metal"):
+        for key in ("invalid", "metal", "cuda"):
             with self.assertRaises(ValueError):
                 x.neg(backend=key)
         self.assertEqual(x.tolist(), [[1], [2]])
@@ -52,13 +51,25 @@ class DispatchModeTests(unittest.TestCase):
         self.assertEqual(x.grad.dtype, "float32")
         self.assertEqual(x.grad.tolist(), [2, 4])
 
-    @unittest.skipUnless(arvon.cuda_available(), "requires cuBLAS")
-    def test_cuda_autocast(self):
-        x = Tensor([1, 2], "float32")
-        with arvon.autocast("float16"):
-            out = x.matmul(x, backend="cuda")
-        self.assertEqual(out.dtype, "float16")
-        self.assertEqual(out.item(), 5)
+    def test_cuda_never_moves_host_inputs(self):
+        x = Tensor([[1, 2], [3, 4]], "float32")
+        groups = (
+            (("neg", "abs", "sqrt", "exp", "log"), (x,)),
+            (("sum", "sum_squares", "mean", "min", "max"), (x,)),
+            (("add", "sub", "mul", "div", "floor_divide", "matmul"), (x, x)),
+        )
+        for names, args in groups:
+            for name in names:
+                with self.subTest(name=name):
+                    with self.assertRaisesRegex(ValueError, "to[(]device[)]"):
+                        getattr(arvon, name)(*args, backend="cuda")
+                    with self.assertRaises(ValueError):
+                        arvon.explain(name, *args, backend="cuda")
+        with arvon.autocast("float16"), self.assertRaises(ValueError):
+            x.matmul(x, backend="cuda")
+        with self.assertRaises(ValueError):
+            x.add(2, out=x, backend="cuda")
+        self.assertEqual(x.tolist(), [[1, 2], [3, 4]])
 
     def test_buffer_reduction(self):
         x = array("i", [2, 3])
