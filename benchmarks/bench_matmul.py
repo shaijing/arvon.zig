@@ -175,7 +175,7 @@ def main():
         "ARVON_NUM_THREADS",
     ):
         os.environ[key] = str(args.threads)
-    if args.library in ("arvon", "pytorch"):
+    if args.library == "pytorch":
         # Only the float64 correctness reference uses NumPy in this mode.
         os.environ["OPENBLAS_NUM_THREADS"] = "1"
     import arvon
@@ -193,6 +193,10 @@ def main():
         f"CPU  {args.dtype}  mode={args.mode}  layout={args.layout}  median of {args.repeat} rounds  "
         f"library={args.library}  threads={args.threads}  warmup={args.warmup}"
     )
+    if args.library in ("all", "arvon"):
+        print(
+            f"ARVON_BLAS={os.getenv('ARVON_BLAS', 'off')}  blas_info={arvon.blas_info()}"
+        )
     comparison = "vs arvon" if args.library == "all" else ""
     print(
         f"{'[B x] M x K x N':>20}  {'library':<8} {'us/call':>12} "

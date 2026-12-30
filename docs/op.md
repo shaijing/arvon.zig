@@ -660,7 +660,10 @@ negative-stride normalization, and axis coalescing.
 - [Reductions](../src/kernels/cpu/reduction.zig) traverse slices from the
   reduction plan. Floating reductions accumulate in `float64`.
 - [Matrix multiplication](../src/kernels/cpu/matmul.zig) handles empty
-  output, zero contraction length, generic products, and [GEMM](../src/kernels/cpu/gemm.zig).
+  output and zero contraction length first. It can call
+  [optional CPU BLAS](performance.md#optional-cpu-blas) for compatible
+  inputs. Otherwise it uses [Zig GEMM](../src/kernels/cpu/gemm.zig)
+  or a generic product.
   [Scheduling](../src/kernels/cpu/schedule.zig), [cache blocking](../src/kernels/cpu/cache.zig),
   and [tuning](../src/kernels/cpu/tune.zig) belong to the kernel.
   Scratch capacity can be reused, with fresh input data for each call.

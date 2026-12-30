@@ -8,6 +8,7 @@ const cast = @import("../../dtype.zig").cast;
 const accumulator = @import("../../dispatch/promotion.zig").accumulator;
 const arithmetic = @import("binary.zig").arithmetic;
 const gemm = @import("gemm.zig");
+const blas = @import("blas.zig");
 
 pub fn run(plan: *const MatmulPlan, inputs: [2][*]const u8, dst: View) !void {
     if (dst.len() == 0) return;
@@ -20,6 +21,7 @@ pub fn run(plan: *const MatmulPlan, inputs: [2][*]const u8, dst: View) !void {
         inline else => |d| {
             const out: [*]align(1) d.Type() = @ptrCast(@constCast(dst.first()));
             if (plan.left.dtype == d and plan.right.dtype == d) {
+                if (blas.run(d, plan, inputs, out)) return;
                 if ((comptime d.isFloat()) and gemm.run(d.Type(), plan, inputs, out)) return;
                 try multiply(plan, inputs, d, false, out);
             } else {

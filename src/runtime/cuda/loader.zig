@@ -1,6 +1,7 @@
 //! Process-lifetime CUDA library registry. No SDK headers or link-time CUDA
 //! dependencies. Only an explicit request can load a user-space library.
 const std = @import("std");
+const dynlib = @import("../dynlib.zig");
 const builtin = @import("builtin");
 const supported = builtin.os.tag == .linux and builtin.link_libc;
 const Handle = *anyopaque;
@@ -132,8 +133,7 @@ pub const Loaded = struct {
 
     pub fn lookup(self: *const Loaded, comptime T: type, name: Name) ?T {
         if (!supported) return null;
-        const address = @call(.never_tail, std.c.dlsym, .{ self.handle, name.ptr }) orelse return null;
-        return @ptrCast(@alignCast(address));
+        return dynlib.lookup(self.handle, T, name.ptr);
     }
 
     pub fn symbol(self: *const Loaded, comptime T: type, name: Name) Error!T {
@@ -404,8 +404,9 @@ const Registry = struct {
     }
 
     fn builtins(self: *Registry, handle: Handle, slot: *Slot) Error!void {
-        const version: *const fn (*c_int, *c_int) callconv(.c) c_int = @ptrCast(std.c.dlsym(handle, "nvrtcVersion") orelse
-            return slot.fail(error.MissingSymbol, "nvrtcVersion unavailable", .{}));
+        const Version = *const fn (*c_int, *c_int) callconv(.c) c_int;
+        const version = dynlib.lookup(handle, Version, "nvrtcVersion") orelse
+            return slot.fail(error.MissingSymbol, "nvrtcVersion unavailable", .{});
         var major: c_int = 0;
         var minor: c_int = 0;
         if (version(&major, &minor) != 0 or major <= 0 or minor < 0)

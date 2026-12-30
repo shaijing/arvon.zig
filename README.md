@@ -26,6 +26,8 @@ without Zig.
 
 Choose one CUDA major version and use a compatible NVIDIA driver.
 Metal uses the system frameworks on macOS.
+CPU matrix multiplication uses Zig by default. Set `ARVON_BLAS=auto`
+to [load an optional BLAS library at runtime](docs/performance.md#optional-cpu-blas).
 
 ## Quick start
 

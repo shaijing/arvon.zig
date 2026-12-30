@@ -28,6 +28,8 @@ const methods = ops[0..ops.len].* ++ @import("bindings/cuda_control.zig").method
     pyz.noArgs("get_float32_matmul_precision", binding.getMatmulPrecision, "Return float32 matrix multiplication precision."),
     pyz.keywords("cuda_synchronize", memory.cudaSynchronize, 0, "Wait for CUDA work on the selected device."),
     pyz.noArgs("cuda_memory_stats", memory.cudaStats, "CUDA allocator counters and cached bytes across devices."),
+    pyz.noArgs("blas_available", binding.blasAvailable, "Check for an optional CPU CBLAS GEMM library."),
+    pyz.noArgs("blas_info", binding.blasInfo, "Return the selected BLAS threading mode and thread count, or None."),
     pyz.noArgs("cuda_available", binding.cudaAvailable, "Check availability of the optional CUDA matmul backend."),
     pyz.noArgs("memory_stats", memory.stats, "Return process-wide byte counts and cache statistics for owned CPU Tensor storage."),
     pyz.noArgs("reset_peak_memory_stats", memory.resetPeak, "Reset both CPU storage peaks to their current values."),

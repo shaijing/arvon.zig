@@ -115,6 +115,55 @@ row's time by the current row's time. Values above one favor the current row.
 
 ## CPU matrix multiplication
 
+### Optional CPU BLAS
+
+CPU `@` and `matmul` use Zig by default. To try a system BLAS, set
+`ARVON_BLAS` before starting Python. No BLAS headers, link flags, or
+Python packages are required.
+
+| `ARVON_BLAS` | Behavior |
+| --- | --- |
+| Unset or `off` | Use the built-in kernels without loading BLAS. |
+| `auto` | Prefer a threaded OpenBLAS build on Linux, then another OpenBLAS build or system CBLAS. On macOS, try Accelerate before OpenBLAS. |
+| `pthread`, `openmp`, `serial` | Require the specified OpenBLAS threading model. Use Zig if no matching library is found. |
+| Absolute path | Try only that shared library. It must implement LP64 CBLAS with 32-bit integer arguments. |
+
+On Linux, automatic selection tries `libopenblasp`, `libopenblas`, then
+`libopenblaso`. Arvon checks `openblas_get_parallel()` because the generic
+library name can refer to any threading model. A pthread build with a
+one-thread limit still reports `pthread`.
+
+```sh
+ARVON_BLAS=auto python -c 'import arvon as z; print(z.blas_info())'
+ARVON_BLAS=pthread OPENBLAS_NUM_THREADS=8 python -c 'import arvon as z; print(z.blas_info())'
+ARVON_BLAS=openmp OMP_NUM_THREADS=8 python -c 'import arvon as z; print(z.blas_info())'
+```
+
+The [loader](../src/runtime/blas.zig) caches the first probe, including
+failure, for the life of the process. `blas_available()` returns true when
+at least one supported GEMM routine is available. The Zig equivalent is
+`arvon.blasAvailable()`. A missing library or routine falls back to Zig.
+`blas_info()` returns `None` when BLAS is disabled or unavailable. Otherwise,
+it returns a dictionary with `threading` and `num_threads`. Each field is
+`None` if the provider lacks the corresponding OpenBLAS query. The reported
+thread count is the configured limit. Small products can use fewer threads.
+
+The [CBLAS path](../src/kernels/cpu/blas.zig) uses `sgemm`, `dgemm`,
+`cgemm`, and `zgemm` for matching `float32`, `float64`, `complex64`, and
+`complex128` operands respectively. It accepts aligned row-major matrices,
+transposes, and padded rows. Each batch entry gets one call, including
+when an operand broadcasts across batches. Unsupported strides, dimensions
+outside the CBLAS integer range, and other dtypes use Zig.
+
+BLAS manages its own threads. Set `OPENBLAS_NUM_THREADS` for pthread builds
+or `OMP_NUM_THREADS` for OpenMP builds before starting Python.
+`ARVON_NUM_THREADS` controls the built-in Zig kernels. A single-threaded
+BLAS can be slower than the built-in parallel kernel. Compare the same
+[benchmark](#cpu-benchmark) with `ARVON_BLAS=off` and `ARVON_BLAS=auto`.
+Floating-point rounding can differ across kernels.
+
+### Built-in GEMM
+
 Arvon implements [blocked GEMM](../src/kernels/cpu/gemm.zig) in Zig for
 matching FP16, BF16, FP32, and FP64 inputs without an external BLAS.
 It reads contiguous data along the contraction axis directly or converts
@@ -151,7 +200,7 @@ column blocking considers available L2 and per-worker L3. Defaults are
 
 ### Threads and shared packing
 
-`ARVON_NUM_THREADS` caps participating threads including the caller.
+`ARVON_NUM_THREADS` caps Arvon worker threads including the caller.
 The default is 8 and the maximum is 32. Set it to 1 to run serially.
 Previously created idle threads remain available. Large elementwise
 operations and matrix multiplication share a [worker pool](../src/kernels/cpu/pool.zig).

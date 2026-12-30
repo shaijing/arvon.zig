@@ -472,6 +472,19 @@ fn autocastDtype(target: D.Backend) ?core.DType {
     return null;
 }
 
+pub fn blasAvailable(_: Obj, _: Obj) callconv(.c) Obj {
+    return py.PyBool_FromLong(@intFromBool(core.blasAvailable()));
+}
+
+pub fn blasInfo(_: Obj, _: Obj) callconv(.c) Obj {
+    const info = core.blasInfo() orelse return py.Py_NewRef(&py._Py_NoneStruct);
+    const mode: ?[*:0]const u8 = if (info.threading) |t| @tagName(t).ptr else null;
+    const count = if (info.num_threads) |n| pyz.integer(n) else py.Py_NewRef(&py._Py_NoneStruct);
+    if (count == null) return null;
+    defer pyz.decref(count);
+    return py.Py_BuildValue("{s:z,s:O}", "threading", mode, "num_threads", count);
+}
+
 pub fn cudaAvailable(_: Obj, _: Obj) callconv(.c) Obj {
     return py.PyBool_FromLong(@intFromBool(D.kernels.cudaAvailable()));
 }

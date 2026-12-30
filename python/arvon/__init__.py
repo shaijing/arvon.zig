@@ -4,6 +4,8 @@ from contextvars import ContextVar
 from . import _native, cuda
 from ._native import (
     Tensor,
+    blas_available,
+    blas_info,
     broadcast_shapes,
     configure_cuda_allocator,
     configure_cuda_libraries,
@@ -44,6 +46,8 @@ __all__ = [
     "Tensor",
     "autocast",
     "batch",
+    "blas_available",
+    "blas_info",
     "broadcast_arrays",
     "broadcast_shapes",
     "broadcast_tensors",
