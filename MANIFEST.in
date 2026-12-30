@@ -3,4 +3,4 @@ recursive-include src *.zig
 recursive-include csrc *.c *.cu *.metal
 include tests/*.py benchmarks/*.py benchmarks/*.zig
 recursive-include vendor/mimalloc *.c *.h LICENSE README.md
-include docs/op.md docs/cuda.md docs/cuda-control.md docs/cuda-memory.md
+include docs/*.md

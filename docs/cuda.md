@@ -1,40 +1,159 @@
-# Zig CUDA 运行时
+# CUDA in Arvon
 
-从 `@import("arvon").cuda` 使用[运行时入口](../src/runtime/cuda.zig)。接口参考本地 `cuda-rust/cuda-core` 的 `stream.rs`、`event.rs`、`module.rs` 和 `launch.rs`。Zig 调用方使用 `defer` 显式释放资源。
+Arvon runs tensor operations on the device that owns the data. Move a tensor
+with `.cuda()` or `.to("cuda:0")`, keep intermediate results on the GPU, and
+use `.cpu()` or `.item()` when the host needs a result.
 
-Linux 上通过 `libcudart.so` 和 `libcuda.so.1` 按需加载符号，Zig 程序需要链接 libc。加载 PTX、cubin 或 fatbin 不依赖 cuBLAS，也不需要在构建 arvon 时安装 nvcc。Python 的 `arvon.cuda_available()` 仍检查矩阵乘法所需的 cuBLAS。以下接口用于 Zig，Python 的自有 CUDA 张量可以在操作提交后返回，读取结果或跨设备交接时等待完成。
+- [Installation and device selection](#installation-and-device-selection)
+- [Tensor operations](#tensor-operations) and [matrix multiplication precision](#matrix-multiplication-precision)
+- [Streams and events](#streams-and-events), [graph capture](#graph-capture), and [profiling](#timing-and-profiling)
+- [Memory and transfers](#memory-and-transfers), including [pinned memory](#pinned-memory) and [peer copies](#peer-copies)
+- [Library discovery](#library-discovery) and [loading policies](#loading-policies)
+- [Zig runtime](#zig-runtime), including [NVRTC](#compiling-cuda-code) and [kernel launches](#launching-a-kernel)
 
-Python 接口见[流、事件、计算图和性能分析](cuda-control.md)以及[显存分配与异步传输](cuda-memory.md)。
+## Installation and device selection
 
-## 张量算子
+On Linux x86_64 and aarch64, install **one** CUDA extra. Choose the same
+major version as other frameworks in the environment. The system supplies
+the NVIDIA driver, which must support the selected runtime. Building Arvon
+itself requires neither the CUDA SDK nor `nvcc`.
 
-使用 `uv sync --extra cuda12` 或 `uv sync --extra cuda13` 安装对应版本的计算库。用 `arvon.cuda_libraries("cudnn", "cutensor", "npps")` 检查扩展符号。缺少所需库时调用会报错，显式 CUDA 请求不会改在 CPU 上计算。
+| User-space libraries | Development environment | Install from source |
+| --- | --- | --- |
+| CUDA 12.x, starting at 12.6 | `uv sync --extra cuda12` | `python -m pip install '.[cuda12]'` |
+| CUDA 13.x | `uv sync --extra cuda13` | `python -m pip install '.[cuda13]'` |
 
-| 原语 | 使用的库 |
-|---|---|
-| `matmul` | cuBLASLt 或 cuBLAS，混合浮点输入先由 cuDNN 转换 |
-| `add`、`sub`、`mul` | cuDNN、cuTENSOR 或 NPP |
-| `sum`、`sum_squares`、`mean`、`min`、`max` | cuDNN |
-| `neg`、`sqrt`、`exp`、`log` | cuTENSOR |
+Add `--extra numpy` to `uv sync` for NumPy interoperability. Both CUDA extras
+include cuBLAS, cuDNN, cuTENSOR, NPP, and the other [bound libraries](#library-discovery).
+Use `.venv/bin/python` for the examples in a development checkout.
+
+Importing Arvon leaves CUDA uninitialized. To pin a major version or use
+a custom library directory, [configure the loader](#loading-policies)
+before the first availability check or CUDA tensor allocation.
+
+```python
+import arvon as z
+
+print("Visible devices:", z.cuda.device_count())
+if z.cuda.is_available():
+    with z.cuda.device(0):
+        info = z.cuda.get_device_properties()
+        print(info.name, info.total_memory, info.multi_processor_count)
+        print(z.cuda.get_device_capability())  # (major, minor)
+        free, total = z.cuda.mem_get_info()
+        print(f"{free / total:.1%} free")
+```
+
+`device_count()` returns the number of devices visible to the runtime, or
+zero if the runtime is unavailable. `z.cuda.is_available()` and
+`z.cuda_available()` also check that Arvon can use cuBLAS on the current
+device. Individual operations may need additional libraries.
+
+The [Python control API](../python/arvon/cuda.py) accepts zero-based device
+indices and strings such as `"cuda:0"`. Omitting the device or passing
+`"cuda"` selects the calling thread's current device. Use
+`z.cuda.current_device()` to read it, `z.cuda.set_device(index)` to change it,
+or `with z.cuda.device(index)` to restore the previous selection on exit.
+`z.cuda.get_device_name()` returns the name alone.
+
+## Tensor operations
+
+### Device placement
+
+All tensor operands and `out=` must reside on the same GPU. Python numbers
+follow the tensor's device. An explicit `backend="cuda"` checks placement.
+Passing CPU tensors to that backend raises `ValueError` in both execution
+and `explain`, before output allocation. Move inputs explicitly.
+
+```python
+import arvon as z
+
+x = z.Tensor([[1, 2], [3, 4]], "float32").to("cuda:0")
+y = (x @ x.T) + 1
+assert y.device == x.device == "cuda:0"
+total = y.sum()
+assert total.shape == () and total.device == y.device
+assert total.item() == 56
+assert y.sum(dim=1).cpu().tolist() == [18, 38]
+```
+
+Use `z.explain("matmul", x, x, out=x)` to inspect the plan without
+launching a kernel. `staged=True` means that Arvon computes into a temporary
+on the same device before writing back. `output_temporary_bytes` counts only
+that output. Input packing, conversions, and library workspaces are separate.
+The reported kernel identifies the [registered implementation](op.md#kernel-selection).
+Its choice of NVIDIA library can still depend on strides and scalar arguments.
+
+### Operation support
+
+The table lists the main paths for floating-point tensors. Missing libraries
+and unsupported dtype combinations raise errors. CUDA execution never
+moves the computation to the CPU implicitly.
+
+| Operation | Implementation |
+| --- | --- |
+| `matmul` | cuBLASLt or cuBLAS, with device-side conversion for mixed floating inputs |
+| `add`, `sub`, `mul` | cuDNN, cuTENSOR, or NPP according to the broadcast pattern and scalar operands |
+| `sum`, `sum_squares`, `mean`, `min`, `max` | cuDNN reductions |
+| `neg`, `sqrt`, `exp`, `log` | cuTENSOR |
 | `abs` | NPP |
-| `div`、`floor_divide` | NPP 除法，向下取整还使用 cuTENSOR |
-| `fill_`、`copy_` | CUDA Runtime，支持同类型设备拷贝和广播 |
+| `div`, `floor_divide` | NPP division, plus cuTENSOR for flooring |
+| `fill_`, `copy_` | CUDA runtime, including same-dtype copies and broadcasting |
 
-计算支持 float16、bfloat16、float32 和 float64。逐元素运算将低精度输入扩展到 float32，归约使用 float64 累加，类型转换由 cuDNN 完成。张量结果写回前按前端推导的类型转换。矩阵乘法使用 cuBLAS 的相应输入类型，半精度和 BF16 以 float32 累加。输入已对齐且无需转换类型时，常规行主序矩阵、转置矩阵和带行间距的矩阵直接传给 cuBLAS。共享右矩阵时可将连续批次并入行维度，偏移规则的批次使用批量 GEMM，无法合并的 8 至 4096 个不规则批次在支持时通过 cuBLAS 指针数组提交，图捕获期间保留逐批提交路径。矩阵内负步长等不兼容布局在设备端打包。逐元素运算和归约的输入元素数上限为 `2^31 - 1`。
+**Floating point.** Arvon supports `float16`, `bfloat16`, `float32`, and
+`float64`. Elementwise kernels widen half and BF16 inputs to `float32`.
+Reductions group the retained and reduced axes, support multiple axes and
+`keepdim`, and accumulate in `float64`. The result uses the inferred storage
+dtype. A full reduction returns a scalar tensor on the GPU. Floating
+division and floor division by signed zero produce signed infinities or NaN
+without a host-side divisor check. Elementwise and reduction inputs have a
+limit of `2^31 - 1` logical elements.
 
-`x.astype(dtype)` 在当前设备内转换上述四种浮点类型，始终返回独立副本。同类型复制不依赖 cuDNN。
+`x.astype(dtype)` creates independent storage on the same device. A
+same-dtype copy needs no cuDNN. Conversions between the four floating types
+use cuDNN, with an [NVRTC compatibility kernel](../src/kernels/cuda/bf16.zig)
+for BF16 conversions on pre-Ampere devices.
 
-加、减、乘优先利用 cuDNN 单边广播。双边广播或复杂高秩布局可用 cuTENSOR 的模式标签表示，按需整理非连续输入，库无法表示时才在 GPU 展开。NPP 支持的浮点加、减、乘和右侧标量除法、整除直接按值传入 Python 数字，省去标量显存分配和上传。支持的整数加、减、乘也可以按值传入标量。NPP 除法按连续块处理重复的前导维度。少量重复可直接复用原块，大量重复按完整周期切块，目标大小为 1 MiB。内层零步长在必要时仍会展开。
+**Integer and complex arithmetic.** These paths require matching input
+dtypes and have narrower [support limits](../src/kernels/cuda/numeric.zig).
 
-整数和复数按同类型操作数提供部分支持，需要相应 NPP 和 cuDNN 接口。整数二元运算先选择广播布局再扩大精度，复数二元运算与除法共用 NPP 分块策略。
+- `int8`, `uint8`, `int16`, and `int32` support addition, subtraction,
+  multiplication, negation, absolute value, minimum, maximum, sum, mean,
+  and bounded sums of squares. The worst-case integer partial sum must fit
+  exactly in `float64` for sum, mean, and sum of squares. This rules out
+  nonempty `int32` sums of squares. Range checks can synchronize before
+  writeback.
+- `complex64` and `complex128` support addition, subtraction, multiplication,
+  negation, sum, mean, and sum of squares. The latter squares each complex
+  value without conjugation. The input limit is `(2^31 - 1) // 2` elements
+  because the kernels also address real and imaginary components separately.
 
-- `int8`、`uint8`、`int16`、`int32` 支持加、减、乘、取负、绝对值、最小值、最大值、求和和均值。写回前的范围检查可能同步。求和和平方和要求最坏情况下的整数部分和能用 float64 精确表示，例如非空 int32 的平方和会被拒绝。
-- `complex64`、`complex128` 支持加、减、乘、取负、求和、均值和平方和。平方和计算 `sum(x * x)`。
-- 不支持的类型组合会报错，CUDA 计算不会自动迁移到 CPU。
+### Broadcasting and scalar operands
 
-归约按保留轴和归约轴分组，支持多轴和 `keepdim`。全量归约将结果写入同设备的零维张量，保留输入浮点类型。调用 `.item()` 时才将该值读回为 Python 标量。浮点 `div` 和 `floor_divide` 对正负零产生有符号的无穷或 NaN。除法无需为检查除数发起归约或回传标量。
+The [CUDA tensor kernels](../src/kernels/cuda/tensor.zig) use the broadcast
+masks from the [shared plan](op.md#broadcasting-and-type-promotion).
 
-### 计算精度
+- For one-sided broadcasts, cuDNN can reuse the second operand. Arvon
+  coalesces adjacent axes into a four-dimensional descriptor and can swap
+  operands while preserving the sign of subtraction. Only distinct values
+  need packing. Two-sided broadcasts and complex high-rank layouts can use
+  cuTENSOR mode labels. Layouts outside the library's limits expand on the GPU.
+- For supported floating-point addition, subtraction, multiplication, and
+  division or floor division by a scalar, NPP accepts a Python number by
+  value. Supported integer addition, subtraction, and multiplication can
+  use the same optimization. This avoids allocating and uploading a scalar.
+- NPP division and complex binary operations reuse repeated leading blocks.
+  Large repetitions split into whole periods with a target size of 1 MiB.
+  Inner zero strides can still require expansion. Integer binary operations
+  select the broadcast layout before widening the inputs.
+
+### Matrix multiplication precision
+
+`autocast` affects a pair of `float32` matrix operands on the selected
+backend. It rounds inputs to `float16` or `bfloat16`, accumulates in
+`float32`, and stores the result in the requested low-precision dtype.
+The separate FP32 precision setting is local to the calling thread and
+keeps the result dtype at `float32`.
 
 ```python
 import arvon as z
@@ -52,104 +171,428 @@ finally:
     z.set_float32_matmul_precision(saved)
 ```
 
-自动转换只对两个 float32 输入的矩阵乘法生效，可选 float16 或 bfloat16，使用 float32 累加。上下文按设备类型选择。float32 矩阵乘法精度策略按线程保存，`highest` 使用常规 FP32，`high` 允许 TF32，`medium` 允许 BF16 或 TF32 快速计算。具体算法取决于库和硬件，低精度策略可能改变舍入结果。
+`"highest"` uses standard FP32, `"high"` permits TF32, and `"medium"` permits
+fast BF16 or TF32 computation. The selected algorithm depends on the
+hardware and libraries. Both reduced input precision and changes in reduction
+order can affect rounding.
 
-单矩阵且三个数据指针均按 256 字节对齐时，Arvon 按 cuBLASLt 的估计耗时顺序检查最多 8 个候选算法，选择首个可用且工作区不超过 8 MiB + 128 KiB 的算法。对 K 维较长的矩形矩阵，这允许库通过 split-K 并行计算部分和。归约顺序的变化可能造成浮点舍入差异。
+### Matrix layouts and batching
 
-缓存键包含形状、转置、主维步长、数据类型和计算模式。每次提交按所选算法的实际字节数申请临时显存，按当前流顺序回收。若首选算法需要工作区，预热时也会查询零工作区算法，供 CUDA Graph 捕获或临时显存不足时使用。批处理、未对齐地址或没有可用算法时使用 cuBLAS。已经提交的调用失败会直接报错。
+[Matrix multiplication](../src/kernels/cuda/matmul.zig) passes aligned
+row-major, transposed, and pitched matrices directly to the library when
+their dtype already matches. Arvon packs incompatible layouts, such as a
+negative stride within a matrix, on the device.
 
-### 异步执行与显存缓存
+Consecutive left matrices sharing a right operand can fold into the row
+dimension. Regular offsets allow strided batched GEMM. For 8 to 4096
+irregular batches, Arvon can submit arrays of device pointers to cuBLAS.
+During graph capture it issues individual calls for those irregular batches.
 
-`ExecutionContext` 管理一次提交的设备作用域和当前流。cuBLAS、cuBLASLt、cuDNN、cuTENSOR 和 NPP 都使用该流。自有存储通过事件串联不同流上的访问。读取结果、整数范围检查、外部缓冲区和部分主机传输仍可能等待完成。
+For a single matrix product or an eligible batch with a shared input,
+[cuBLASLt](../src/kernels/cuda/cublaslt.zig) requires all three pointers to
+be 256-byte aligned. Arvon checks up to eight candidates in estimated-time
+order and selects the first valid algorithm within an 8 MiB + 128 KiB
+workspace budget. This can allow split-K parallelism for a long contraction
+dimension.
 
-DLPack 消费者通过 `__dlpack_device__` 确认设备后向生产方传递当前流。导出时，`stream=1` 表示传统默认流，`2` 表示线程默认流，`-1` 表示调用方自行排序，`0` 无效。不同流之间通过事件交接。直接导入胶囊或生产方不支持流参数时保留设备同步。导出对象最终释放时，外部消费者可能已使用其他流，因此仍同步设备。
+The cache key includes dimensions, transposes, leading dimensions, dtype,
+compute mode, batch count, and batch strides. Each submission reserves only
+the chosen workspace size and releases it in stream order. Warm-up also
+looks for a zero-workspace algorithm for capture or memory pressure.
+If no suitable cuBLASLt algorithm is available, Arvon can choose cuBLAS
+before launch. A failed launch propagates the error.
 
-用 `arvon.cuda_synchronize(device=0)` 等待指定设备的工作完成，默认设备编号为 0。异步错误可能在后续调用或同步时报告。测量完成时间时在计时前后都要同步。
+## Streams and events
+
+Operations on Arvon-owned CUDA tensors usually return as soon as the work
+is queued. An `ExecutionContext` selects the device and stream for each
+submission. cuBLAS, cuBLASLt, cuDNN, cuTENSOR, and NPP use that stream.
+Reads, some transfers, external buffers, and integer range checks may wait
+for completion. Asynchronous failures can surface at a later call or
+synchronization point.
+
+`z.cuda.Stream(device=None, priority=0, non_blocking=True)` creates an
+ordered work queue. Each thread has a current stream per device, initially
+`z.cuda.default_stream()`. Use `z.cuda.current_stream()` to inspect it.
+`z.cuda.set_stream(s)` keeps the stream alive until the selection changes.
+`with z.cuda.stream(s)` selects both the stream and its device, then
+restores both on exit.
+
+```python
+import arvon as z
+
+producer = z.cuda.Stream()
+consumer = z.cuda.Stream()
+with z.cuda.stream(producer):
+    x = z.Tensor([[1, 2], [3, 4]], "float32").cuda()
+    y = x @ x
+    ready = producer.record_event()
+
+with z.cuda.stream(consumer):
+    consumer.wait_event(ready)
+    result = y @ x
+    finished = consumer.record_event()
+
+finished.synchronize()
+assert result.cpu().tolist() == [[37, 54], [81, 118]]
+```
+
+| Goal | Call | Effect |
+| --- | --- | --- |
+| Mark completed work | `e = s.record_event()` or `e.record(s)` | Records a point in the stream. An existing event can be recorded again. |
+| Order GPU work | `s.wait_event(e)` or `e.wait(s)` | Subsequent work on `s` waits for that point. The host can keep submitting work. |
+| Join two streams | `s.wait_stream(other)` | Waits for work already submitted to `other`. |
+| Poll completion | `s.query()` or `e.query()` | Reports whether the stream or event has completed. |
+| Wait on the host | `s.synchronize()` or `e.synchronize()` | Blocks until the stream or event completes. |
+| Wait for the device | `z.cuda.synchronize()` or `z.cuda_synchronize()` | Waits for the current device. Pass an explicit device index to select another GPU. |
+
+Stream and event operations require compatible CUDA contexts. Independent
+streams can overlap work when the hardware and dependencies permit it.
+
+### Storage lifetime across streams
+
+Arvon tracks one completion event per owned allocation, shared by its views.
+Before submission, the stream waits for the last use of each allocation.
+After submission, Arvon records completion for both inputs and outputs.
+This also protects a block reused on another stream after its last Python
+reference disappears. Transfers use a synchronous path when event tracking
+is unavailable.
+
+The explicit event in the previous example illustrates the ordering API.
+Arvon establishes the dependency automatically for its own tensors.
+
+```python
+import arvon as z
+
+producer = z.cuda.Stream()
+consumer = z.cuda.Stream()
+with z.cuda.stream(producer):
+    x = z.Tensor([1, 2, 3], "float32").cuda()
+with z.cuda.stream(consumer):
+    y = x.copy()
+del x
+assert y.tolist() == [1, 2, 3]
+```
+
+When passing `s.cuda_stream` to another library, keep the Python stream
+alive. The integer is a borrowed pointer, with `0` identifying the default
+stream. Before external access, make the consumer wait for the producer.
+After queuing external work, call `tensor.record_stream(s)` before releasing
+the tensor. This tells Arvon when it can use the storage again. It cannot
+repair a race that already occurred.
+
+### DLPack handoff
+
+A consumer queries `__dlpack_device__()` and passes its stream to the
+producer. Arvon orders different streams with events. The [DLPack
+adapter](../src/dlpack.zig) uses these CUDA stream identifiers for export.
+
+| `stream` | Meaning |
+| --- | --- |
+| `1` | Legacy default stream |
+| `2` | Per-thread default stream |
+| `-1` | The caller handles ordering |
+| `0` | Invalid for DLPack, even though `Stream.cuda_stream` uses zero for the default stream |
+
+For other streams, pass the native stream pointer. Direct capsule imports
+and producers without stream support require device synchronization.
+Arvon also synchronizes the device when an export is finally released
+because an external consumer may have used additional streams.
+
+## Graph capture
+
+A CUDA graph replays operations at fixed storage addresses. Warm up on a
+non-default stream with preallocated inputs and `out=`. To change the next
+input, update the existing tensor with `copy_` outside capture. Rebinding
+the Python variable leaves the captured address unchanged.
+
+```python
+import arvon as z
+
+x = z.Tensor([[1, 2], [3, 4]], "float32").cuda()
+weight = x.copy()
+out = x.copy()
+s = z.cuda.Stream()
+g = z.cuda.CUDAGraph()
+
+with z.cuda.stream(s):
+    z.matmul(x, weight, out=out)
+with z.cuda.graph(g, stream=s):
+    z.matmul(x, weight, out=out)
+
+x.copy_(z.Tensor([[2, 0], [0, 2]], "float32").cuda())
+g.replay()
+assert out.cpu().tolist() == [[2, 4], [6, 8]]
+g.reset()
+```
+
+- **Capture** records submissions. Use Arvon-owned CUDA storage on one
+  device. External DLPack storage, new outputs, alias temporaries, extra
+  workspace allocations, transfers, `copy_`, and host synchronization
+  are incompatible with capture. Start with contiguous matrices of the
+  same dtype and direct output. Keep the device and stream fixed.
+- **Replay** submits the graph to the current stream of the capture device.
+  It rebuilds storage dependencies and updates the original outputs.
+  The graph retains its tensors until `reset()`, successful recapture,
+  or destruction.
+- **Cleanup** happens automatically if the `z.cuda.graph(g)` block raises.
+  The context manager aborts capture and restores the previous selection.
+  Omitting `stream=` creates a non-default stream. Pair manual
+  `g.capture_begin()` and `g.capture_end()` on the same thread and
+  non-default stream. Check state with `z.cuda.is_current_stream_capturing()`.
+
+During capture, explicit `record_stream`, allocator changes, and cache
+clearing are disabled. Arvon defers reclaiming other CUDA or pinned tensors
+dropped during capture until capture ends or aborts.
+
+## Timing and profiling
+
+For GPU time, enable timing on both events, record them on the same stream,
+and wait for the end event. `elapsed_time` returns milliseconds for the
+whole interval. This example warms up once before recording 20 products.
+
+```python
+import arvon as z
+
+x = z.Tensor(range(256), "float32").reshape(16, 16).cuda()
+out = x @ x
+start = z.cuda.Event(enable_timing=True)
+end = z.cuda.Event(enable_timing=True)
+with z.cuda.profiler.profile():
+    with z.cuda.nvtx.range("matmul loop"):
+        start.record()
+        for _ in range(20):
+            z.matmul(x, x, out=out)
+        end.record()
+    end.synchronize()
+    z.cuda.nvtx.mark("complete")
+print(start.elapsed_time(end), "ms")
+```
+
+`z.cuda.profiler.start()` and `stop()` delimit collection for an external
+CUDA profiler. The profiler generates the report. Pair `nvtx.range_push`
+and `nvtx.range_pop` on the same thread, or use `z.cuda.nvtx.range`.
+NVTX calls become no-ops if the build cannot find NVTX 3 headers. Range
+calls may return negative values when no collector is attached.
+
+For end-to-end latency, synchronize before starting the host clock and
+after the final submission. This measures elapsed seconds per call,
+including Python and launch overhead.
 
 ```python
 import time
 import arvon as z
 
 a = z.Tensor(range(256), "float32").reshape(16, 16).cuda()
-out = a @ a.T  # 预热
+out = a @ a.T  # Warm up before measuring.
 z.cuda_synchronize()
 start = time.perf_counter()
 for _ in range(100):
     z.matmul(a, a.T, out=out)
 z.cuda_synchronize()
-print((time.perf_counter() - start) / 100)
+print((time.perf_counter() - start) / 100, "s per call")
 print(z.cuda_memory_stats())
 ```
 
-`cuda_memory_stats()` 汇总进程内各 CUDA 设备的张量和临时工作区。它不包含库内部的分配、DLPack 导入或 Zig 直接申请的原始指针。`allocated_bytes` 统计仍在使用的块，零长度张量按一字节计。`cached_bytes` 和 `cached_blocks` 分别统计可复用字节数和块数。`cache_hits` 和 `cache_misses` 累积记录复用和新分配次数。
+For a comparison with PyTorch using the same inputs and stream, see
+the [CUDA matrix multiplication benchmark](performance.md#cuda-benchmark).
 
-缓存仅复用同一设备、主上下文和容量等级的块，最多保存 128 块，所有设备共用 `cache_limit_bytes`（128 MiB）。申请显存不足时先释放缓存再重试一次。`arvon.empty_cache()` 清理空闲显存和句柄，保留仍有张量或视图引用的块。Zig 调用方可以单独使用 `arvon.cuda.memory.emptyCache()`。若通过 Zig 在外部流使用自有张量，须在交还给 Arvon 或释放前同步外部流，或将外部流的依赖加入当前流。
+## Memory and transfers
 
-### 显式设备迁移
+### Allocator backends
 
-计算后端由输入张量的存储位置决定。所有张量输入和 `out` 必须在同一设备，Python 数字标量随张量所在设备处理。`backend="cuda"` 只检查设备是否匹配。对 CPU 张量指定 CUDA 后端时，计算和 `explain` 都会在分配输出前抛出 `ValueError`。
+The default [native allocator](../src/runtime/cuda/memory.zig) matches free
+blocks by GPU, primary context, and capacity class. It rounds requests up
+to multiples of 64 bytes through 256 bytes, then divides each power-of-two
+interval into four classes. Blocks above 128 MiB use the exact requested
+size and bypass the free list. Across all devices, the cache holds up to
+128 blocks totaling at most 128 MiB. On allocation failure due to memory
+pressure, Arvon clears idle blocks and retries once.
+
+The two requests below can reuse a 320-byte block. The tensor's accessible
+range still follows its logical layout, and a live view keeps its block in use.
 
 ```python
 import arvon as z
 
-x = z.Tensor([[1, 2], [3, 4]], "float32").to(device="cuda:0")
-y = (x @ x.T) + 1
-assert y.device == x.device
-total = y.sum()
-assert total.shape == () and total.device == y.device
-assert total.item() == 56
-assert y.sum(dim=1).cpu().tolist() == [18, 38]
+z.cuda.configure_allocator("native")
+z.cuda.empty_cache()
+x = z.Tensor(range(65), "float32").cuda()
+assert x.nbytes == 260
+del x
+y = z.Tensor(range(79), "float32").cuda()
+assert y.nbytes == 316
+print(z.cuda.memory_stats())
 ```
 
-解释接口 `explain` 给出注册的内核入口，执行时仍可能按布局与标量选择其他 NVIDIA 库。同设备调用 `.to()` 默认复用原对象，`.to(copy=True)` 强制复制。`explain` 的 `staged` 字段表示需要在同设备使用临时输出，例如 `out` 与输入重叠。`output_temporary_bytes` 只统计这块临时输出，不包括输入整理、类型转换和库内部工作区。
-
-## 按需加载 CUDA 动态库
-
-[加载器](../src/runtime/cuda/loader.zig) 的组件划分和路径策略参考本地 `cuda-rust/cuda-bindings`。Linux 下按库名加载并缓存句柄，[Zig 绑定](../src/runtime/cuda/bindings.zig) 提供下表中的常用 C API。构建扩展时无需安装 CUDA SDK。NVTX 3 在参考项目中通过头文件编译，未列入动态库。
-
-| 查询名 | 提供的接口 |
-|---|---|
-| `driver`、`runtime` | 设备查询、内存管理、上下文、流、事件、模块、Profiler |
-| `nvrtc`、`nvjitlink` | CUDA C++ 编译、PTX 链接、cubin 和诊断日志 |
-| `cublas`、`cublaslt` | 批量 GEMM、矩阵布局、矩阵乘法描述符和执行 |
-| `curand`、`cufft` | 伪随机数生成器、均匀和正态分布、实数和复数 FFT |
-| `cusparse`、`cusolver`、`cusolvermg` | CSR 稀疏矩阵与向量乘法、单精度 Cholesky 分解、多 GPU 设备选择 |
-| `cudnn`、`cutensor` | cuDNN 张量转换、二元运算、归约和后端描述符，cuTENSOR 一元运算与执行计划 |
-| `npps` | NPP 12/13 信号处理、绝对值和除法 |
-| `nccl` | 通信器初始化、分组调用、AllReduce、AllGather |
-| `cupti`、`cufile` | 时间戳、活动跟踪、文件和缓冲区注册、直接读写 |
-
-### 在 Python 中检查依赖
+Devices and runtimes with CUDA memory pool support can use `cudaMallocAsync`.
+This backend orders allocation and release on the stream and bypasses
+Arvon's free list. Switching backends affects the whole process and clears
+the old cache. Live blocks keep their original release policy. Selecting an
+unavailable backend raises an error.
 
 ```python
-import arvon
+import arvon as z
 
-for name, info in arvon.cuda_libraries("nvrtc", "cufft", "cudnn").items():
-    print(name, info["soname"], info["source"], info["error"])
+previous = z.cuda.memory_stats()["backend"]
+try:
+    z.cuda.configure_allocator("cudaMallocAsync")
+    x = z.Tensor([1, 2, 3], "float32").cuda()
+    assert x.cpu().tolist() == [1, 2, 3]
+finally:
+    z.cuda.configure_allocator(previous)
 ```
 
-`import arvon` 不主动加载 CUDA。`cuda_libraries(*names)` 会尝试加载指定的库及其依赖，省略参数时检查整张表。`available` 表示库已打开，`bindings` 表示当前绑定需要的符号全部可用。`source` 取值为 `system`、`resident`、`directory` 或 `None`。`error` 给出文件、依赖、路径冲突或缺失符号的诊断，成功时为 `None`。检查库本身无法判定设备是否可用。检查现有矩阵乘法后端请调用 `arvon.cuda_available()`。
+### Memory statistics
 
-### 使用 NVIDIA wheel 或独立目录
+`z.cuda.mem_get_info()` gives free and total device memory in bytes for
+one GPU. `z.cuda.memory_stats()` and `z.cuda_memory_stats()` aggregate
+Arvon-owned tensors and temporary workspaces across all GPUs in the
+process. They exclude imported memory, pinned host buffers, vendor
+libraries' internal allocations, and raw allocations from Zig's
+`Scope.allocate`.
 
-在 Linux x86_64 或 aarch64 上，运行 `uv sync --extra cuda12` 安装 CUDA 12.6 及以上的 12.x 用户态库，或运行 `uv sync --extra cuda13` 安装 CUDA 13。两组选项互斥。请使用与同一环境中 PyTorch 等框架一致的 CUDA 主版本，并确保系统驱动支持所选运行时。
-两组均包含 cuBLAS 和 cuDNN。若同时使用 NumPy，追加 `--extra numpy`。
-安装后可直接用 `.venv/bin/python` 检查可用性或创建 CUDA 张量。
+| Field | Meaning |
+| --- | --- |
+| `backend` | Allocator for new requests |
+| `allocated_bytes` | Requested bytes in live blocks, counting one byte for an empty allocation |
+| `reserved_bytes` | Capacity of live and cached blocks, including size-class rounding |
+| `peak_allocated_bytes`, `peak_reserved_bytes` | High-water marks since the last reset |
+| `cached_bytes`, `cached_blocks`, `cache_limit_bytes` | Idle capacity, number of idle blocks, and byte limit |
+| `cache_hits`, `cache_misses` | Cumulative reuses and successful new allocations |
+| `async_allocations` | Successful `cudaMallocAsync` calls |
+
+`z.cuda.memory_allocated()` and `memory_reserved()` read the current byte
+counts. `max_memory_allocated()` and `max_memory_reserved()` read the peaks.
+`reset_peak_memory_stats()` resets the peaks to the current values.
+
+`z.cuda.empty_cache()` and `z.empty_cache()` release idle Arvon blocks,
+idle CPU caches, and [library handles](#library-handles-and-caches).
+Live tensors and views stay valid. CUDA's own memory pool may retain
+physical memory.
+
+### Pinned memory
+
+`tensor.pin_memory()` copies a CPU tensor to page-locked memory. It returns
+the same object for an already pinned tensor and raises for a CUDA tensor.
+Views share the pinned state. Reuse these buffers where possible because
+the operating system cannot page them out.
 
 ```python
-import arvon
+import arvon as z
 
-# 需要固定主版本时，在首次查询或创建 CUDA 张量前开启下面一行。
-# arvon.configure_cuda_libraries(major=12)
-print(arvon.cuda_available())
-print(arvon.cuda_libraries("runtime", "cublas", "npps"))
+data = z.Tensor(range(128), "float32").reshape(16, 8).pin_memory()
+assert data.is_pinned()
+gpu = data.to("cuda", non_blocking=True)
+gpu.copy_(data, non_blocking=True)
+result = gpu.cpu(non_blocking=True)
+assert result.is_pinned()
+assert result.tolist() == data.tolist()
 ```
 
-Python 扩展默认使用 `prefer_wheel`。导入时按 `sys.path` 顺序记录以 `site-packages` 或 `dist-packages` 结尾的绝对目录。首次请求各组件时才查找其中的 `nvidia/cu13/lib`、`nvidia/<组件>/lib` 和 `cutensor/lib`。普通脚本目录和相对路径不参与自动搜索。仅安装部分 wheel 时，缺少的组件分别回退到系统。独立 Zig 程序默认使用 `system`。
+`.to(device=None, *, copy=False, dtype=None, non_blocking=False)` returns
+the original object when both device and dtype match, unless `copy=True`.
+`non_blocking=True` permits asynchronous transfer when the storage and
+requested conversion allow it.
 
-带不同 SONAME 的组件按运行时主版本选择。例如 CUDA 12 使用 `libcublas.so.12`、`libcufft.so.11` 与 `nvidia/npp/lib/libnpps.so.12`。查询这些组件也会尝试解析运行时。cuDNN 和 cuTENSOR 在两代工具包中使用相同 SONAME，加载器会检查库提供的 CUDA 构建版本，主版本不一致时报错。
+| Direction | Behavior with `non_blocking=True` |
+| --- | --- |
+| Pinned CPU to CUDA | The call can return before the copy finishes. Keep the source unchanged, including through exported buffers or external pointers. Pageable inputs transfer synchronously. |
+| CUDA to a new CPU tensor | `.cpu()` or `.to("cpu")` creates a pinned result. Its first CPU access, buffer export, or release waits for completion. A subsequent upload can use stream events. |
+| CUDA to an existing CPU tensor | `copy_` waits for the download. An existing `memoryview` could otherwise read incomplete data. |
 
-单独指定 `major=12` 或 `major=13` 会保留自动发现的目录。也可以指定 `policy="system", major=12`。若要从独立目录加载，请在新进程中先调用一次 `configure_cuda_libraries`，再使用 `cuda_available()`、查询用户态库或创建 CUDA 张量。显式配置替换自动发现的目录。
+### Peer copies
+
+`z.cuda.can_device_access_peer(destination, source)` checks the required
+direction. Arvon submits `cudaMemcpyPeerAsync` and handles noncontiguous
+layouts on the corresponding devices. With event tracking on both sides,
+the destination stream waits for the source, and the source stream waits
+for completion before reusing the buffer. Unsupported peer access raises an
+error. The example chooses a host transfer explicitly in that case.
+
+```python
+import arvon as z
+
+if z.cuda.device_count() >= 2:
+    src = z.Tensor([1, 2, 3], "float32").cuda(0)
+    if z.cuda.can_device_access_peer(1, 0):
+        dst = src.to("cuda:1", non_blocking=True)
+    else:
+        dst = src.cpu().cuda(1)
+    assert dst.device == "cuda:1"
+    assert dst.tolist() == src.tolist()
+```
+
+Only explicit transfers and compatible `copy_` calls cross device boundaries.
+Arithmetic still requires all operands on the same GPU.
+
+## Library discovery
+
+The [loader](../src/runtime/cuda/loader.zig) opens libraries on demand.
+Use `cuda_libraries(*names)` to inspect specific components and their
+dependencies, or omit the names to check all 17 components. This probe
+checks the installation. Use `cuda_available()` separately to check the
+device and matrix multiplication path.
+
+```python
+import arvon as z
+
+for name, info in z.cuda_libraries("runtime", "cublas", "cudnn", "cutensor", "npps").items():
+    print(name, info["soname"], info["source"], info["bindings"], info["error"])
+```
+
+`available` means the library opened. `bindings` means the required symbols
+are present. `source` is `system`, `resident`, `directory`, or `None`.
+Check `error` for missing files, dependencies, conflicting paths, or missing
+symbols. A successful probe returns `None` in this field.
+
+| Query names | APIs exposed by the [Zig bindings](../src/runtime/cuda/bindings.zig) |
+| --- | --- |
+| `driver`, `runtime` | Devices, memory, contexts, streams, events, modules, and profiling |
+| `nvrtc`, `nvjitlink` | CUDA C++ compilation, PTX linking, cubin output, and diagnostic logs |
+| `cublas`, `cublaslt` | GEMM, batched GEMM, matrix layouts, and multiplication descriptors |
+| `curand`, `cufft` | Random generators, uniform and normal samples, real and complex FFTs |
+| `cusparse`, `cusolver`, `cusolvermg` | CSR matrix-vector products, single-precision Cholesky, and multi-GPU device selection |
+| `cudnn`, `cutensor` | Tensor conversions, arithmetic, reductions, descriptors, and execution plans |
+| `npps` | NPP 12/13 signal processing, absolute value, and division |
+| `nccl` | Communicators, grouped calls, AllReduce, and AllGather |
+| `cupti`, `cufile` | Timestamps, activity tracing, file and buffer registration, and direct I/O |
+
+### Loading policies
+
+**Configure once in a fresh process.** A successful explicit configuration
+or the first request for a user-space library fixes the policy. The driver
+always comes from the system. Probing only `driver` leaves configuration
+open. The loader caches successes and failures for the process lifetime.
+Restart after changing paths or installing missing libraries.
+
+| Policy | Search order |
+| --- | --- |
+| `prefer_wheel` (Python default) | Reuse a loaded library with the matching name, then try configured directories, then the system if no candidate exists. A broken candidate reports its load error. |
+| `system` (standalone Zig default) | Use system paths only. With no pinned major, try CUDA 13 before CUDA 12. |
+| `wheel_only` | Require versioned components and loader-managed dependencies in the configured directories. A matching name already loaded from a different file causes a conflict. The system linker still resolves other dependencies. |
+
+At import, the Python extension records absolute `sys.path` directories
+ending in `site-packages` or `dist-packages` in search order. It looks under
+`nvidia/cu13/lib`, `nvidia/<component>/lib`, and `cutensor/lib` on first use.
+Relative paths and ordinary script directories are excluded. A partial
+wheel installation can therefore use system libraries for missing
+components under `prefer_wheel`.
+
+To retain those discovered paths and pin the runtime, use
+`z.configure_cuda_libraries(major=12)` or `major=13`. To restrict the search
+to system CUDA 12, use `z.configure_cuda_libraries(policy="system", major=12)`.
+Components with version-specific SONAMEs follow the selected runtime. For
+example, CUDA 12 uses `libcublas.so.12`, `libcufft.so.11`, and `libnpps.so.12`.
+cuDNN and cuTENSOR share SONAMEs across toolkit generations, so the loader
+checks the CUDA build version they report. NVRTC needs a matching major
+and minor version of `libnvrtc-builtins.so`.
+
+To replace the discovered directories, supply at least one trusted absolute
+path for a wheel policy. Set `nvidia_root` to the NVIDIA package directory.
+The loader expands `cu13/lib` and component-specific `lib` subdirectories.
+Use `directories` for directories containing shared objects directly.
+Replace the example paths with the locations in your installation.
 
 ```python
 import arvon
@@ -161,18 +604,27 @@ arvon.configure_cuda_libraries(
 )
 ```
 
-- `arvon.configure_cuda_libraries(policy="system")` 只使用系统搜索路径，未指定主版本时优先查找 CUDA 13 运行时，其次为 CUDA 12。主版本确定后，具有两套 SONAME 的组件只使用与之匹配的版本。
-- `prefer_wheel` 优先复用进程里已加载的同名库，其次查找配置目录。找不到候选文件才回退到系统。已找到的文件损坏时会报告加载错误。
-- `wheel_only` 要求配置目录提供带版本号的组件及加载器管理的依赖。同名库已从其他文件加载时会报错。NVRTC 还需要与它的主次版本匹配的 `libnvrtc-builtins.so`。库自身的其他依赖仍由系统动态链接器解析。
-- Driver 始终走系统路径。仅查询 `driver` 不锁定配置。显式配置成功或首次请求任一用户态库后，搜索策略固定。各库的加载结果和错误在进程内缓存，变更安装或路径后需重启进程。
+## Zig runtime
 
-显式配置两个 wheel 策略时，至少指定一个可信的绝对路径。`nvidia_root` 指向 NVIDIA 包目录，自动展开 `cu13/lib` 和各组件的 `lib` 子目录。`directories` 直接列出存放 `.so` 的额外目录。Zig 调用方使用 `try cuda.loader.configure(.{ .policy = .prefer_wheel, .nvidia_root = "/opt/venv/site-packages/nvidia" });`。
+Import [`@import("arvon").cuda`](../src/runtime/cuda.zig) and link libc on
+Linux. The runtime loads `libcudart.so` and `libcuda.so.1` dynamically.
+Loading a PTX, cubin, or fatbin module is independent of cuBLAS.
+The following programs assume your build exposes the `arvon` module as
+in [build.zig](../build.zig). If the module uses mimalloc, link it into
+the executable as well. Arvon compiles `vendor/mimalloc/src/static.c`
+with `vendor/mimalloc/include` on the include path.
 
-### Zig 绑定与 NVRTC
+Call `cuda.loader.configure` before the first user-space lookup to override
+the default system policy. For example, use
+`try cuda.loader.configure(.{ .policy = .prefer_wheel, .nvidia_root = "/opt/venv/site-packages/nvidia" });`.
 
-`cuda.LibraryId.curand.isLoaded()` 仅查询进程已有的库。`try cuda.bindings.get(.curand)` 返回缓存的函数表，调用方检查原生状态码并释放创建的资源。单个可选符号可能为 `null`。需要表外的导出时，使用 `const lib = try cuda.LibraryId.curand.open();` 和 `lib.symbol(T, name)`，其中 `T` 必须与 C ABI 完全一致。
+- `cuda.LibraryId.curand.isLoaded()` inspects the current process without loading the library.
+- `try cuda.bindings.get(.curand)` returns a cached function table. Check native status codes, handle optional symbols that may be `null`, and release resources you create.
+- For other exports, open the library with `const lib = try cuda.LibraryId.curand.open();` and call `try lib.symbol(T, name)`. The type `T` must match the C ABI.
 
-下面的程序在内存中编译 CUDA C++，生成 PTX 的过程无需 GPU。要加载到设备上，可以把 `ptx` 传给下节的 `scope.loadModule`。
+### Compiling CUDA code
+
+NVRTC can compile CUDA C++ to PTX in memory without a GPU.
 
 ```zig
 const std = @import("std");
@@ -193,11 +645,16 @@ pub fn main() !void {
 }
 ```
 
-编译出错后可用 `try program.log(allocator)` 读取诊断。指定物理架构如 `sm_75` 后可用 `try program.cubin(allocator)` 取得二进制。三个输出缓冲区分别由调用方释放。[集成测试](../src/runtime/cuda_bindings_test.zig) 演示了通过 nvJitLink 链接 PTX、加载模块、在指定流中执行并验证结果的完整过程。
+After compilation fails, use `try program.log(allocator)` to read the
+diagnostic log. A physical architecture such as `sm_75` enables
+`try program.cubin(allocator)`. The caller frees each returned buffer.
+The [binding tests](../src/runtime/cuda_bindings_test.zig) also link PTX
+through nvJitLink, load the module, and verify results on a selected stream.
 
-## 在流上启动内核
+### Launching a kernel
 
-下面的例子用 257 个字节演示主机上传、两个线程块的计算和结果下载。PTX 由驱动加载，末尾多出的线程由内核检查边界。
+This example uploads 257 bytes, launches two blocks, and checks the
+downloaded data. The kernel guards the excess threads in the second block.
 
 ```zig
 const cuda = @import("arvon").cuda;
@@ -253,32 +710,74 @@ pub fn main() !void {
 }
 ```
 
-## 流与事件
+### Zig streams and events
 
-| 接口 | 行为 |
-|---|---|
-| `scope.newStream(.{})` | 创建自有的非阻塞流。`.priority` 默认为 0，`stream.priority()` 返回设备实际采用的优先级 |
-| `scope.defaultStream()`、`scope.borrowStream(handle)` | 借用默认流或外部流，`deinit` 保留外部句柄。借用非空句柄时需要驱动支持 `cuStreamGetCtx` |
-| `stream.query()`、`stream.synchronize()` | 查询该流是否已完成，或等待该流完成。查询时只有未就绪返回 `false`，运行错误向上传递 |
-| `stream.copyAsync`、`copy2DAsync`、`zeroAsync` | 在指定流中排队。复制方向为 `.upload`、`.download`、`.local`，宽度和行距均按字节计 |
-| `stream.recordEvent(.{})`、`stream.wait(event)` | 记录完成点并在另一条流中排入等待。也可用 `scope.newEvent(.{})` 创建事件，随后用 `event.record(stream)` 反复记录 |
-| `stream.fork()`、`stream.join(other)` | 新流先等待父流此前的工作。`join` 让当前流等待另一条流此前的工作，调用线程可以继续提交 |
-| `start.elapsedMs(end)` | 两个事件均须启用 `.timing = true` 并已记录。时间戳尚未就绪时返回 `null`，可先调用 `end.synchronize()` |
+| API | Behavior |
+| --- | --- |
+| `scope.newStream(.{})` | Creates an owned nonblocking stream. Priority defaults to zero. `stream.priority()` returns the actual priority. |
+| `scope.defaultStream()`, `scope.borrowStream(handle)` | Borrow a stream. `deinit` preserves the external handle. A non-null handle requires `cuStreamGetCtx`. |
+| `stream.query()`, `stream.synchronize()` | Poll or wait for completion. Only pending work returns `false` from a query. Execution errors propagate. |
+| `stream.copyAsync`, `copy2DAsync`, `zeroAsync` | Enqueue work. Copy directions are `.upload`, `.download`, and `.local`. Width and pitch are in bytes. |
+| `stream.recordEvent(.{})`, `stream.wait(event)` | Record a completion point and enqueue a wait. Reuse an event from `scope.newEvent(.{})` with `event.record(stream)`. |
+| `stream.fork()`, `stream.join(other)` | Fork a stream that waits for prior parent work, or queue a wait for prior work on `other`. Both let the host continue. |
+| `start.elapsedMs(end)` | Requires two recorded events created with `.timing = true`. Returns `null` while timestamps are pending. Use `end.synchronize()` to wait. |
 
-同一条流里的操作按提交顺序执行。多流共享缓冲区时需要显式建立依赖。例如在 `parent` 上上传数据，调用 `var worker = try parent.fork()`，在 `worker` 上启动内核，然后调用 `try parent.join(worker)` 再让 `parent` 下载结果。应在所有访问完成后再读取、覆盖或释放缓冲区。普通主机内存可能触发同步暂存，`allocatePinned` 分配的页锁定内存适合异步传输。
+For raw buffers shared across streams, order every dependency explicitly.
+Upload on `parent`, fork with `var worker = try parent.fork();`, launch
+on `worker`, then `try parent.join(worker);` before downloading on `parent`.
+Synchronize before reading, overwriting, or freeing the buffers. Pageable
+host memory can require synchronous staging. Use `scope.allocatePinned`
+for asynchronous transfers. When lending Arvon storage to external Zig
+streams, synchronize them or join them into the current stream before
+returning the storage to Arvon.
 
-## 模块与参数
+### Modules and launch arguments
 
-- `scope.loadModule(image)` 和 `scope.loadModuleFile(path)` 接受完整、可信的 PTX、cubin 或 fatbin。加载后可释放原始镜像。`module.function(name)` 和 `module.global(name)` 按符号名查询，查找失败返回 `error.SymbolNotFound`。
-- `Function` 和 `Global` 借用所属模块。全局符号的 `readAsync`、`writeAsync` 要求缓冲区长度与 `global.len` 相等。`kernel.attribute(.max_threads_per_block)` 等接口可查询线程、寄存器和共享内存限制。
-- `LaunchConfig.forElements(n)` 为非空输入使用每块 256 个线程。也可指定 `grid`、`block` 三维数组和 `shared_bytes`。零元素输入应跳过启动。
-- `kernel.launch` 接收 Zig 元组，按驱动元数据检查参数个数和字节宽度。标量需显式指定类型，指针需指向内核可访问的数据。相同字节宽度不能保证类型语义或指针有效，缓冲区范围与内核边界仍由调用方负责。
-- 驱动缺少 `cuFuncGetParamInfo` 时，`launch` 返回 `error.CudaUnavailable`。`launchRaw` 直接接收各参数在主机上的存储地址，调用者必须确保参数数量、顺序、类型和存储宽度完全符合内核 ABI。
+- `scope.loadModule(image)` and `scope.loadModuleFile(path)` take a complete,
+  trusted PTX, cubin, or fatbin image. You can free the original image after
+  loading. `module.function(name)` and `module.global(name)` return
+  `error.SymbolNotFound` for missing symbols.
+- `Function` and `Global` borrow the module. A global's `readAsync` and
+  `writeAsync` require a buffer of exactly `global.len` bytes. Inspect
+  kernel limits with `kernel.attribute(.max_threads_per_block)` and related
+  register and shared memory attributes.
+- `LaunchConfig.forElements(n)` uses 256 threads per block. Skip the launch
+  for zero elements. Custom launches can set three-dimensional `grid` and
+  `block` arrays and `shared_bytes`.
+- `kernel.launch` checks the argument count and byte widths of a Zig tuple
+  against driver metadata. Give scalar arguments explicit types. The caller
+  is responsible for type meaning, pointer accessibility, buffer bounds,
+  and kernel bounds checks.
+- Without `cuFuncGetParamInfo`, `launch` returns `error.CudaUnavailable`.
+  `launchRaw` takes host addresses of argument storage. Match the kernel ABI
+  exactly in argument count, order, type, and width.
 
-## 生命周期和同步范围
+### Resource lifetime
 
-`Scope` 选择当前线程的设备，退出时恢复此前的设备或上下文。流、事件、模块借用创建时的 CUDA 上下文。外部上下文由调用者保活，即使设备序号相同，跨上下文使用也会返回 `error.DeviceMismatch`。自有资源只释放一次，复制 Zig 结构体不会增加引用计数。销毁流不保证已完成其中的工作。错误路径也要等已提交的操作结束再释放其依赖。
+`Scope.enter` selects a device on the calling thread. `scope.exit()` restores
+the previous device or context. Streams, events, and modules borrow their
+creation context. Keep external contexts alive. Even on the same GPU,
+using a resource from an incompatible context raises `error.DeviceMismatch`.
 
-[CUDA 句柄池](../src/kernels/cuda/handles.zig) 按库、设备和主上下文区分句柄。cuBLAS、cuBLASLt、cuDNN 和 cuTENSOR 各自最多保留八个空闲句柄。调用独占句柄，成功提交并建立流依赖后归还，每次借出时绑定当前流。外部上下文的句柄仅供本次调用使用。调用 `arvon.empty_cache()` 或 Python 进程退出时会清空空闲句柄。Zig 调用方可用 `arvon.dispatch.kernels.clearIdleHandles()` 释放空闲句柄，已借出的句柄在归还时释放。
+Use `defer` to release owned resources exactly once. Copying a Zig struct
+does not increment a reference count. Stream destruction alone provides no
+completion guarantee. On error paths, wait for submitted work before
+releasing any dependencies, as in the launch example.
 
-cuBLASLt 算法及布局、cuDNN 描述符和 cuTENSOR 计划均随句柄缓存，每类缓存最多保留 16 项，按最近使用顺序淘汰。销毁时先等待设备完成，再释放缓存对象和所属句柄。
+### Library handles and caches
+
+The [handle pool](../src/kernels/cuda/handles.zig) keys handles by library,
+device, and primary context. cuBLAS, cuBLASLt, cuDNN, and cuTENSOR each keep
+up to eight idle handles. A submission borrows a handle exclusively, uses
+the selected stream, and returns the handle after establishing dependencies.
+Handles for external contexts live only for that call.
+
+Each [per-handle cache](../src/kernels/cuda/object_cache.zig) holds up to
+16 entries with least-recently-used eviction. These include cuBLASLt
+algorithms and layouts, cuDNN descriptors, and cuTENSOR plans. Destruction
+waits for device completion before releasing cached objects and their owner.
+
+Python clears idle handles on `z.empty_cache()` and interpreter shutdown.
+Zig callers can use `arvon.dispatch.kernels.clearIdleHandles()` to retire
+idle handles and mark outstanding leases for destruction on return.
+`arvon.cuda.memory.emptyCache()` releases idle device memory separately.
