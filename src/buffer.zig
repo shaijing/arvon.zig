@@ -2,7 +2,7 @@
 const std = @import("std");
 const py = @import("py");
 const pyz = @import("python.zig");
-const core = @import("zigo");
+const core = @import("arvon");
 const DType = core.DType;
 const Count = pyz.Count;
 

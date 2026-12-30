@@ -2,8 +2,8 @@
 const std = @import("std");
 const py = @import("py");
 const pyz = @import("python.zig");
-const Shape = @import("zigo").Shape;
-const Layout = @import("zigo").Layout;
+const Shape = @import("arvon").Shape;
+const Layout = @import("arvon").Layout;
 const Object = pyz.Object;
 
 pub fn tuple(values: []const isize) Object {

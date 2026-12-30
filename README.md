@@ -1,19 +1,19 @@
-# zigo
+# Arvon
 
 使用 Zig 和 Python.h 编写的 CPython 原生扩展。普通 Python 解释器会自动加载
-`zigo._native`，包入口导出 `Tensor`、张量算子和混合精度上下文。
+`arvon._native`，包入口导出 `Tensor`、张量算子和混合精度上下文。
 
 ## 目录结构
 
 ```text
-python/zigo/       # Python 包和公开接口
+python/arvon/      # Python 包和公开接口
 src/               # Zig 计算逻辑、CPython 适配和模块注册
 tests/             # Python 集成测试
 docs/op.md         # 算子声明、变换和后端注册设计
 ```
 
 Zig 单元测试与对应的 Zig 源码放在一起。`uv sync` 通过 setuptools
-执行可编辑安装，由 `setup.py` 调用 Zig 将扩展编译到 `python/zigo/` 下。
+执行可编辑安装，由 `setup.py` 调用 Zig 将扩展编译到 `python/arvon/` 下。
 
 ## 本地开发
 
@@ -22,23 +22,23 @@ Zig 单元测试与对应的 Zig 源码放在一起。`uv sync` 通过 setuptool
 
 ```sh
 uv sync
-.venv/bin/python -c 'import zigo; print(zigo.Tensor([40, 2]).sum())'
+.venv/bin/python -c 'import arvon; print(arvon.Tensor([40, 2]).sum())'
 zig build test
 ```
 
 修改 Zig 源码后，运行 `uv run python -m unittest discover -s tests` 验证更新。
-单独使用 Zig 构建时，可运行 `zig build` 直接更新 `python/zigo/` 中的扩展，
+单独使用 Zig 构建时，可运行 `zig build` 直接更新 `python/arvon/` 中的扩展，
 再启动新的 Python 进程。默认使用 `.venv/bin/python`，也可以用
 `zig build -Dpython=/path/to/python` 指定解释器。
 
 ## Zig 原生张量
 
-`zigo.Tensor` 是支持多维、默认可写的数值张量。它接受列表、元组、
+`arvon.Tensor` 是支持多维、默认可写的数值张量。它接受列表、元组、
 `range`、生成器和其他数值可迭代对象。无参数构造得到空张量。
 
 ```python
-import zigo
-from zigo import Tensor
+import arvon
+from arvon import Tensor
 
 a = Tensor([1, 2, 3])
 b = Tensor(range(3))
@@ -47,7 +47,7 @@ assert (10 - 2 * a).tolist() == [8, 6, 4]
 assert (a // 2).tolist() == [0, 1, 1]
 assert a[-1] == 3 and list(a[::-1]) == [3, 2, 1]
 assert (a.min(), a.max(), a.mean()) == (1, 3, 2.0)
-assert a.sum() == zigo.sum(a) == 6
+assert a.sum() == arvon.sum(a) == 6
 assert a.sum_squares() == 14
 view = memoryview(a)
 assert not view.readonly and view.format == "q"
@@ -69,7 +69,7 @@ assert not view.readonly and view.format == "q"
 元素类型。`Tensor(5)` 是标量，`Tensor([5])` 是长度为 1 的向量。
 
 ```python
-from zigo import Tensor
+from arvon import Tensor
 
 a = Tensor([[1, 2, 3], [4, 5, 6]])
 assert a.shape == a.size() == (2, 3)
@@ -102,7 +102,7 @@ assert b.contiguous().is_contiguous()
 ### 广播、按轴归约和矩阵乘法
 
 ```python
-from zigo import Tensor
+from arvon import Tensor
 
 x = Tensor(range(24)).reshape(2, 3, 4)
 y = x + Tensor([10, 20, 30, 40])
@@ -127,7 +127,7 @@ assert (Tensor([1, 2]) @ Tensor([3, 4])).item() == 11
 ## 算子调度
 
 运算符、张量方法和模块函数共用同一个 Zig 算子定义。例如 `x + y`、
-`x.add(y)` 和 `zigo.add(x, y)` 采用相同的广播和类型提升规则。
+`x.add(y)` 和 `arvon.add(x, y)` 采用相同的广播和类型提升规则。
 方法和模块函数接受仅限关键字的 `out=` 和 `backend=` 参数。
 
 | 类别 | 函数和方法 |
@@ -138,13 +138,13 @@ assert (Tensor([1, 2]) @ Tensor([3, 4])).item() == 11
 | 线性代数 | `matmul` |
 
 ```python
-import zigo
+import arvon
 
-x = zigo.Tensor([[1], [2]], "float32")
-y = zigo.Tensor([3, 4], "float32")
+x = arvon.Tensor([[1], [2]], "float32")
+y = arvon.Tensor([3, 4], "float32")
 assert x.add(y, backend="meta") == {"shape": (2, 2), "dtype": "float32"}
-out = zigo.Tensor([[0, 0], [0, 0]], "float32")
-assert zigo.add(x, y, out=out) is out
+out = arvon.Tensor([[0, 0], [0, 0]], "float32")
+assert arvon.add(x, y, out=out) is out
 assert out.tolist() == [[4, 5], [5, 6]]
 assert out.neg_() is out
 assert (-out).sum() == 20
@@ -154,24 +154,24 @@ assert (-out).sum() == 20
   支持非连续输出。输入和输出部分重叠时，必要的临时结果会在计算成功后写回。
   对全量归约传入零维 `out` 会返回该张量。
 - 常驻 CUDA 和 Metal 的矩阵乘法可直接写入连续、按元素对齐且与输入无重叠的 `out`。
-  其余合法目标通过临时结果写回。`zigo.explain(...)["staged"]` 可检查是否需要临时输出。
+  其余合法目标通过临时结果写回。`arvon.explain(...)["staged"]` 可检查是否需要临时输出。
   直接写入时，提交后发生的设备错误可能使 `out` 只更新了一部分。
 - 默认根据输入的 Storage 选择设备。`backend="meta"` 只推断形状和 dtype，
   不执行数值计算，不能搭配 `out`，也不会检测除零等数据相关错误。
-- Linux 上可用 `zigo.cuda_available()` 检查 CUDA 运行时、cuBLAS 和 GPU。
-  `zigo.matmul(x, y, backend="cuda")` 支持同类型的 float16、bfloat16、
+- Linux 上可用 `arvon.cuda_available()` 检查 CUDA 运行时、cuBLAS 和 GPU。
+  `arvon.matmul(x, y, backend="cuda")` 支持同类型的 float16、bfloat16、
   float32 和 float64 输入。每次调用将主机数据传至 GPU，计算完成后同步拷回。
   如果两侧输入已在同一 CUDA 设备，`x @ y` 会直接使用显存并将结果留在该设备。
 - 一元和二元方法提供尾缀为 `_` 的原地版本。整数输入的 `sqrt`、`exp`、
   `log` 提升为 float64，复数的 `abs` 返回对应精度的实数。
 - CPU 二元内核对适用的同类型连续区间使用 SIMD，大数组会分段并行。
-  `ZIGO_NUM_THREADS` 设置包括调用线程在内的线程上限，默认 8，最大 32，
+  `ARVON_NUM_THREADS` 设置包括调用线程在内的线程上限，默认 8，最大 32，
   设为 1 关闭并行。可用以下命令比较不同入口、反向切片和广播的耗时。
 
 ```sh
 zig build -Doptimize=ReleaseFast
-ZIGO_NUM_THREADS=1 .venv/bin/python benchmarks/bench_dispatch.py
-ZIGO_NUM_THREADS=8 .venv/bin/python benchmarks/bench_dispatch.py
+ARVON_NUM_THREADS=1 .venv/bin/python benchmarks/bench_dispatch.py
+ARVON_NUM_THREADS=8 .venv/bin/python benchmarks/bench_dispatch.py
 ```
 
 ### 设备和执行计划
@@ -183,7 +183,7 @@ ZIGO_NUM_THREADS=8 .venv/bin/python benchmarks/bench_dispatch.py
 MPS 执行 float32 矩阵乘法。设备张量支持视图和写入，求导和自动精度转换限于 CPU 张量。
 
 ```python
-import zigo as z
+import arvon as z
 
 a = z.Tensor([[1, 2], [3, 4]], "float32")
 plan = z.explain("matmul", a, a, out=a)
@@ -201,7 +201,7 @@ if z.cuda_available():
 仅做形状推导时可以传入无存储的抽象值。
 
 ```python
-import zigo as z
+import arvon as z
 
 a = z.AbstractValue((4, 2, 3), "float32")
 b = z.AbstractValue((3, 5), "float32")
@@ -213,14 +213,14 @@ assert op.coverage["cpu"] == "full"
 ## 自动求导与混合精度
 
 ```python
-import zigo
+import arvon
 
-x = zigo.Tensor([2, 3], "float32", requires_grad=True)
+x = arvon.Tensor([2, 3], "float32", requires_grad=True)
 loss = (x * x + x).sum()
 loss.backward()
 assert x.grad.tolist() == [5, 7]
 x.zero_grad()
-with zigo.autocast("bfloat16"):
+with arvon.autocast("bfloat16"):
     dot = x @ x
 assert dot.dtype == "bfloat16"
 dot.backward()
@@ -236,19 +236,19 @@ assert x.grad.tolist() == [4, 6]
 需要独立存储时可再调用 `copy()`。计算图在主机上保存反向所需的值和索引，
 大张量求导会增加内存开销。
 
-`zigo.autocast()` 仅影响两个输入都是 float32 的矩阵乘法，默认转换为
+`arvon.autocast()` 仅影响两个输入都是 float32 的矩阵乘法，默认转换为
 bfloat16，也可以指定 `"float16"`。两者都用 float32 累加。上下文可嵌套，
-`zigo.autocast(None)` 临时关闭转换，退出时恢复之前的设置。
+`arvon.autocast(None)` 临时关闭转换，退出时恢复之前的设置。
 
 ## Primitive 与函数变换
 
-`zigo.primitives` 是从 Zig 静态注册表生成的只读映射。每条记录包含公开名称、
+`arvon.primitives` 是从 Zig 静态注册表生成的只读映射。每条记录包含公开名称、
 算子类别 `kind` 和微分规则 `rule`。函数式算子可通过 `bind` 执行，通过
 `abstract_eval` 推断形状和类型。原地写入算子仅提供描述信息。
 普通的模块函数、Tensor 方法和运算符仍调用原生扩展。
 
 ```python
-import zigo as z
+import arvon as z
 
 x = z.Tensor([2.0, 3.0])
 v = z.Tensor([1.0, 2.0])
@@ -313,7 +313,7 @@ Tensor 和关键字属性，返回一个使用独立存储的 Tensor。内核按
 `supports` 接收抽象值，候选一旦开始执行，异常就直接传给调用方。
 
 ```python
-import zigo as z
+import arvon as z
 
 twice = z.register_primitive("demo::twice", z.CustomSchema(1, linear=True), lambda x: x)
 try:
@@ -337,7 +337,7 @@ finally:
 形状需要能广播到目标视图。不能删除元素。
 
 ```python
-from zigo import Tensor
+from arvon import Tensor
 
 a = Tensor([1, 2, 3, 4])
 b = a[::-2]
@@ -384,7 +384,7 @@ a.writable = True
 | 复数 | `complex64`、`complex128` | 8、16 |
 
 ```python
-from zigo import Tensor
+from arvon import Tensor
 
 a = Tensor([1, 2, 3], dtype="int16")
 b = Tensor([0.5, 1.5, 2.5], dtype="float32")
@@ -417,7 +417,7 @@ Python 整数标量通常保留张量类型，整数张量和 Python 浮点标�
 float16。实现完全使用 Zig，无需 Rust、NumPy 或专用 CPU 指令。
 
 ```python
-from zigo import Tensor
+from arvon import Tensor
 
 a = Tensor([1.0, 1.5, -2.0], dtype="bf16")
 assert a.nbytes == 6
@@ -436,12 +436,12 @@ assert (a + a.astype("float16")).dtype == "float32"
 Python 的标准缓冲区格式没有 BF16 编码，直接调用 `memoryview(a)` 会抛出
 BufferError。使用 `bf16_bits()` 可获得共享内存的 uint16 视图，保留所有
 原始位，包括 NaN 载荷。反向使用 `Tensor.from_bf16_bits(raw)`，可传入 uint16
-的 zigo 张量或原生字节序的 uint16 缓冲区。这两个接口只改变解释方式。
+的 Arvon 张量或原生字节序的 uint16 缓冲区。这两个接口只改变解释方式。
 需要按数值转换时使用 `astype()`。
 
 ```python
 from array import array
-from zigo import Tensor
+from arvon import Tensor
 
 raw = array("H", [0x3f80, 0x4000])
 a = Tensor.from_bf16_bits(raw)
@@ -469,7 +469,7 @@ assert not memoryview(a.bf16_bits()).readonly
 
 ```python
 from array import array
-from zigo import Tensor
+from arvon import Tensor
 
 raw = array("H", [0, 0x3F80, 0x4000])
 a = Tensor.from_buffer(raw, dtype="bf16", offset=2, count=2)
@@ -483,13 +483,13 @@ assert a[0] == 3.0
 ### DLPack 与 PyTorch
 
 `Tensor.from_dlpack(source)` 接受多维 CPU、CUDA 张量或只能消费一次的 DLPack
-胶囊。zigo 直接借用张量的内存，保留步长，最后一个视图销毁时释放借用。
+胶囊。Arvon 直接借用张量的内存，保留步长，最后一个视图销毁时释放借用。
 CUDA 导入和导出采用同步交接，Metal 暂未接入 DLPack。
 支持 BF16，无需经过 NumPy 或转换为 float32。PyTorch 和 NumPy 都是可选的。
 
 ```python
 import torch
-from zigo import Tensor
+from arvon import Tensor
 
 t = torch.tensor([1, 2, 3], dtype=torch.bfloat16)
 a = Tensor.from_dlpack(t[::2])
@@ -513,7 +513,7 @@ PyTorch 2.10 不强制执行只读标记，向 PyTorch 导出只读或反向视�
 ### 半精度和复数
 
 ```python
-from zigo import Tensor
+from arvon import Tensor
 
 h = Tensor([1.5, 2.0], dtype="float16")
 assert h.nbytes == 4
@@ -550,7 +550,7 @@ assert (z * z.conj()).real.tolist() == [5.0, 25.0]
 CUDA 和 Metal 视图使用设备缓冲区句柄。详见[算子设计](docs/op.md#31-tensorlayoutview-与-abstractvalue)。
 
 ```python
-from zigo import Tensor
+from arvon import Tensor
 
 a = Tensor(range(10))
 b = a[1::2][::-1]
@@ -582,17 +582,17 @@ Linux x86_64 和 aarch64 可按需安装 CUDA 13 用户态库。默认安装不�
 | `uv sync --extra cudnn` | `cublas` 组及 cuDNN |
 | `uv sync --extra cuda` | `cudnn` 组及其余已绑定的 CUDA 用户态库，包括 cuFFT、cuSOLVER、NCCL 和 cuTENSOR |
 
-也可用 `python -m pip install '.[cuda]'` 从源码安装。Python 扩展自动发现当前环境中的 CUDA wheel，按库优先使用已加载的兼容版本和 wheel，缺少的组件再从系统查找。安装后即可调用 `zigo.cuda_available()` 或创建 CUDA 张量。使用自定义目录或仅使用系统库时，请参考[加载策略](docs/cuda.md#使用-nvidia-wheel-或独立目录)。
+也可用 `python -m pip install '.[cuda]'` 从源码安装。Python 扩展自动发现当前环境中的 CUDA wheel，按库优先使用已加载的兼容版本和 wheel，缺少的组件再从系统查找。安装后即可调用 `arvon.cuda_available()` 或创建 CUDA 张量。使用自定义目录或仅使用系统库时，请参考[加载策略](docs/cuda.md#使用-nvidia-wheel-或独立目录)。
 
-通过 `@import("zigo").cuda` 创建流、记录事件、分配页锁定主机内存，或用 NVRTC 编译 CUDA C++ 并加载自定义内核。
-Linux 下按需加载 16 个 CUDA 动态库。Python 可用 `zigo.cuda_libraries("nvrtc", "cufft")` 检查指定组件，
-或用 `zigo.cuda_libraries()` 查看全部组件。
+通过 `@import("arvon").cuda` 创建流、记录事件、分配页锁定主机内存，或用 NVRTC 编译 CUDA C++ 并加载自定义内核。
+Linux 下按需加载 16 个 CUDA 动态库。Python 可用 `arvon.cuda_libraries("nvrtc", "cufft")` 检查指定组件，
+或用 `arvon.cuda_libraries()` 查看全部组件。
 [CUDA 运行时指南](docs/cuda.md) 包含库清单、路径策略、Zig 示例与多流同步说明。
 Python 的张量运算仍同步返回。
 
 ## CPU 内存管理
 
-扩展默认静态编译随源码提供的 mimalloc 3.7.3，用于 zigo 自己分配的原生内存。
+扩展默认静态编译随源码提供的 mimalloc 3.7.3，用于 Arvon 自己分配的原生内存。
 CPython 对象仍由 Python 管理，外部缓冲区和 DLPack 张量保留原释放方式。
 自有 Tensor 的数据起始地址按 64 字节对齐，切片首元素和外部数据可以有任意偏移。
 
@@ -601,18 +601,18 @@ CPython 对象仍由 Python 管理，外部缓冲区和 DLPack 张量保留原�
 小块按 64 字节向上取整，超过 256 字节后每翻倍划分为四档。
 
 ```python
-import zigo
+import arvon
 
-zigo.empty_cache()
-zigo.reset_peak_memory_stats()
-before = zigo.memory_stats()["allocated_bytes"]
-a = zigo.Tensor(range(1024), "float32")
+arvon.empty_cache()
+arvon.reset_peak_memory_stats()
+before = arvon.memory_stats()["allocated_bytes"]
+a = arvon.Tensor(range(1024), "float32")
 v = a[:4]
 del a
-assert zigo.memory_stats()["allocated_bytes"] == before + 4096
+assert arvon.memory_stats()["allocated_bytes"] == before + 4096
 del v
-print(zigo.memory_stats())
-zigo.empty_cache()
+print(arvon.memory_stats())
+arvon.empty_cache()
 ```
 
 `memory_stats()` 返回进程内自有 CPU Tensor 数据的快照。根存储只计一次。
@@ -635,7 +635,7 @@ zigo.empty_cache()
 
 `-Dmimalloc=false` 切换至 libc，`-Dstorage-cache=false` 关闭 Tensor 缓存。
 两者独立，均在构建时生效。通过 setuptools 构建时可分别设置环境变量
-`ZIGO_MIMALLOC=false` 与 `ZIGO_STORAGE_CACHE=false`。
+`ARVON_MIMALLOC=false` 与 `ARVON_STORAGE_CACHE=false`。
 
 ```sh
 zig build bench-alloc
@@ -656,8 +656,8 @@ NumPy 是可选依赖。开发时运行 `uv sync --extra numpy`，从源码安�
 
 ```python
 import numpy as np
-import zigo
-from zigo import Tensor
+import arvon
+from arvon import Tensor
 
 source = np.arange(5, dtype=np.int64)
 a = Tensor.from_buffer(source)       # 借用原内存
@@ -671,7 +671,7 @@ assert not np.asarray(a.readonly(), copy=False).flags.writeable
 source[0] = 10
 assert a[0] == view[0] == 10
 assert snapshot[0] == 0
-assert a.sum() == zigo.sum(source) == 20
+assert a.sum() == arvon.sum(source) == 20
 view[1] = 42
 assert source[1] == a[1] == 42
 ```
@@ -691,26 +691,26 @@ assert source[1] == a[1] == 42
 
 ```python
 from array import array
-import zigo
+import arvon
 
 values = array("q", [-3, 4])
-assert zigo.sum(values) == 1
-assert zigo.sum_squares(values) == 25
+assert arvon.sum(values) == 1
+assert arvon.sum_squares(values) == 25
 ```
 
-`zigo.sum`、`zigo.sum_squares` 和张量方法 `a.sum()`、`a.sum_squares()`
-支持所有已列出的类型。两个模块函数都接受带步长的 `zigo.Tensor` 视图，
+`arvon.sum`、`arvon.sum_squares` 和张量方法 `a.sum()`、`a.sum_squares()`
+支持所有已列出的类型。两个模块函数都接受带步长的 `arvon.Tensor` 视图，
 外部缓冲区可使用多维步长，需为原生字节序。空张量的求和与平方和为 0。
 
 ```sh
-uv sync --reinstall-package zigo
+uv sync --reinstall-package arvon
 uv run python benchmarks/bench_batch.py
 uv run python benchmarks/bench_batch.py --sizes 8 1024 1000000 -r 3
 ```
 
 前两组测试复用同一个标准库数组，分别测求和与平方和。第三组从列表开始，分别计入
-`array("q", data)` 和 `zigo.Tensor(data)` 的转换时间。第四组复用已构造的
-`zigo.Tensor`，比较模块函数和直接调用张量方法的耗时。如果手上只有 Python 列表，
+`array("q", data)` 和 `arvon.Tensor(data)` 的转换时间。第四组复用已构造的
+`arvon.Tensor`，比较模块函数和直接调用张量方法的耗时。如果手上只有 Python 列表，
 只需求和一次，直接使用内置 `sum(data)` 通常更快。
 
 每组先校验结果并预热，再轮换执行顺序，默认取 9 轮耗时中位数。
@@ -742,7 +742,7 @@ uv run python benchmarks/bench_batch.py --sizes 8 1024 1000000 -r 3
 
 - 二元运算和矩阵乘法共用常驻线程池。第一次并行调用按需创建后台线程，空闲时
   短暂自旋后休眠，解释器退出时回收。子进程在 fork 后按需重建线程池。
-  `ZIGO_NUM_THREADS` 控制每次计算的并行上限，含调用线程，默认 8，最大 32。
+  `ARVON_NUM_THREADS` 控制每次计算的并行上限，含调用线程，默认 8，最大 32。
   设为 1 可串行运行，已创建的空闲线程会保留。
 - 矩阵乘法根据批次数、行数、列数、归约长度、精度和 SIMD 宽度估计工作量。
   工作量较小时在调用线程计算。批次充足时优先按完整矩阵分配任务，极小矩阵合并
@@ -754,7 +754,7 @@ uv run python benchmarks/bench_batch.py --sizes 8 1024 1000000 -r 3
   各线程单独打包。每次调用重新读取输入并打包，避免复用旧值。
 - 线程池跨调用复用按 64 字节对齐的工作区，每个线程独占一段。工作区和共享打包区
   按需增长，最多分别保留 24 MiB 和 8 MiB。嵌套调用或线程池忙时使用独立临时缓冲区。
-  解释器退出时释放缓存，也可在空闲时调用 `zigo.empty_cache()`。
+  解释器退出时释放缓存，也可在空闲时调用 `arvon.empty_cache()`。
 - Linux 上按调用线程允许使用的 CPU 集合选择核心。优先使用物理性能核，再使用
   能效核和 SMT 线程。工作线程尽量使用不同的物理性能核，并避开调用线程所在的核。
   调用线程的亲和性不变。其他系统由操作系统调度。
@@ -769,7 +769,7 @@ uv run python benchmarks/bench_batch.py --sizes 8 1024 1000000 -r 3
 首次调用用于预热，随后在实际调用中交替测量最多四种策略，每种采样三次。
 每次只执行一次乘法，最多 13 次调用后按耗时中位数选定策略。每个调用线程最多
 保留 31 条记录，表项冲突时重新调优。首次运行或负载波动时延迟可能变化。
-设置 `ZIGO_GEMM_AUTOTUNE=0` 可关闭实测，直接使用按硬件和尺寸选择的默认策略。
+设置 `ARVON_GEMM_AUTOTUNE=0` 可关闭实测，直接使用按硬件和尺寸选择的默认策略。
 
 ### CPU 指令选择
 
@@ -784,7 +784,7 @@ uv run python benchmarks/bench_batch.py --sizes 8 1024 1000000 -r 3
 
 ### 运行基准
 
-`benchmarks/bench_matmul.py` 比较 zigo、NumPy 和 PyTorch 的 CPU 矩阵乘法。
+`benchmarks/bench_matmul.py` 比较 Arvon、NumPy 和 PyTorch 的 CPU 矩阵乘法。
 在 Linux x86_64 上可以用以下命令临时加载对照库，项目依赖保持不变。
 
 ```sh
@@ -797,9 +797,9 @@ PYTHONPATH=python uv run --no-project --python .venv/bin/python \
 
 默认运行 float32、单线程、复用输出的测试。各库使用数值相同的连续输入，
 分别预热并校验结果，计时排除输入构造和转换。每轮轮换执行顺序，报告
-7 轮耗时的中位数、按 `2 × B × M × K × N` 估算的 GFLOP/s 和相对 zigo 的加速比。
+7 轮耗时的中位数、按 `2 × B × M × K × N` 估算的 GFLOP/s 和相对 Arvon 的加速比。
 
-- 多线程对比建议在不同进程中分别运行 `--library zigo` 和 `--library pytorch`，
+- 多线程对比建议在不同进程中分别运行 `--library arvon` 和 `--library pytorch`，
   减少多个线程池之间的竞争。还可选择 `numpy` 或默认的 `all`。
   `--warmup` 默认 13 次，使常用形状在正式计时前完成调优。
 - `--layout NN|TN|NT|TT` 的两个字母分别指定左、右矩阵的布局。`N` 表示连续输入，
@@ -808,8 +808,8 @@ PYTHONPATH=python uv run --no-project --python .venv/bin/python \
   左矩阵为 `M×K`，右矩阵为 `K×N`，`B` 表示批大小。
 - `--mode out` 复用输出，`--mode alloc` 将每次分配结果的开销计入耗时。
 - `--dtype` 可选 `float16`、`bfloat16`、`float32` 或 `float64`。BF16 测试跳过
-  缺少内置 BF16 类型的 NumPy，比较 zigo 和 PyTorch。
-- `--threads 4` 为 zigo、BLAS 和 PyTorch 请求 4 个线程，`-r 5` 设置为 5 轮。
+  缺少内置 BF16 类型的 NumPy，比较 Arvon 和 PyTorch。
+- `--threads 4` 为 Arvon、BLAS 和 PyTorch 请求 4 个线程，`-r 5` 设置为 5 轮。
 
 ## 打包与安装
 
@@ -834,11 +834,11 @@ uv build
 以下以 Linux x86_64 和 CPython 3.14 为例。
 
 ```sh
-wheel=./dist/zigo-0.1.0-cp314-cp314-manylinux_2_35_x86_64.whl
+wheel=./dist/arvon-0.1.0-cp314-cp314-manylinux_2_35_x86_64.whl
 uvx auditwheel show "$wheel"
 unzip -p "$wheel" '*.dist-info/WHEEL'
 uv run --isolated --no-project --python 3.14 --with "$wheel" \
-  python -I -c 'from zigo import Tensor; assert Tensor([40, 2]).sum() == 42'
+  python -I -c 'from arvon import Tensor; assert Tensor([40, 2]).sum() == 42'
 ```
 
 发布前确认目标仓库中的项目名和上传权限。用 `uv publish --dry-run "$wheel"`

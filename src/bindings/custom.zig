@@ -2,7 +2,7 @@
 //! them visible to GC. Native leases carry only schema and generation data.
 const py = @import("py");
 const pyz = @import("../python.zig");
-const core = @import("zigo");
+const core = @import("arvon");
 const D = core.dispatch;
 const std = @import("std");
 const allocator = core.memory.allocator;
@@ -10,8 +10,8 @@ const Obj = pyz.Object;
 const Catalog = D.custom.Registry(struct {
     pub fn deinit(_: @This()) void {}
 });
-const registry_name = "zigo.Registry.v1";
-const lease_name = "zigo.Lease.v1";
+const registry_name = "arvon.Registry.v1";
+const lease_name = "arvon.Lease.v1";
 
 fn destroy(obj: Obj) callconv(.c) void {
     const table: *Catalog = @ptrCast(@alignCast(py.PyCapsule_GetPointer(obj, registry_name) orelse return));

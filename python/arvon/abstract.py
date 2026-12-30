@@ -18,7 +18,7 @@ class AbstractValue:
         object.__setattr__(self, "shape", tuple(index(d) for d in self.shape))
         if type(self.weak_type) is not bool:
             raise TypeError("weak_type must be bool")
-        dtype = _native._normalize_aval(self.__zigo_aval__)
+        dtype = _native._normalize_aval(self.__arvon_aval__)
         object.__setattr__(self, "dtype", dtype)
 
     @property
@@ -26,7 +26,7 @@ class AbstractValue:
         return len(self.shape)
 
     @property
-    def __zigo_aval__(self):
+    def __arvon_aval__(self):
         return self.shape, self.dtype, self.weak_type
 
     @classmethod
@@ -35,8 +35,8 @@ class AbstractValue:
             return value
         if isinstance(value, _native.Tensor):
             return cls(value.shape, value.dtype)
-        if hasattr(value, "__zigo_aval__"):
-            return cls(*value.__zigo_aval__)
+        if hasattr(value, "__arvon_aval__"):
+            return cls(*value.__arvon_aval__)
         if isinstance(value, (int, float, complex)):
             return cls((), type(value), True)
         raise TypeError("expected Tensor, scalar or abstract value")

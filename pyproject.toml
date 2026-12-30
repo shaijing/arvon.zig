@@ -1,5 +1,5 @@
 [project]
-name = "zigo"
+name = "arvon"
 version = "0.1.0"
 description = "A CPython extension written in Zig"
 readme = "README.md"
@@ -9,20 +9,20 @@ authors = [{ name = "shaijing", email = "lingyu@science4ai.com" }]
 dependencies = []
 
 [project.scripts]
-zigo = "zigo:main"
+arvon = "arvon:main"
 
 [project.optional-dependencies]
 cublas = [
   "cuda-toolkit[cublas,cudart]>=13,<14; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
 cuda = [
-  "zigo[cudnn]",
+  "arvon[cudnn]",
   "cuda-toolkit[cufft,cufile,cupti,curand,cusolver,cusparse,nvjitlink,nvrtc]>=13,<14; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   "nvidia-nccl-cu13>=2,<3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   "cutensor-cu13>=2,<3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
 cudnn = [
-  "zigo[cublas]",
+  "arvon[cublas]",
   "nvidia-cudnn-cu13>=9,<10; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
 numpy = ["numpy>=2.3.3"]
@@ -38,7 +38,7 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["python"]
-include = ["zigo"]
+include = ["arvon"]
 
 [tool.uv]
 cache-keys = [
@@ -48,6 +48,6 @@ cache-keys = [
   { file = "build.zig*" },
   { file = "src/**/*.zig" },
   { file = "vendor/mimalloc/**/*" },
-  { env = "ZIGO_MIMALLOC" },
-  { env = "ZIGO_STORAGE_CACHE" },
+  { env = "ARVON_MIMALLOC" },
+  { env = "ARVON_STORAGE_CACHE" },
 ]

@@ -2,7 +2,7 @@
 //! acquire storage, and Python owns all objects in the returned snapshot.
 const py = @import("py");
 const pyz = @import("../python.zig");
-const core = @import("zigo");
+const core = @import("arvon");
 const cache = core.storage_cache;
 const Object = pyz.Object;
 

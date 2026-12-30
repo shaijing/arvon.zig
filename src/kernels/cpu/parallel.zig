@@ -11,7 +11,7 @@ pub const emptyCache = pool.emptyCache;
 const max_threads = pool.max_threads;
 const grain = 128 * 1024;
 
-/// ZIGO_NUM_THREADS caps the number of participating threads including
+/// ARVON_NUM_THREADS caps the number of participating threads including
 /// the caller. One disables parallelism. Small loops run on the caller.
 pub fn threadCount(n: usize) usize {
     return workerCount(n, grain);
@@ -21,7 +21,7 @@ pub fn workerCount(work: usize, per_worker: usize) usize {
     if (builtin.single_threaded or work / per_worker < 2) return 1;
     var cap: usize = 8;
     if (builtin.link_libc) {
-        if (std.c.getenv("ZIGO_NUM_THREADS")) |raw| {
+        if (std.c.getenv("ARVON_NUM_THREADS")) |raw| {
             const limit = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 0;
             if (limit > 0) cap = @min(limit, max_threads);
         }

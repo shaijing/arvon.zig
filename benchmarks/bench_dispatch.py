@@ -5,12 +5,12 @@ from array import array
 from statistics import median
 from timeit import Timer
 
-import zigo
+import arvon
 
 
 def bench(n, repeat):
-    a = zigo.Tensor.from_buffer(array("f", [1.25]) * n)
-    b = zigo.Tensor.from_buffer(array("f", [2.5]) * n)
+    a = arvon.Tensor.from_buffer(array("f", [1.25]) * n)
+    b = arvon.Tensor.from_buffer(array("f", [2.5]) * n)
     out = a.copy()
     reverse = a[::-1]
     rows = a.reshape(n, 1)
@@ -19,11 +19,11 @@ def bench(n, repeat):
     cases = {
         "a + b": lambda: a + b,
         "a.add(b)": lambda: a.add(b),
-        "zigo.add(a,b)": lambda: zigo.add(a, b),
-        "out": lambda: zigo.add(a, b, out=out),
-        "scalar": lambda: zigo.add(a, 2.5, out=out),
-        "reversed": lambda: zigo.add(reverse, b, out=out),
-        "broadcast": lambda: zigo.add(rows, broadcast, out=out_rows),
+        "arvon.add(a,b)": lambda: arvon.add(a, b),
+        "out": lambda: arvon.add(a, b, out=out),
+        "scalar": lambda: arvon.add(a, 2.5, out=out),
+        "reversed": lambda: arvon.add(reverse, b, out=out),
+        "broadcast": lambda: arvon.add(rows, broadcast, out=out_rows),
     }
     calls = max(1, min(20_000, 1_000_000 // n))
     for label, fn in cases.items():

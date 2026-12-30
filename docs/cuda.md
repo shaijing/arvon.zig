@@ -1,8 +1,8 @@
 # Zig CUDA 运行时
 
-从 `@import("zigo").cuda` 使用[运行时入口](../src/runtime/cuda.zig)。接口参考本地 `cuda-rust/cuda-core` 的 `stream.rs`、`event.rs`、`module.rs` 和 `launch.rs`。Zig 调用方使用 `defer` 显式释放资源。
+从 `@import("arvon").cuda` 使用[运行时入口](../src/runtime/cuda.zig)。接口参考本地 `cuda-rust/cuda-core` 的 `stream.rs`、`event.rs`、`module.rs` 和 `launch.rs`。Zig 调用方使用 `defer` 显式释放资源。
 
-Linux 上通过 `libcudart.so` 和 `libcuda.so.1` 按需加载符号，Zig 程序需要链接 libc。加载 PTX、cubin 或 fatbin 不依赖 cuBLAS，也不需要在构建 zigo 时安装 nvcc。Python 的 `zigo.cuda_available()` 仍检查矩阵乘法所需的 cuBLAS。以下接口用于 Zig，Python 张量运算继续同步返回。
+Linux 上通过 `libcudart.so` 和 `libcuda.so.1` 按需加载符号，Zig 程序需要链接 libc。加载 PTX、cubin 或 fatbin 不依赖 cuBLAS，也不需要在构建 arvon 时安装 nvcc。Python 的 `arvon.cuda_available()` 仍检查矩阵乘法所需的 cuBLAS。以下接口用于 Zig，Python 张量运算继续同步返回。
 
 ## 按需加载 CUDA 动态库
 
@@ -22,13 +22,13 @@ Linux 上通过 `libcudart.so` 和 `libcuda.so.1` 按需加载符号，Zig 程�
 ### 在 Python 中检查依赖
 
 ```python
-import zigo
+import arvon
 
-for name, info in zigo.cuda_libraries("nvrtc", "cufft", "cudnn").items():
+for name, info in arvon.cuda_libraries("nvrtc", "cufft", "cudnn").items():
     print(name, info["soname"], info["source"], info["error"])
 ```
 
-`import zigo` 不主动加载 CUDA。`cuda_libraries(*names)` 会尝试加载指定的库及其依赖，省略参数时检查整张表。`available` 表示库已打开，`bindings` 表示当前绑定需要的符号全部可用。`source` 取值为 `system`、`resident`、`directory` 或 `None`。`error` 给出文件、依赖、路径冲突或缺失符号的诊断，成功时为 `None`。检查库本身无法判定设备是否可用。检查现有矩阵乘法后端请调用 `zigo.cuda_available()`。
+`import arvon` 不主动加载 CUDA。`cuda_libraries(*names)` 会尝试加载指定的库及其依赖，省略参数时检查整张表。`available` 表示库已打开，`bindings` 表示当前绑定需要的符号全部可用。`source` 取值为 `system`、`resident`、`directory` 或 `None`。`error` 给出文件、依赖、路径冲突或缺失符号的诊断，成功时为 `None`。检查库本身无法判定设备是否可用。检查现有矩阵乘法后端请调用 `arvon.cuda_available()`。
 
 ### 使用 NVIDIA wheel 或独立目录
 
@@ -37,10 +37,10 @@ for name, info in zigo.cuda_libraries("nvrtc", "cufft", "cudnn").items():
 安装后可直接用 `.venv/bin/python` 检查可用性或创建 CUDA 张量。
 
 ```python
-import zigo
+import arvon
 
-print(zigo.cuda_available())
-print(zigo.cuda_libraries("runtime", "cublas"))
+print(arvon.cuda_available())
+print(arvon.cuda_libraries("runtime", "cublas"))
 ```
 
 Python 扩展默认使用 `prefer_wheel`。导入时按 `sys.path` 顺序记录以 `site-packages` 或 `dist-packages` 结尾的绝对目录。首次请求各组件时才查找其中的 `nvidia/cu13/lib`、`nvidia/<组件>/lib` 和 `cutensor/lib`。普通脚本目录和相对路径不参与自动搜索。仅安装部分 wheel 时，缺少的组件分别回退到系统。独立 Zig 程序默认使用 `system`。
@@ -48,16 +48,16 @@ Python 扩展默认使用 `prefer_wheel`。导入时按 `sys.path` 顺序记录�
 需要覆盖自动搜索时，请在新进程中先调用一次 `configure_cuda_libraries`，再使用 `cuda_available()`、查询用户态库或创建 CUDA 张量。显式配置替换自动发现的目录。
 
 ```python
-import zigo
+import arvon
 
-zigo.configure_cuda_libraries(
+arvon.configure_cuda_libraries(
     policy="prefer_wheel",
     nvidia_root="/opt/cuda-wheels/nvidia",
     directories=["/opt/cuda-wheels/cutensor/lib"],
 )
 ```
 
-- `zigo.configure_cuda_libraries(policy="system")` 只使用系统搜索路径，按组件尝试 CUDA 13 和 12 的候选 SONAME，再尝试无版本号的文件名。
+- `arvon.configure_cuda_libraries(policy="system")` 只使用系统搜索路径，按组件尝试 CUDA 13 和 12 的候选 SONAME，再尝试无版本号的文件名。
 - `prefer_wheel` 优先复用进程里已加载的同名库，其次查找配置目录。找不到候选文件才回退到系统。已找到的文件损坏时会报告加载错误。
 - `wheel_only` 要求配置目录提供带版本号的组件及加载器管理的依赖。同名库已从其他文件加载时会报错。NVRTC 还需要与它的主次版本匹配的 `libnvrtc-builtins.so`。库自身的其他依赖仍由系统动态链接器解析。
 - Driver 始终走系统路径。仅查询 `driver` 不锁定配置。显式配置成功或首次请求任一用户态库后，搜索策略固定。各库的加载结果和错误在进程内缓存，变更安装或路径后需重启进程。
@@ -72,7 +72,7 @@ zigo.configure_cuda_libraries(
 
 ```zig
 const std = @import("std");
-const cuda = @import("zigo").cuda;
+const cuda = @import("arvon").cuda;
 
 pub fn main() !void {
     const allocator = std.heap.page_allocator;
@@ -96,7 +96,7 @@ pub fn main() !void {
 下面的例子用 257 个字节演示主机上传、两个线程块的计算和结果下载。PTX 由驱动加载，末尾多出的线程由内核检查边界。
 
 ```zig
-const cuda = @import("zigo").cuda;
+const cuda = @import("arvon").cuda;
 
 const ptx =
     \\.version 7.0

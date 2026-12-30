@@ -87,7 +87,7 @@ __all__ = [
     "vmap",
 ]
 
-_autocast_dtype = ContextVar("zigo_autocast_dtype", default=None)
+_autocast_dtype = ContextVar("arvon_autocast_dtype", default=None)
 
 
 @contextmanager
@@ -103,4 +103,4 @@ def autocast(dtype="bfloat16"):
 
 
 def main() -> None:
-    print("Hello from zigo!")
+    print("Hello from Arvon!")

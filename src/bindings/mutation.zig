@@ -1,7 +1,7 @@
 //! Write permissions, indexed assignment and in-place storage operations.
 const py = @import("py");
 const pyz = @import("../python.zig");
-const core = @import("zigo");
+const core = @import("arvon");
 const nd = @import("../dimensions.zig");
 const binding = @import("dispatch.zig");
 const scalar = @import("../scalar.zig");

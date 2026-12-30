@@ -12,7 +12,7 @@ from .tracing import dispatch_custom, is_tracer
 _catalog = _native._new_registry()
 _registered = {}
 custom_primitives = MappingProxyType(_registered)
-_active = ContextVar("zigo_custom_callbacks", default=())
+_active = ContextVar("arvon_custom_callbacks", default=())
 
 
 @contextmanager
@@ -125,7 +125,7 @@ class CustomPrimitive:
             raise ValueError("custom operator device mismatch")
         if any(x.requires_grad for x in args):
             raise TypeError(
-                "differentiate the custom primitive directly or wrap its caller with zigo.traceable"
+                "differentiate the custom primitive directly or wrap its caller with arvon.traceable"
             )
         _lease = self._command("acquire", target, len(args))
         # Snapshot callbacks before running user code. Unregistering during

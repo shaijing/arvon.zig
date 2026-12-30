@@ -5,7 +5,7 @@ const pyz = @import("python.zig");
 const Buffer = @import("buffer.zig").Buffer;
 const dlpack = @import("dlpack.zig");
 const Managed = dlpack.Managed;
-const core = @import("zigo");
+const core = @import("arvon");
 const allocator = core.memory.allocator;
 const buffers = core.storage_cache.allocator;
 

@@ -80,7 +80,7 @@ pub fn begin(p: *const Plan, workers: usize, direct: bool) Trial {
     const batches = p.left.len();
     if (batches * p.rows * p.cols *| p.inner < 64 * 64 * 64) return .{};
     if (builtin.link_libc) {
-        if (std.c.getenv("ZIGO_GEMM_AUTOTUNE")) |value| {
+        if (std.c.getenv("ARVON_GEMM_AUTOTUNE")) |value| {
             if (value[0] == '0') return .{};
         }
     }

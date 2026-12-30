@@ -35,7 +35,7 @@ fn checkLibrary(comptime id: cuda.LibraryId) !void {
     try testing.expect(id.isLoaded());
     try testing.expect(id.loadError() == null);
     try testing.expect(lib == try id.open());
-    try testing.expectError(error.MissingSymbol, lib.symbol(*const anyopaque, "zigo_absent_symbol"));
+    try testing.expectError(error.MissingSymbol, lib.symbol(*const anyopaque, "arvon_absent_symbol"));
     const api = try b.get(id);
     try testing.expect(api == try b.get(id));
     var v: c_int = 0;

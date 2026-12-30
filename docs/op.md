@@ -1,4 +1,4 @@
-# zigo 算子注册与分发设计
+# Arvon 算子注册与分发设计
 
 **实现状态**　内置 18 个原语已迁入两张注册表。CPU 全部覆盖，CUDA 和 Metal 逐项声明支持范围。第 1 节列出实现入口与边界，第 9 节列出验收条件。文中的简化 Zig 片段用于解释接口，公开 Python 示例见第 7 节和 [README](../README.md)。
 
@@ -22,15 +22,15 @@ Zig 在编译期用同一份原语目录检查各后端的注册关系，生成�
 | [kernel_registry.zig](../src/dispatch/kernel_registry.zig)、[kernel_api.zig](../src/dispatch/kernel_api.zig) | 编译期检查各后端的覆盖，按优先级查询和执行，同一套候选用于 `explain` |
 | [tensor.zig](../src/tensor.zig)、[core/storage.zig](../src/core/storage.zig) | Tensor 持有布局和根引用，Storage 区分 CPU、CUDA 和 Metal 资源 |
 | [bindings/dispatch.zig](../src/bindings/dispatch.zig)、[autograd.zig](../src/dispatch/autograd.zig)、[autocast.zig](../src/dispatch/autocast.zig) | 绑定层生成方法与数字槽，核心层处理记录、残差、类型转换和资源清理 |
-| [tracing.py](../python/zigo/tracing.py)、[linearize.py](../python/zigo/linearize.py)、[transforms/](../src/transforms/) | 显式变换支持重复 batch、基础算子的嵌套求导及 Jet，原生图执行数值规则 |
-| [custom.zig](../src/dispatch/custom.zig)、[custom.py](../python/zigo/custom.py) | 解释器内动态注册、候选筛选、变换规则和句柄生命周期 |
+| [tracing.py](../python/arvon/tracing.py)、[linearize.py](../python/arvon/linearize.py)、[transforms/](../src/transforms/) | 显式变换支持重复 batch、基础算子的嵌套求导及 Jet，原生图执行数值规则 |
+| [custom.zig](../src/dispatch/custom.zig)、[custom.py](../python/arvon/custom.py) | 解释器内动态注册、候选筛选、变换规则和句柄生命周期 |
 
-`zigo.add(a, b)`、`a.add(b)` 和 `a + b` 共用原生实现。`zigo.sum is zigo._native.sum` 等入口身份保持不变。设备计算采用同步提交。通用高阶变换、异步任务、第三方二进制 ABI 和 JIT 均不在当前接口范围内。
+`arvon.add(a, b)`、`a.add(b)` 和 `a + b` 共用原生实现。`arvon.sum is arvon._native.sum` 等入口身份保持不变。设备计算采用同步提交。通用高阶变换、异步任务、第三方二进制 ABI 和 JIT 均不在当前接口范围内。
 
 ## 2. 三种设计各负责什么
 
-- **JAX** 的 [Primitive.bind 与 Trace.process_primitive](https://github.com/jax-ml/jax/blob/907b63dcc5171b2d2c88ea857a337794878d137a/jax/_src/core.py#L641-L740) 将算子调用交给当前解释器。zigo 借用这一边界，让 eager、形状推导、求导和批量映射共享入口。
-- **PyTorch** 分开管理[算子声明](https://github.com/pytorch/pytorch/blob/baee9fdf968b24ba0c29f1c3cdd4741af43af78e/aten/src/ATen/native/native_functions.yaml#L3786-L3797)和[内核实现选择](https://github.com/pytorch/pytorch/blob/baee9fdf968b24ba0c29f1c3cdd4741af43af78e/aten/src/ATen/core/dispatch/OperatorEntry.cpp#L342-L400)。zigo 借用后端注册、候选优先级和 [redispatch](https://github.com/pytorch/pytorch/blob/baee9fdf968b24ba0c29f1c3cdd4741af43af78e/aten/src/ATen/core/dispatch/Dispatcher.h#L839-L858)，让已处理的层可以继续向下分发。
+- **JAX** 的 [Primitive.bind 与 Trace.process_primitive](https://github.com/jax-ml/jax/blob/907b63dcc5171b2d2c88ea857a337794878d137a/jax/_src/core.py#L641-L740) 将算子调用交给当前解释器。Arvon 借用这一边界，让 eager、形状推导、求导和批量映射共享入口。
+- **PyTorch** 分开管理[算子声明](https://github.com/pytorch/pytorch/blob/baee9fdf968b24ba0c29f1c3cdd4741af43af78e/aten/src/ATen/native/native_functions.yaml#L3786-L3797)和[内核实现选择](https://github.com/pytorch/pytorch/blob/baee9fdf968b24ba0c29f1c3cdd4741af43af78e/aten/src/ATen/core/dispatch/OperatorEntry.cpp#L342-L400)。Arvon 借用后端注册、候选优先级和 [redispatch](https://github.com/pytorch/pytorch/blob/baee9fdf968b24ba0c29f1c3cdd4741af43af78e/aten/src/ATen/core/dispatch/Dispatcher.h#L839-L858)，让已处理的层可以继续向下分发。
 - **Zig** 的 `comptime` 负责固定算子身份、签名检查、表生成和有限的类型特化。每次调用的形状、步长、别名、CPU 可用线程数与设备可用性留给运行时。
 
 最重要的区别是**变换有顺序和重复次数，内核有适用条件和优先级**。一个位集合无法区分两层 batch，也无法区分先映射再求导与先求导再映射。因此变换使用有序栈，后端使用静态候选表。位集合只用于快速判断哪些能力处于激活状态。
@@ -87,7 +87,7 @@ std.debug.assert(aval.shape.rank == 2 and host.read(f32, 4) == 5);
 | [`Tensor`](../src/tensor.zig) | 持有 Storage 或根对象引用，保存本对象的布局、写权限上限、当前标记及可选梯度节点 |
 | `Tracer` | 表示某层变换中的值，携带层级与该层数据，并能给出 aval。例如 batch 保存下一层的值和映射轴，JVP 保存原值与切向量。普通 Tensor 无需预留这些字段 |
 
-这里沿用 [PyTorch TensorImpl 的存储与步长分工](https://github.com/pytorch/pytorch/blob/baee9fdf968b24ba0c29f1c3cdd4741af43af78e/c10/core/TensorImpl.h#L3016-L3053)，抽象求值参考 JAX 的 [ShapedArray](https://github.com/jax-ml/jax/blob/907b63dcc5171b2d2c88ea857a337794878d137a/jax/_src/core.py#L2434-L2450) 和 [BatchTracer](https://github.com/jax-ml/jax/blob/907b63dcc5171b2d2c88ea857a337794878d137a/jax/_src/interpreters/batching.py#L131-L164)。zigo 首版只覆盖具体形状的稠密步长张量。以后需要符号维度时为推导层增加维度表达式，执行层继续使用已解析的整数尺寸。
+这里沿用 [PyTorch TensorImpl 的存储与步长分工](https://github.com/pytorch/pytorch/blob/baee9fdf968b24ba0c29f1c3cdd4741af43af78e/c10/core/TensorImpl.h#L3016-L3053)，抽象求值参考 JAX 的 [ShapedArray](https://github.com/jax-ml/jax/blob/907b63dcc5171b2d2c88ea857a337794878d137a/jax/_src/core.py#L2434-L2450) 和 [BatchTracer](https://github.com/jax-ml/jax/blob/907b63dcc5171b2d2c88ea857a337794878d137a/jax/_src/interpreters/batching.py#L131-L164)。Arvon 首版只覆盖具体形状的稠密步长张量。以后需要符号维度时为推导层增加维度表达式，执行层继续使用已解析的整数尺寸。
 
 #### 小维度内联与元数据寿命
 
@@ -108,7 +108,7 @@ std.debug.assert(x.steps()[4] == 4 and y.steps()[4] == -4);
 以下例子展示共享存储与逻辑形状的关系。
 
 ```python
-import zigo as z
+import arvon as z
 
 x = z.Tensor([[1, 2, 3], [4, 5, 6]], "float32")
 v = x[:, ::-1]
@@ -148,7 +148,7 @@ pub const Storage = union(enum) {
 
 各后端共用 `Layout`，每次寻址只应用一次 `layout.offset`。切片、转置、`expand` 和可行的 dtype 重解释只生成新布局，继续共享原 Storage。构造设备视图时先检查设备类型、可达字节范围和写权限。Zig 在编译期限制主机解引用方法只能用于 `View(.cpu)`。
 
-**与 Candle 的取舍**　Candle 的 [CpuStorage](https://github.com/huggingface/candle/blob/e3e84bdddd7166561f862054a54a82fa49bde1b8/candle-core/src/cpu_backend/mod.rs#L23-L40) 按元素类型保存向量，[BackendStorage](https://github.com/huggingface/candle/blob/e3e84bdddd7166561f862054a54a82fa49bde1b8/candle-core/src/backend.rs#L6-L33) 还定义了算子接口。zigo 将 dtype 留在 `Layout`，让同一块内存支持 `view(dtype)` 和 BF16 位重解释。Storage 只提供设备查询、受控借用和释放等资源操作。分配和传输由设备实现负责，`add`、`matmul` 等计算统一在第 6.1 节的 Kernel Registry 注册。
+**与 Candle 的取舍**　Candle 的 [CpuStorage](https://github.com/huggingface/candle/blob/e3e84bdddd7166561f862054a54a82fa49bde1b8/candle-core/src/cpu_backend/mod.rs#L23-L40) 按元素类型保存向量，[BackendStorage](https://github.com/huggingface/candle/blob/e3e84bdddd7166561f862054a54a82fa49bde1b8/candle-core/src/backend.rs#L6-L33) 还定义了算子接口。Arvon 将 dtype 留在 `Layout`，让同一块内存支持 `view(dtype)` 和 BF16 位重解释。Storage 只提供设备查询、受控借用和释放等资源操作。分配和传输由设备实现负责，`add`、`matmul` 等计算统一在第 6.1 节的 Kernel Registry 注册。
 
 **生命周期**　视图持有根对象，根对象负责释放底层资源。[Python 资源适配器](../src/storage.zig) 管理 Buffer 和 DLPack 生产方的释放回调。只有主机视图可以导出 Python buffer。[DLPack](../src/dlpack.zig) 支持 CPU 和 CUDA，CUDA 交接时同步设备，拒绝不合法的流标识。Metal 暂未接入 DLPack。
 
@@ -242,7 +242,7 @@ flowchart TD
 
 ## 5. 函数变换与重新分发
 
-[Python 变换栈](../python/zigo/tracing.py) 使用 `ContextVar` 管理每个显式变换的 level。最内层 tracer 应用规则后把新调用交给父层。只剩普通张量时，将位置、精度和梯度句柄传入 Zig。线程池接收已选定的内核和不可变执行参数，工作线程不读取 Python 上下文。
+[Python 变换栈](../python/arvon/tracing.py) 使用 `ContextVar` 管理每个显式变换的 level。最内层 tracer 应用规则后把新调用交给父层。只剩普通张量时，将位置、精度和梯度句柄传入 Zig。线程池接收已选定的内核和不可变执行参数，工作线程不读取 Python 上下文。
 
 | 上下文信息 | 表示方式 | 用途 |
 |---|---|---|
@@ -303,7 +303,7 @@ flowchart TD
 - Batch 将映射轴与矩阵内部批次轴分开处理。对于形状为 `[B,K]` 的两个按行映射的输入，每个样本是向量，目标输出为 `[B]`。
 - Jet 采用普通幂级数系数时，`C[k] = sum(A[i] @ B[k-i], i=0..k)`，其中第零项是原值。
 
-原生图用 Zig 规则计算数值结果。嵌套求导和 `@zigo.traceable` 函数走可组合规则，向父层分发基础原语。`add/mul/sum/matmul` 等规则支持组合。尚未覆盖的嵌套规则会明确报错，例如在嵌套求导中使用 `exp`。具体验收用例见 [test_transform_composition.py](../tests/test_transform_composition.py)。
+原生图用 Zig 规则计算数值结果。嵌套求导和 `@arvon.traceable` 函数走可组合规则，向父层分发基础原语。`add/mul/sum/matmul` 等规则支持组合。尚未覆盖的嵌套规则会明确报错，例如在嵌套求导中使用 `exp`。具体验收用例见 [test_transform_composition.py](../tests/test_transform_composition.py)。
 
 ## 6. 后端实现与 Kernel Registry
 
@@ -450,7 +450,7 @@ fn Bucket(comptime op: Operator, comptime backend: Backend) type {
 
 ### 6.4 自定义算子注册接口
 
-运行时接口位于 [custom.py](../python/zigo/custom.py)。内置原语保持静态 ID 与编译期数字槽。每个解释器独立创建动态注册表，普通内置调用不查询该表。
+运行时接口位于 [custom.py](../python/arvon/custom.py)。内置原语保持静态 ID 与编译期数字槽。每个解释器独立创建动态注册表，普通内置调用不查询该表。
 
 | Python 接口 | 约定 |
 |---|---|
@@ -459,22 +459,22 @@ fn Bucket(comptime op: Operator, comptime backend: Backend) type {
 | `register_rule(op, transform, fn)` | `jvp(xs, ds)` 返回值和切向量，`transpose(g, *xs)` 返回各输入余切，`batch(xs, axes)` 返回结果和映射轴，`jet(xs, rows)` 处理归一化的 Taylor 系数。规则接收算子关键字属性 |
 | `unregister(op)` | 移除名称，已有句柄失效。正在执行的调用和已构建的拉回函数继续保有引用，再次注册同名原语会获得新的 ID |
 
-自定义原语使用函数式变换，组合函数加 `@zigo.traceable`。线性原语声明 `CustomSchema(arity, linear=True)` 后可用 `trans`。未声明的变换会报错。注册、冲突、卸载和回调中的注销见 [test_registry.py](../tests/test_registry.py)。
+自定义原语使用函数式变换，组合函数加 `@arvon.traceable`。线性原语声明 `CustomSchema(arity, linear=True)` 后可用 `trans`。未声明的变换会报错。注册、冲突、卸载和回调中的注销见 [test_registry.py](../tests/test_registry.py)。
 
 ### 6.5 缓存与可观测性
 
 - 静态表缓存算子与候选范围。硬件探测缓存可用能力。实测调优只缓存候选标识和分块参数。
 - 推导结果如需缓存，键包含原语、输入 aval（含弱类型标记）、属性及有效精度策略。内核选择另外考虑后端、设备、布局类别、转置或广播、线程上限及硬件能力。命中后重新校验实际步长、对齐、别名和资源限制。
 - 禁止把 Python 对象、输入地址、借用的 `View(backend)` 或上次打包的数据保存在跨调用计划里。可复用工作区容量，每次重新填充数据。
-- 保留 `ZIGO_GEMM_AUTOTUNE=0`。调优只比较语义等价的有效实现，每次调用执行一次，避免重放有副作用的算子。
-- `zigo.explain("matmul", a, b, out=a)` 输出后端、有效 dtype、累加类型、输出形状、候选拒绝原因、所选内核、临时输出标志、回退标志和共享工作区需求。它不启动内核或运行调优器。
+- 保留 `ARVON_GEMM_AUTOTUNE=0`。调优只比较语义等价的有效实现，每次调用执行一次，避免重放有副作用的算子。
+- `arvon.explain("matmul", a, b, out=a)` 输出后端、有效 dtype、累加类型、输出形状、候选拒绝原因、所选内核、临时输出标志、回退标志和共享工作区需求。它不启动内核或运行调优器。
 
 ## 7. 完整示例
 
 以下示例覆盖抽象求值、原生调用、JVP 和重叠写回。
 
 ```python
-import zigo as z
+import arvon as z
 
 a = z.Tensor([[1., 2.], [3., 4.]], "float32")
 b = z.Tensor([[2., 0.], [1., 3.]], "float32")
@@ -502,7 +502,7 @@ assert a.tolist() == [[4., 6.], [10., 12.]]
 
 ## 8. 目录与依赖方向
 
-以下为 Zig 源码布局。Python 显式变换和动态回调位于 `python/zigo/`。
+以下为 Zig 源码布局。Python 显式变换和动态回调位于 `python/arvon/`。
 
 ```text
 src/
@@ -536,7 +536,7 @@ src/
   bindings/             构造、索引、写入、属性、设备、求导、分发与槽位生成
   root.zig              公共接口导出与测试入口
   python.zig            通用 CPython API 封装
-python/zigo/             公开函数、高阶函数入口及上下文适配
+python/arvon/             公开函数、高阶函数入口及上下文适配
 ```
 
 公共类型位于依赖底层。Primitive Registry 独立于所有后端。各后端依赖公共接口和前端声明的 `Operator`，由 Kernel Registry 汇总实现并对照原语目录验证覆盖范围。Dispatcher 使用两张表。原语定义不导入具体内核，内核也不反向导入 Kernel Registry。需要继续分发的规则接收显式的父上下文或调用接口。

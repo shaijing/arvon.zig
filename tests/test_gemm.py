@@ -4,8 +4,8 @@ import os
 import unittest
 from unittest.mock import patch
 
-import zigo
-from zigo import Tensor
+import arvon
+from arvon import Tensor
 
 
 class GemmTests(unittest.TestCase):
@@ -34,7 +34,7 @@ class GemmTests(unittest.TestCase):
                         for i in range(m)
                     ]
                     out = Tensor([float("nan")] * (m * n), dtype).reshape(m, n)
-                    self.assertIs(zigo.matmul(left, right, out=out), out)
+                    self.assertIs(arvon.matmul(left, right, out=out), out)
                     self.assertEqual(out.tolist(), expected)
 
     def test_unaligned_buffers_and_aliases(self):
@@ -51,9 +51,9 @@ class GemmTests(unittest.TestCase):
                 [[int(i == j) for j in range(n)] for i in range(n)], dtype
             )
             matrix.copy_(Tensor(values, dtype))
-            self.assertIs(zigo.matmul(matrix, identity[::-1], out=matrix), matrix)
+            self.assertIs(arvon.matmul(matrix, identity[::-1], out=matrix), matrix)
             self.assertEqual(matrix.tolist(), [row[::-1] for row in values])
-            zigo.matmul(identity, identity, out=matrix)
+            arvon.matmul(identity, identity, out=matrix)
             self.assertEqual(matrix.tolist(), identity.tolist())
             self.assertEqual((raw[0], raw[-1]), (31, 32))
 
@@ -71,7 +71,7 @@ class GemmTests(unittest.TestCase):
             expected = x.astype("float64") @ y.astype("float64")
             result = np.empty((2, 3, 37, 11), dtype=dtype).swapaxes(-1, -2)
             out = Tensor.from_buffer(result)
-            zigo.matmul(Tensor.from_buffer(x), Tensor.from_buffer(y), out=out)
+            arvon.matmul(Tensor.from_buffer(x), Tensor.from_buffer(y), out=out)
             tol = 4e-5 if dtype == "float32" else 1e-12
             np.testing.assert_allclose(result, expected, rtol=tol, atol=tol)
 
@@ -90,7 +90,7 @@ class GemmTests(unittest.TestCase):
             for x, y in ((a, b), (a[::-1, ::-1], b[::-1, ::-1])):
                 expected = (x.astype("float32") @ y.astype("float32")).astype(dtype)
                 out = Tensor([0], dtype).expand(269, 7).copy().T
-                self.assertIs(zigo.matmul(x, y, out=out), out)
+                self.assertIs(arvon.matmul(x, y, out=out), out)
                 self.assertEqual(out.tolist(), expected.tolist())
 
     def test_thread_partitions(self):
@@ -111,9 +111,9 @@ class GemmTests(unittest.TestCase):
                 )
                 a = (a.copy() / 512).astype(dtype)
                 b = (b.copy() / 512).astype(dtype)
-                with patch.dict(os.environ, ZIGO_NUM_THREADS="1"):
+                with patch.dict(os.environ, ARVON_NUM_THREADS="1"):
                     expected = a @ b
-                with patch.dict(os.environ, ZIGO_NUM_THREADS="4"):
+                with patch.dict(os.environ, ARVON_NUM_THREADS="4"):
                     actual = a @ b
                 self.assertEqual(actual.tolist(), expected.tolist())
 
@@ -129,13 +129,13 @@ class GemmTests(unittest.TestCase):
             )
             for b in (right[0].T[::-1], right.transpose(-1, -2)):
                 with self.subTest(dtype=dtype, shape=b.shape):
-                    with patch.dict(os.environ, ZIGO_NUM_THREADS="1"):
+                    with patch.dict(os.environ, ARVON_NUM_THREADS="1"):
                         reference = a @ b
-                    with patch.dict(os.environ, ZIGO_NUM_THREADS="4"):
+                    with patch.dict(os.environ, ARVON_NUM_THREADS="4"):
                         out = a @ b
                         self.assertEqual(out.tolist(), reference.tolist())
                         b.fill_(0)
-                        self.assertIs(zigo.matmul(a, b, out=out), out)
+                        self.assertIs(arvon.matmul(a, b, out=out), out)
                         self.assertEqual(out.abs().max(), 0)
 
     def test_transposed_panels_with_unaligned_inputs(self):
@@ -190,8 +190,8 @@ class GemmTests(unittest.TestCase):
                     with patch.dict(
                         os.environ,
                         {
-                            "ZIGO_NUM_THREADS": str(threads),
-                            "ZIGO_GEMM_AUTOTUNE": tune,
+                            "ARVON_NUM_THREADS": str(threads),
+                            "ARVON_GEMM_AUTOTUNE": tune,
                         },
                     ):
                         # Reuse the same pointers while changing the data on
@@ -200,5 +200,5 @@ class GemmTests(unittest.TestCase):
                             b *= -1
                             expected *= -1
                             result.fill(np.nan)
-                            zigo.matmul(left, right, out=out)
+                            arvon.matmul(left, right, out=out)
                             np.testing.assert_array_equal(result, expected)

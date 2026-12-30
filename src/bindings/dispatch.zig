@@ -5,7 +5,7 @@ const pyz = @import("../python.zig");
 const nd = @import("../dimensions.zig");
 const scalar = @import("../scalar.zig");
 const Buffer = @import("../buffer.zig").Buffer;
-const core = @import("zigo");
+const core = @import("arvon");
 const D = core.dispatch;
 const Operator = D.Operator;
 const View = core.CpuView;
@@ -88,7 +88,7 @@ pub fn scalarView(bytes: *[16]u8, layout: *const core.Layout, arg: Obj) ?View {
 
 fn abstractInput(arg: Obj, axes: *core.Shape.Axes) ?D.AbstractValue {
     var data: Obj = null;
-    if (py.PyObject_GetOptionalAttrString(arg, "__zigo_aval__", &data) <= 0) return null;
+    if (py.PyObject_GetOptionalAttrString(arg, "__arvon_aval__", &data) <= 0) return null;
     defer pyz.decref(data);
     return parseAbstract(data, axes);
 }
@@ -104,10 +104,10 @@ fn parseAbstract(data: Obj, sizes: *core.Shape.Axes) ?D.AbstractValue {
     var dtype: Obj = null;
     var weak: c_int = 0;
     if (data.*.ob_type != &py.PyTuple_Type) {
-        _ = pyz.fail(py.PyExc_TypeError, "expected __zigo_aval__ tuple");
+        _ = pyz.fail(py.PyExc_TypeError, "expected __arvon_aval__ tuple");
         return null;
     }
-    if (py.PyArg_ParseTuple(data, "OOp:__zigo_aval__", &dims, &dtype, &weak) == 0) return null;
+    if (py.PyArg_ParseTuple(data, "OOp:__arvon_aval__", &dims, &dtype, &weak) == 0) return null;
     if (dims.*.ob_type != &py.PyTuple_Type or (weak != 0 and py.PyTuple_Size(dims) != 0)) {
         _ = pyz.fail(py.PyExc_TypeError, "expected a shape tuple and a scalar shape for weak types");
         return null;
@@ -179,7 +179,7 @@ pub fn Api(comptime T: type) type {
                 if (options.backend == .meta) break;
                 if (foreign == null or foreign.*.ob_type == &py.PyLong_Type or foreign.*.ob_type == &py.PyFloat_Type) continue;
                 var hook: Obj = null;
-                const found = py.PyObject_GetOptionalAttrString(foreign, "__zigo_dispatch__", &hook);
+                const found = py.PyObject_GetOptionalAttrString(foreign, "__arvon_dispatch__", &hook);
                 if (found < 0) return null;
                 if (found == 1) {
                     defer pyz.decref(hook);
@@ -292,7 +292,7 @@ pub fn Api(comptime T: type) type {
             var cls: Obj = null;
             defer if (cls != null) pyz.decref(cls);
             const typ = if (owner != null) owner.*.ob_type else if (out != null) out.*.ob_type else blk: {
-                const mod = py.PyImport_AddModule("zigo._native");
+                const mod = py.PyImport_AddModule("arvon._native");
                 if (mod == null) return null;
                 cls = py.PyObject_GetAttrString(mod, "Tensor");
                 if (cls == null) return null;
@@ -424,7 +424,7 @@ pub fn Api(comptime T: type) type {
 }
 
 fn autocastDtype() ?core.DType {
-    const module = py.PyImport_AddModule("zigo");
+    const module = py.PyImport_AddModule("arvon");
     if (module == null) return null;
     var ctx: Obj = null;
     if (py.PyObject_GetOptionalAttrString(module, "_autocast_dtype", &ctx) <= 0) return null;

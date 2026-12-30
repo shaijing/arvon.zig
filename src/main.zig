@@ -7,7 +7,7 @@ const cuda = @import("bindings/cuda.zig");
 const custom = @import("bindings/custom.zig");
 const memory = @import("bindings/memory.zig");
 const transforms = @import("bindings/transforms.zig");
-const core = @import("zigo");
+const core = @import("arvon");
 const ops = tensor.Ops.methods(true);
 const methods = ops[0..ops.len].* ++ [_]py.PyMethodDef{
     pyz.unaryMethod("_normalize_aval", binding.normalizeAbstract, "Validate a logical shape and normalize dtype."),
@@ -24,7 +24,7 @@ const methods = ops[0..ops.len].* ++ [_]py.PyMethodDef{
     pyz.noArgs("reset_peak_memory_stats", memory.resetPeak, "Reset both CPU storage peaks to their current values."),
     pyz.noArgs("empty_cache", memory.emptyCache, "Return unused Tensor storage and idle GEMM scratch buffers to the allocator."),
 };
-const native = pyz.Module("zigo._native", &methods);
+const native = pyz.Module("arvon._native", &methods);
 
 // Py_AtExit has a process-wide slot limit. Multiple interpreter imports
 // share the native pool and require only one callback per runtime.

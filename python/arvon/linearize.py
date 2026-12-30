@@ -22,7 +22,7 @@ def enabled(fun):
     return (
         current_transform() is not None
         or hasattr(fun, "get_rule")
-        or getattr(fun, "__zigo_traceable__", False)
+        or getattr(fun, "__arvon_traceable__", False)
     )
 
 

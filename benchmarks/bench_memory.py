@@ -17,21 +17,21 @@ def measure(directory, sizes, batch, repeat):
     # Each variant runs under an isolated interpreter. Never load two copies
     # of the extension (or their allocator state) into the same process.
     sys.path.insert(0, directory)
-    import zigo
+    import arvon
 
     results = []
     for size in sizes:
-        zigo.empty_cache()
-        source = zigo.Tensor.from_buffer(bytearray(size), dtype="uint8")
+        arvon.empty_cache()
+        source = arvon.Tensor.from_buffer(bytearray(size), dtype="uint8")
         timer = Timer(
             "[copy() for _ in items]",
             globals={"copy": source.copy, "items": range(batch)},
         )
         rounds = max(1, min(100_000 // batch, (64 << 20) // (size * batch)))
         timer.timeit(5)
-        before = zigo.memory_stats()
+        before = arvon.memory_stats()
         samples = timer.repeat(repeat, rounds)
-        after = zigo.memory_stats()
+        after = arvon.memory_stats()
         count = batch * rounds * repeat
         hits = after["cache_hits"] - before["cache_hits"]
         misses = after["cache_misses"] - before["cache_misses"]
@@ -46,9 +46,9 @@ def measure(directory, sizes, batch, repeat):
 
 def run_variant(mimalloc, cache, args):
     with TemporaryDirectory() as directory:
-        package = Path(directory) / "zigo"
+        package = Path(directory) / "arvon"
         package.mkdir()
-        for source in (ROOT / "python/zigo").glob("*.py"):
+        for source in (ROOT / "python/arvon").glob("*.py"):
             shutil.copy(source, package)
         subprocess.run(
             [

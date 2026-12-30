@@ -3,8 +3,8 @@
 import math
 import unittest
 
-import zigo as z
-from zigo import Tensor as T
+import arvon as z
+from arvon import Tensor as T
 
 
 class TransformTests(unittest.TestCase):

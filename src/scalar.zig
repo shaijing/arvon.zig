@@ -1,7 +1,7 @@
 //! Conversion at the Python boundary. No NumPy headers or imports required.
 const py = @import("py");
 const pyz = @import("python.zig");
-const core = @import("zigo");
+const core = @import("arvon");
 const DType = core.DType;
 const Object = pyz.Object;
 

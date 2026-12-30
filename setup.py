@@ -28,8 +28,8 @@ class ZigBuildExt(build_ext):
                 *target_args,
                 f"-Dpython={sys.executable}",
                 "-Doptimize=ReleaseFast",
-                f"-Dmimalloc={os.getenv('ZIGO_MIMALLOC', 'true')}",
-                f"-Dstorage-cache={os.getenv('ZIGO_STORAGE_CACHE', 'true')}",
+                f"-Dmimalloc={os.getenv('ARVON_MIMALLOC', 'true')}",
+                f"-Dstorage-cache={os.getenv('ARVON_STORAGE_CACHE', 'true')}",
             ],
             check=True,
         )
@@ -37,6 +37,6 @@ class ZigBuildExt(build_ext):
 
 setup(
     options={"bdist_wheel": wheel_options},
-    ext_modules=[Extension("zigo._native", sources=[])],
+    ext_modules=[Extension("arvon._native", sources=[])],
     cmdclass={"build_ext": ZigBuildExt},
 )

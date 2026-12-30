@@ -1,7 +1,7 @@
 //! Basic indexing and axis operations on physical and logical layouts.
 const py = @import("py");
 const pyz = @import("../python.zig");
-const core = @import("zigo");
+const core = @import("arvon");
 const DType = core.DType;
 const nd = @import("../dimensions.zig");
 const binding = @import("dispatch.zig");

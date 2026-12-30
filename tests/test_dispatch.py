@@ -5,8 +5,8 @@ import operator
 import unittest
 from array import array
 
-import zigo
-from zigo import Tensor
+import arvon
+from arvon import Tensor
 
 
 class DispatchTests(unittest.TestCase):
@@ -24,13 +24,13 @@ class DispatchTests(unittest.TestCase):
             with self.subTest(op=name):
                 expected = [op(x, y) for x, y in zip(a, b)]
                 self.assertEqual(op(a, b).tolist(), expected)
-                self.assertEqual(getattr(zigo, name)(a, b).tolist(), expected)
+                self.assertEqual(getattr(arvon, name)(a, b).tolist(), expected)
                 result = getattr(a, name)(b)
                 self.assertEqual(result.tolist(), expected)
                 self.assertEqual(result.dtype, "float32")
                 buf = Tensor([0] * 6, "float32")
                 out = buf[::-2]
-                self.assertIs(getattr(zigo, name)(a, b, out=out), out)
+                self.assertIs(getattr(arvon, name)(a, b, out=out), out)
                 self.assertEqual(
                     buf.tolist(), [0, expected[2], 0, expected[1], 0, expected[0]]
                 )
@@ -40,7 +40,7 @@ class DispatchTests(unittest.TestCase):
                 alias = a.copy()
                 self.assertIs(getattr(alias, inplace)(b), alias)
                 self.assertEqual(alias.tolist(), expected)
-        self.assertEqual(zigo.sub(5, a).tolist(), [-2, 14, -6])
+        self.assertEqual(arvon.sub(5, a).tolist(), [-2, 14, -6])
         self.assertEqual(a.tolist(), [7, -9, 11])
 
     def test_unary_entry_points(self):
@@ -57,7 +57,7 @@ class DispatchTests(unittest.TestCase):
             with self.subTest(op=name):
                 src = -x if name == "abs" else x
                 out = Tensor([0.0] * 4).reshape(2, 2).T
-                self.assertIs(getattr(zigo, name)(src, out=out), out)
+                self.assertIs(getattr(arvon, name)(src, out=out), out)
                 self.assertEqual(getattr(src, name)().tolist(), out.tolist())
                 for value, original in zip(out.flatten(), src.flatten()):
                     self.assertAlmostEqual(value, op(original), places=12)
@@ -65,17 +65,17 @@ class DispatchTests(unittest.TestCase):
     def test_output_aliases(self):
         a = Tensor(range(6))
         dst = a[1:]
-        self.assertIs(zigo.add(a[:-1], 10, out=dst), dst)
+        self.assertIs(arvon.add(a[:-1], 10, out=dst), dst)
         self.assertEqual(a.tolist(), [0, 10, 11, 12, 13, 14])
         x = Tensor([[1, 2], [3, 4]])
-        self.assertIs(zigo.add(x, x[:, :1], out=x), x)
+        self.assertIs(arvon.add(x, x[:, :1], out=x), x)
         self.assertEqual(x.tolist(), [[2, 3], [6, 7]])
-        self.assertIs(zigo.neg(x.T, out=x), x)
+        self.assertIs(arvon.neg(x.T, out=x), x)
         self.assertEqual(x.tolist(), [[-2, -6], [-3, -7]])
-        self.assertIs(zigo.matmul(x, x, out=x), x)
+        self.assertIs(arvon.matmul(x, x, out=x), x)
         self.assertEqual(x.tolist(), [[22, 54], [27, 67]])
         row = x[0]
-        self.assertIs(zigo.sum(x, dim=0, out=row), row)
+        self.assertIs(arvon.sum(x, dim=0, out=row), row)
         self.assertEqual(x.tolist(), [[49, 121], [27, 67]])
 
     def test_output_validation(self):
@@ -88,17 +88,17 @@ class DispatchTests(unittest.TestCase):
         ]:
             before = invalid.tolist()
             with self.assertRaises((ValueError, TypeError)):
-                zigo.add(a, 1, out=invalid)
+                arvon.add(a, 1, out=invalid)
             self.assertEqual(invalid.tolist(), before)
         out = Tensor([9, 9, 9])
         with self.assertRaises(ValueError):
-            zigo.add(a, Tensor([1, 2]), out=out)
+            arvon.add(a, Tensor([1, 2]), out=out)
         with self.assertRaises(ZeroDivisionError):
-            zigo.floor_divide(a, Tensor([2, 1, 0]), out=out)
+            arvon.floor_divide(a, Tensor([2, 1, 0]), out=out)
         self.assertEqual(out.tolist(), [9, 9, 9])
         data = Tensor([1, 2, 127], "int8")
         with self.assertRaises(OverflowError):
-            zigo.add(data, 1, out=data)
+            arvon.add(data, 1, out=data)
         self.assertEqual(data.tolist(), [1, 2, 127])
 
     def test_reduction_and_matmul(self):
@@ -111,7 +111,7 @@ class DispatchTests(unittest.TestCase):
             ("mean", [2.0, 5.0]),
         ]:
             with self.subTest(op=name):
-                fn = getattr(zigo, name)
+                fn = getattr(arvon, name)
                 out = Tensor(expected).zero_().reshape(2, 1)
                 self.assertIs(fn(a, dim=-1, keepdim=True, out=out), out)
                 self.assertEqual(out.tolist(), [[value] for value in expected])
@@ -121,7 +121,7 @@ class DispatchTests(unittest.TestCase):
                 self.assertEqual(out.flatten().tolist(), expected)
         b = Tensor([[1, 2, 3], [4, 5, 6]]).T
         out = Tensor([[0, 0], [0, 0]]).T
-        self.assertIs(zigo.matmul(a, b, out=out), out)
+        self.assertIs(arvon.matmul(a, b, out=out), out)
         self.assertEqual(out.tolist(), [[10, 28], [28, 73]])
         out.zero_()
         self.assertIs(a.matmul(b, out=out), out)
@@ -135,7 +135,7 @@ class DispatchTests(unittest.TestCase):
                     x = Tensor.from_buffer(raw, dtype, offset=1, count=n)
                     x.copy_(range(n))
                     y = Tensor(range(n, 0, -1), dtype)
-                    self.assertIs(zigo.add(x, y, out=x), x)
+                    self.assertIs(arvon.add(x, y, out=x), x)
                     self.assertEqual(x.tolist(), [n] * n)
                     self.assertEqual((raw[0], raw[-1]), (255, 255))
 
@@ -144,7 +144,7 @@ class DispatchTests(unittest.TestCase):
         a = Tensor.from_buffer(array("f", [1.5]) * n)
         b = Tensor.from_buffer(array("f", [2.0]) * n)
         b[-1] = -4
-        self.assertIs(zigo.mul(a, b, out=a), a)
+        self.assertIs(arvon.mul(a, b, out=a), a)
         self.assertEqual((a[0], a[n // 2], a[-1]), (3, 3, -6))
         self.assertEqual(a.sum(), (n - 1) * 3 - 6)
         self.assertEqual(b.sum(), (n - 1) * 2 - 4)
@@ -163,9 +163,9 @@ class DispatchTests(unittest.TestCase):
         a, b = Tensor.from_buffer(x), Tensor.from_buffer(y)
         result = np.empty_like(x, dtype=np.float64)
         out = Tensor.from_buffer(result)
-        self.assertIs(zigo.div(a, b, out=out), out)
+        self.assertIs(arvon.div(a, b, out=out), out)
         np.testing.assert_allclose(result, x / y)
-        np.testing.assert_allclose(zigo.mean(out, dim=(0, 2)), result.mean(axis=(0, 2)))
+        np.testing.assert_allclose(arvon.mean(out, dim=(0, 2)), result.mean(axis=(0, 2)))
 
     def test_torch_bfloat16(self):
         try:
@@ -176,7 +176,7 @@ class DispatchTests(unittest.TestCase):
         y = torch.arange(4, dtype=torch.bfloat16)
         a, b = Tensor.from_dlpack(x), Tensor.from_dlpack(y)
         out = a.copy()
-        self.assertIs(zigo.add(a, b, out=out), out)
+        self.assertIs(arvon.add(a, b, out=out), out)
         self.assertEqual(out.dtype, "bfloat16")
         self.assertEqual(out.tolist(), torch.add(x, y).tolist())
 

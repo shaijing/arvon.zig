@@ -4,7 +4,7 @@ import gc
 import sys
 import unittest
 
-import zigo as z
+import arvon as z
 
 
 class DeviceTests(unittest.TestCase):

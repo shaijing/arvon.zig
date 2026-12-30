@@ -1,7 +1,7 @@
 //! Tensor constructors, conversions and zero-copy import/export entry points.
 const py = @import("py");
 const pyz = @import("../python.zig");
-const core = @import("zigo");
+const core = @import("arvon");
 const DType = core.DType;
 const dlpack = @import("../dlpack.zig");
 const Buffer = @import("../buffer.zig").Buffer;

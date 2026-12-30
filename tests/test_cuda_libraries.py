@@ -10,7 +10,7 @@ import textwrap
 import unittest
 from pathlib import Path
 
-import zigo
+import arvon
 
 
 def isolated(script, *args, env=None):
@@ -50,14 +50,14 @@ class CudaLibraryTests(unittest.TestCase):
             unrelated = Path(root, "nvidia/cu13/lib")
             unrelated.mkdir(parents=True)
             (unrelated / "libcupti.so.13").symlink_to("missing")
-            (site / "zigo").symlink_to(Path(zigo.__file__).parent)
+            (site / "arvon").symlink_to(Path(arvon.__file__).parent)
             result = isolated(
                 """
                 import json, sys
                 # Isolate the fixture from any wheels in the actual interpreter.
                 sys.path[:] = [*sys.argv[1:], *(p for p in sys.path if not
                     p.rstrip("/").endswith(("/site-packages", "/dist-packages")))]
-                import zigo as z
+                import arvon as z
                 assert (z.Tensor([1]) + 1).tolist() == [2]
                 info = z.cuda_libraries("curand", "nccl", "cutensor", "cupti")
                 try:
@@ -84,7 +84,7 @@ class CudaLibraryTests(unittest.TestCase):
             script = """
                 import json, sys
                 sys.path.insert(0, sys.argv[1])
-                import zigo as z
+                import arvon as z
                 z.cuda_libraries("driver")
                 if sys.argv[2] == "system":
                     z.configure_cuda_libraries(policy="system")
@@ -98,23 +98,23 @@ class CudaLibraryTests(unittest.TestCase):
         self.assertNotIn(str(lib), explicit["error"] or "")
 
     def test_selective_diagnostics(self):
-        info = zigo.cuda_libraries("nvrtc", "curand", "nvrtc")
+        info = arvon.cuda_libraries("nvrtc", "curand", "nvrtc")
         self.assertEqual(set(info), {"nvrtc", "curand"})
         for entry in info.values():
             self.assertEqual(entry["bindings"], entry["error"] is None)
             self.assertEqual(entry["available"], entry["source"] is not None)
-        self.assertEqual(info, zigo.cuda_libraries("curand", "nvrtc"))
+        self.assertEqual(info, arvon.cuda_libraries("curand", "nvrtc"))
         with self.assertRaises(ValueError):
-            zigo.cuda_libraries("nonexistent")
+            arvon.cuda_libraries("nonexistent")
         with self.assertRaises(TypeError):
-            zigo.cuda_libraries(1)
+            arvon.cuda_libraries(1)
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux dynamic loading")
     def test_driver_and_bad_arguments_leave_policy_open(self):
         with tempfile.TemporaryDirectory() as root:
             info = isolated(
                 """
-                import sys, json, zigo as z
+                import sys, json, arvon as z
                 for options in (dict(policy="bad"), dict(directories=["relative"]),
                                 dict(policy="wheel_only"), dict(nvidia_root="bad")):
                     try:
@@ -154,7 +154,7 @@ class CudaLibraryTests(unittest.TestCase):
             Path(root, "libcufft.so.12").symlink_to(_ctypes.__file__)
             result = isolated(
                 """
-                import json, sys, zigo as z
+                import json, sys, arvon as z
                 z.configure_cuda_libraries(policy="wheel_only", directories=[sys.argv[1]])
                 first = z.cuda_libraries("curand", "nccl", "cufft")
                 assert first == z.cuda_libraries("curand", "nccl", "cufft")
@@ -181,7 +181,7 @@ class CudaLibraryTests(unittest.TestCase):
             Path(wheel, "libnvJitLink.so.13").symlink_to("missing")
             entry = isolated(
                 """
-                import ctypes, json, sys, zigo as z
+                import ctypes, json, sys, arvon as z
                 resident = ctypes.CDLL("libcurand.so.10")
                 z.configure_cuda_libraries(policy="wheel_only", directories=[sys.argv[1]])
                 print(json.dumps(z.cuda_libraries("curand")["curand"]))
@@ -197,7 +197,7 @@ class CudaLibraryTests(unittest.TestCase):
             self.assertIn("already loaded", entry["error"])
             info = isolated(
                 """
-                import json, sys, zigo as z
+                import json, sys, arvon as z
                 z.configure_cuda_libraries(directories=sys.argv[1:])
                 print(json.dumps(z.cuda_libraries("curand", "cufft")))
                 """,
@@ -214,7 +214,7 @@ class CudaLibraryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             data = isolated(
                 """
-                import sys, json, zigo as z
+                import sys, json, arvon as z
                 z.configure_cuda_libraries(directories=[sys.argv[1]])
                 print(json.dumps(z.cuda_libraries("cufft", "curand")))
                 """,

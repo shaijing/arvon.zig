@@ -12,7 +12,7 @@ class Frame:
     level: int
 
 
-_stack = ContextVar("zigo_trace_stack", default=())
+_stack = ContextVar("arvon_trace_stack", default=())
 
 
 @contextmanager
@@ -38,7 +38,7 @@ def traceable(fun):
     def traced(*args, **kwargs):
         return fun(*args, **kwargs)
 
-    traced.__zigo_traceable__ = True
+    traced.__arvon_traceable__ = True
     return traced
 
 
@@ -113,11 +113,11 @@ class Tracer:
         return self.data.dtype
 
     @property
-    def __zigo_aval__(self):
+    def __arvon_aval__(self):
         """Logical type at this level, excluding hidden batch axes."""
         return (self.shape, self.dtype, False)
 
-    def __zigo_dispatch__(self, name, a, b, dim, keep):
+    def __arvon_dispatch__(self, name, a, b, dim, keep):
         from .transforms import primitives
 
         op = primitives[name]

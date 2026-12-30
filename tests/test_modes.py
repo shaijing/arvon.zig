@@ -3,15 +3,15 @@
 import unittest
 from array import array
 
-import zigo
-from zigo import Tensor
+import arvon
+from arvon import Tensor
 
 
 class DispatchModeTests(unittest.TestCase):
     def test_meta_only_infers(self):
         x = Tensor([[1], [2]], "float32")
         y = Tensor([1, 2, 3], "float32")
-        self.assertEqual(zigo.add(x, y, backend="meta"),
+        self.assertEqual(arvon.add(x, y, backend="meta"),
                          {"shape": (2, 3), "dtype": "float32"})
         self.assertEqual(x.div(0, backend="meta")["shape"], x.shape)
         self.assertEqual(x.sum(backend="meta")["shape"], ())
@@ -26,44 +26,44 @@ class DispatchModeTests(unittest.TestCase):
 
     def test_autocast_context(self):
         x = Tensor([[1, 2]], "float32")
-        with zigo.autocast("bf16"):
+        with arvon.autocast("bf16"):
             self.assertEqual((x @ x.T).dtype, "bfloat16")
             self.assertEqual(x.matmul(x.T, backend="meta")["dtype"], "bfloat16")
             out = Tensor([[0]], "bfloat16")
-            self.assertIs(zigo.matmul(x, x.T, out=out), out)
+            self.assertIs(arvon.matmul(x, x.T, out=out), out)
             self.assertEqual(out.tolist(), [[5]])
-            with zigo.autocast(None):
+            with arvon.autocast(None):
                 self.assertEqual((x @ x.T).dtype, "float32")
-            with self.assertRaises(ZeroDivisionError), zigo.autocast("float16"):
+            with self.assertRaises(ZeroDivisionError), arvon.autocast("float16"):
                 self.assertEqual((x @ x.T).dtype, "float16")
                 x.div(0)
             self.assertEqual((x @ x.T).dtype, "bfloat16")
             self.assertEqual((x + x).dtype, "float32")
         self.assertEqual((x @ x.T).dtype, "float32")
-        with self.assertRaises(ValueError), zigo.autocast("int32"):
+        with self.assertRaises(ValueError), arvon.autocast("int32"):
             pass
 
     def test_autocast_grad(self):
         x = Tensor([1, 2], "float32", requires_grad=True)
-        with zigo.autocast():
+        with arvon.autocast():
             loss = x @ x
         loss.backward()
         self.assertEqual(x.grad.dtype, "float32")
         self.assertEqual(x.grad.tolist(), [2, 4])
 
-    @unittest.skipUnless(zigo.cuda_available(), "requires cuBLAS")
+    @unittest.skipUnless(arvon.cuda_available(), "requires cuBLAS")
     def test_cuda_autocast(self):
         x = Tensor([1, 2], "float32")
-        with zigo.autocast("float16"):
+        with arvon.autocast("float16"):
             out = x.matmul(x, backend="cuda")
         self.assertEqual(out.dtype, "float16")
         self.assertEqual(out.item(), 5)
 
     def test_buffer_reduction(self):
         x = array("i", [2, 3])
-        out = zigo.sum(x, dim=0)
+        out = arvon.sum(x, dim=0)
         self.assertEqual(out.shape, ())
-        self.assertIs(zigo.sum_squares(x, out=out), out)
+        self.assertIs(arvon.sum_squares(x, out=out), out)
         self.assertEqual(out.item(), 13)
 
     def test_checked_inplace(self):

@@ -4,8 +4,8 @@ import gc
 import unittest
 from array import array
 
-import zigo as z
-from zigo import Tensor
+import arvon as z
+from arvon import Tensor
 
 
 class LayoutTests(unittest.TestCase):

@@ -3,7 +3,7 @@ const std = @import("std");
 const py = @import("py");
 const pyz = @import("python.zig");
 const Buffer = @import("buffer.zig").Buffer;
-const core = @import("zigo");
+const core = @import("arvon");
 const DType = core.DType;
 const binding = @import("bindings/dispatch.zig");
 const Object = pyz.Object;
@@ -261,7 +261,7 @@ pub fn register(module: Object) bool {
         .{},
     };
     var spec = py.PyType_Spec{
-        .name = "zigo.Tensor",
+        .name = "arvon.Tensor",
         .basicsize = @sizeOf(Header),
 
         .flags = py.Py_TPFLAGS_DEFAULT | py.Py_TPFLAGS_IMMUTABLETYPE | py.Py_TPFLAGS_HAVE_GC,

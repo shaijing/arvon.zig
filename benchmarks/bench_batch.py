@@ -6,7 +6,7 @@ from array import array
 from statistics import median
 from timeit import Timer
 
-import zigo
+import arvon
 
 
 def py_sum(values):
@@ -28,11 +28,11 @@ def sum_generator(values):
 
 
 def convert_and_sum(values):
-    return zigo.sum(array("q", values))
+    return arvon.sum(array("q", values))
 
 
 def build_and_sum(values):
-    return zigo.Tensor(values).sum()
+    return arvon.Tensor(values).sum()
 
 
 def compare(label, values, functions, repeat):
@@ -59,7 +59,7 @@ def compare(label, values, functions, repeat):
     for fn, times in samples.items():
         ns = median(times)
         speedup = median(samples[functions[0]]) / ns
-        name = "zigo.sum" if fn is zigo.sum else fn.__qualname__
+        name = "arvon.sum" if fn is arvon.sum else fn.__qualname__
         print(f"{name:<18} {ns:12.1f} {ns / len(values):10.2f} {speedup:9.2f}x")
 
 
@@ -76,11 +76,11 @@ def main():
     for size in args.sizes:
         data = [i % 2001 - 1000 for i in range(size)]
         values = array("q", data)
-        compare("sum(array)", values, [sum, py_sum, zigo.sum], args.repeat)
-        compare("squares(array)", values, [py_squares, sum_generator, zigo.sum_squares], args.repeat)
+        compare("sum(array)", values, [sum, py_sum, arvon.sum], args.repeat)
+        compare("squares(array)", values, [py_squares, sum_generator, arvon.sum_squares], args.repeat)
         compare("sum(list) including conversion", data, [sum, convert_and_sum, build_and_sum], args.repeat)
-        native = zigo.Tensor(data)
-        compare("sum(prebuilt Tensor)", native, [zigo.sum, zigo.Tensor.sum], args.repeat)
+        native = arvon.Tensor(data)
+        compare("sum(prebuilt Tensor)", native, [arvon.sum, arvon.Tensor.sum], args.repeat)
 
 
 if __name__ == "__main__":

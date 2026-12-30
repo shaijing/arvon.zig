@@ -4,9 +4,9 @@ import gc
 import unittest
 from array import array
 
-import zigo as z
-from zigo import AbstractValue as A
-from zigo import Tensor as T
+import arvon as z
+from arvon import AbstractValue as A
+from arvon import Tensor as T
 
 
 class FrontendTests(unittest.TestCase):

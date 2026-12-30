@@ -1,7 +1,7 @@
 //! Tensor metadata, complex components and Python representations.
 const py = @import("py");
 const pyz = @import("../python.zig");
-const core = @import("zigo");
+const core = @import("arvon");
 const nd = @import("../dimensions.zig");
 const binding = @import("dispatch.zig");
 const Object = pyz.Object;
@@ -51,14 +51,14 @@ pub fn Api(comptime T: type) type {
                 const device = T.Devices.get(obj, null);
                 if (device == null) return null;
                 defer pyz.decref(device);
-                return py.PyUnicode_FromFormat("zigo.Tensor(<%zu %s values>, device=%R)", size, dtype.name().ptr, device);
+                return py.PyUnicode_FromFormat("arvon.Tensor(<%zu %s values>, device=%R)", size, dtype.name().ptr, device);
             }
-            if (size > 16 or (size == 0 and T.header(obj).layout.shape.rank > 1)) return py.PyUnicode_FromFormat("zigo.Tensor(<%zu %s values>)", size, dtype.name().ptr);
+            if (size > 16 or (size == 0 and T.header(obj).layout.shape.rank > 1)) return py.PyUnicode_FromFormat("arvon.Tensor(<%zu %s values>)", size, dtype.name().ptr);
             const items = toList(obj, null);
             if (items == null) return null;
             defer pyz.decref(items);
-            if (dtype == .int64) return py.PyUnicode_FromFormat("zigo.Tensor(%R)", items);
-            return py.PyUnicode_FromFormat("zigo.Tensor(%R, dtype='%s')", items, dtype.name().ptr);
+            if (dtype == .int64) return py.PyUnicode_FromFormat("arvon.Tensor(%R)", items);
+            return py.PyUnicode_FromFormat("arvon.Tensor(%R, dtype='%s')", items, dtype.name().ptr);
         }
 
         fn component(obj: Object, imaginary: bool) Object {

@@ -37,7 +37,7 @@ def measure(timers, repeat):
     return {name: median(times) for name, times in samples.items()}
 
 
-def bench(dims, args, np, torch, zigo):
+def bench(dims, args, np, torch, arvon):
     *batch, m, k, n = dims
     rng = np.random.default_rng(42)
     bf16 = args.dtype == "bfloat16"
@@ -51,7 +51,7 @@ def bench(dims, args, np, torch, zigo):
     right = matrix((*batch, k, n))
     expected = left.astype("float64") @ right.astype("float64")
     implementations = [
-        ("zigo", zigo.matmul, zigo.Tensor.from_buffer),
+        ("arvon", arvon.matmul, arvon.Tensor.from_buffer),
         ("NumPy", np.matmul, np.asarray),
         ("PyTorch", torch.matmul, torch.from_numpy),
     ]
@@ -61,9 +61,9 @@ def bench(dims, args, np, torch, zigo):
         expected = torch.from_numpy(expected).bfloat16().float().numpy()
         implementations = [
             (
-                "zigo",
-                zigo.matmul,
-                lambda x: zigo.Tensor.from_buffer(x).astype("bfloat16"),
+                "arvon",
+                arvon.matmul,
+                lambda x: arvon.Tensor.from_buffer(x).astype("bfloat16"),
             ),
             ("PyTorch", torch.matmul, lambda x: torch.from_numpy(x).bfloat16()),
         ]
@@ -99,7 +99,7 @@ def bench(dims, args, np, torch, zigo):
         if bf16:
             if str(actual.dtype) not in ("bfloat16", "torch.bfloat16"):
                 raise ValueError(f"{name} returned {actual.dtype}")
-            actual = actual.astype("float32") if name == "zigo" else actual.float()
+            actual = actual.astype("float32") if name == "arvon" else actual.float()
         result = np.asarray(actual)
         if result.dtype != left.dtype or result.shape != expected.shape:
             raise ValueError(f"{name} returned {result.dtype} {result.shape}")
@@ -111,7 +111,7 @@ def bench(dims, args, np, torch, zigo):
     flops = 2 * math.prod(dims)
     label = "x".join(map(str, dims))
     for name, seconds in times.items():
-        relative = f"{times['zigo'] / seconds:10.2f}x" if len(times) > 1 else ""
+        relative = f"{times['arvon'] / seconds:10.2f}x" if len(times) > 1 else ""
         print(
             f"{label:>20}  {name:<8} {seconds * 1e6:12.3f} "
             f"{flops / seconds / 1e9:12.3f} {relative}",
@@ -149,7 +149,7 @@ def main():
     )
     parser.add_argument(
         "--library",
-        choices=("all", "zigo", "pytorch", "numpy"),
+        choices=("all", "arvon", "pytorch", "numpy"),
         default="all",
         help="time one library per process to avoid competing worker pools",
     )
@@ -172,15 +172,15 @@ def main():
         "MKL_NUM_THREADS",
         "BLIS_NUM_THREADS",
         "VECLIB_MAXIMUM_THREADS",
-        "ZIGO_NUM_THREADS",
+        "ARVON_NUM_THREADS",
     ):
         os.environ[key] = str(args.threads)
-    if args.library in ("zigo", "pytorch"):
+    if args.library in ("arvon", "pytorch"):
         # Only the float64 correctness reference uses NumPy in this mode.
         os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    import arvon
     import numpy as np
     import torch
-    import zigo
 
     torch.set_num_threads(args.threads)
     torch.set_num_interop_threads(1)
@@ -193,7 +193,7 @@ def main():
         f"CPU  {args.dtype}  mode={args.mode}  layout={args.layout}  median of {args.repeat} rounds  "
         f"library={args.library}  threads={args.threads}  warmup={args.warmup}"
     )
-    comparison = "vs zigo" if args.library == "all" else ""
+    comparison = "vs arvon" if args.library == "all" else ""
     print(
         f"{'[B x] M x K x N':>20}  {'library':<8} {'us/call':>12} "
         f"{'GFLOP/s':>12} {comparison:>11}"
@@ -202,7 +202,7 @@ def main():
         print("Skipping NumPy (no built-in bfloat16 dtype)")
     with torch.inference_mode():
         for dims in args.sizes:
-            bench(dims, args, np, torch, zigo)
+            bench(dims, args, np, torch, arvon)
 
 
 if __name__ == "__main__":

@@ -26,7 +26,7 @@ pub fn build(b: *std.Build) void {
     });
     py.addIncludePath(.{ .cwd_relative = include });
 
-    const mod = b.addModule("zigo", .{
+    const mod = b.addModule("arvon", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -46,7 +46,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const root = lib.root_module;
-    root.addImport("zigo", mod);
+    root.addImport("arvon", mod);
     root.addImport("py", py.createModule());
     if (mimalloc) addMimalloc(b, root);
 
@@ -73,7 +73,7 @@ pub fn build(b: *std.Build) void {
     b.step("extension", "Install the extension into the build prefix").dependOn(&install.step);
 
     const inplace = b.addUpdateSourceFiles();
-    inplace.addCopyFileToSource(lib.getEmittedBin(), b.pathJoin(&.{ "python", "zigo", filename }));
+    inplace.addCopyFileToSource(lib.getEmittedBin(), b.pathJoin(&.{ "python", "arvon", filename }));
     b.getInstallStep().dependOn(&inplace.step);
 
     const run = b.addSystemCommand(&.{python});

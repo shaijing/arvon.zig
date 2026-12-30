@@ -2,9 +2,9 @@
 
 import unittest
 
-import zigo as z
-from zigo import Tensor as T
-from zigo.tracing import current_transform, traceable
+import arvon as z
+from arvon import Tensor as T
+from arvon.tracing import current_transform, traceable
 
 
 class CompositionTests(unittest.TestCase):

@@ -3,6 +3,50 @@ revision = 5
 requires-python = ">=3.14"
 
 [[package]]
+name = "arvon"
+version = "0.1.0"
+source = { editable = "." }
+
+[package.optional-dependencies]
+cublas = [
+    { name = "cuda-toolkit", extra = ["cublas", "cudart"], marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
+]
+cuda = [
+    { name = "cuda-toolkit", extra = ["cublas", "cudart", "cufft", "cufile", "cupti", "curand", "cusolver", "cusparse", "nvjitlink", "nvrtc"], marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
+    { name = "cutensor-cu13", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
+    { name = "nvidia-cudnn-cu13", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
+    { name = "nvidia-nccl-cu13", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
+]
+cudnn = [
+    { name = "cuda-toolkit", extra = ["cublas", "cudart"], marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
+    { name = "nvidia-cudnn-cu13", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
+]
+numpy = [
+    { name = "numpy" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "arvon", extras = ["cublas"], marker = "extra == 'cudnn'" },
+    { name = "arvon", extras = ["cudnn"], marker = "extra == 'cuda'" },
+    { name = "cuda-toolkit", extras = ["cublas", "cudart"], marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'cublas'", specifier = ">=13,<14" },
+    { name = "cuda-toolkit", extras = ["cufft", "cufile", "cupti", "curand", "cusolver", "cusparse", "nvjitlink", "nvrtc"], marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'cuda'", specifier = ">=13,<14" },
+    { name = "cutensor-cu13", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'cuda'", specifier = ">=2,<3" },
+    { name = "numpy", marker = "extra == 'numpy'", specifier = ">=2.3.3" },
+    { name = "nvidia-cudnn-cu13", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'cudnn'", specifier = ">=9,<10" },
+    { name = "nvidia-nccl-cu13", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'cuda'", specifier = ">=2,<3" },
+]
+provides-extras = ["cublas", "cuda", "cudnn", "numpy"]
+
+[package.metadata.requires-dev]
+dev = [{ name = "ruff", specifier = ">=0.17.8" }]
+
+[[package]]
 name = "cuda-toolkit"
 version = "13.5.1"
 source = { registry = "https://pypi.org/simple" }
@@ -267,47 +311,3 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/78/5d/dea1523ad4c93242561f12253f1abf8007da8f065670190e1262fc6144a5/ruff-0.17.8-py3-none-win_amd64.whl", hash = "sha256:8113402adfdac5d658656755bc8c56f457d28a9396aa6668c97d14df7f6a46d2", size = 10492674, upload-time = "2026-12-17T17:07:19.532Z" },
     { url = "https://files.pythonhosted.org/packages/e8/96/70da578a24876784bc3f79f4b7a1fa1b62e223d5583df41edd8794b23929/ruff-0.17.8-py3-none-win_arm64.whl", hash = "sha256:905fbc444636ab1625d9344b7a73053224a1012d18341d589cdce69b8f924c04", size = 9975276, upload-time = "2026-12-17T17:07:22.226Z" },
 ]
-
-[[package]]
-name = "zigo"
-version = "0.1.0"
-source = { editable = "." }
-
-[package.optional-dependencies]
-cublas = [
-    { name = "cuda-toolkit", extra = ["cublas", "cudart"], marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
-]
-cuda = [
-    { name = "cuda-toolkit", extra = ["cublas", "cudart", "cufft", "cufile", "cupti", "curand", "cusolver", "cusparse", "nvjitlink", "nvrtc"], marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
-    { name = "cutensor-cu13", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
-    { name = "nvidia-cudnn-cu13", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
-    { name = "nvidia-nccl-cu13", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
-]
-cudnn = [
-    { name = "cuda-toolkit", extra = ["cublas", "cudart"], marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
-    { name = "nvidia-cudnn-cu13", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
-]
-numpy = [
-    { name = "numpy" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "ruff" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "cuda-toolkit", extras = ["cublas", "cudart"], marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'cublas'", specifier = ">=13,<14" },
-    { name = "cuda-toolkit", extras = ["cufft", "cufile", "cupti", "curand", "cusolver", "cusparse", "nvjitlink", "nvrtc"], marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'cuda'", specifier = ">=13,<14" },
-    { name = "cutensor-cu13", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'cuda'", specifier = ">=2,<3" },
-    { name = "numpy", marker = "extra == 'numpy'", specifier = ">=2.3.3" },
-    { name = "nvidia-cudnn-cu13", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'cudnn'", specifier = ">=9,<10" },
-    { name = "nvidia-nccl-cu13", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'cuda'", specifier = ">=2,<3" },
-    { name = "zigo", extras = ["cublas"], marker = "extra == 'cudnn'" },
-    { name = "zigo", extras = ["cudnn"], marker = "extra == 'cuda'" },
-]
-provides-extras = ["numpy", "cublas", "cudnn", "cuda"]
-
-[package.metadata.requires-dev]
-dev = [{ name = "ruff", specifier = ">=0.17.8" }]

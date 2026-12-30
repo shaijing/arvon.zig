@@ -147,7 +147,7 @@ test "CUDA PTX modules expose globals, validate arguments and launch on a stream
     var stream = try scope.newStream(.{});
     defer stream.deinit();
     try testing.expectError(error.InvalidModule, scope.loadModule(&.{}));
-    try testing.expectError(error.FileNotFound, scope.loadModuleFile("/nonexistent/zigo-absent.cubin"));
+    try testing.expectError(error.FileNotFound, scope.loadModuleFile("/nonexistent/arvon-absent.cubin"));
     var module = try scope.loadModule(ptx);
     defer module.deinit();
     try testing.expectError(error.SymbolNotFound, module.function("no_kernel"));

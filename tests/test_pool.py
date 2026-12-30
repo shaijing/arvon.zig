@@ -11,23 +11,23 @@ from pathlib import Path
 
 def probe(package_root):
     sys.path.insert(0, package_root)
-    import zigo
+    import arvon
 
     def threads():
         return set(os.listdir("/proc/self/task"))
 
     def exercise():
         for limit in ("2", "1", "2"):
-            os.environ["ZIGO_NUM_THREADS"] = limit
-            zigo.add(x, 2, out=y)
+            os.environ["ARVON_NUM_THREADS"] = limit
+            arvon.add(x, 2, out=y)
             assert y[0] == y[-1] == 3
-            zigo.matmul(a, a, out=out)
+            arvon.matmul(a, a, out=out)
             assert out[0, 0] == out[-1, -1] == 128
             assert a.copy().shape == a.shape
 
-    x = zigo.Tensor([1], "float32").expand(524_288)
+    x = arvon.Tensor([1], "float32").expand(524_288)
     y = x.copy()
-    a = zigo.Tensor([1], "float16").expand(128, 128).copy()
+    a = arvon.Tensor([1], "float16").expand(128, 128).copy()
     out = a.copy()
     initial = threads()
     exercise()
@@ -59,7 +59,7 @@ class ThreadPoolTests(unittest.TestCase):
         "requires Linux procfs and two CPUs",
     )
     def test_reuse_fork_and_shutdown(self):
-        import zigo
+        import arvon
 
         subprocess.run(
             [
@@ -67,7 +67,7 @@ class ThreadPoolTests(unittest.TestCase):
                 "-I",
                 __file__,
                 "--probe",
-                Path(zigo.__file__).resolve().parents[1],
+                Path(arvon.__file__).resolve().parents[1],
             ],
             timeout=15,
             check=True,

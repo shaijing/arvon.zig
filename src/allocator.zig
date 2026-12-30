@@ -1,4 +1,4 @@
-//! Allocation policy for memory owned by zigo. Foreign buffers and device
+//! Allocation policy for memory owned by arvon. Foreign buffers and device
 //! pointers keep their original release callbacks.
 const std = @import("std");
 const builtin = @import("builtin");

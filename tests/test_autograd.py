@@ -4,8 +4,8 @@ import gc
 import math
 import unittest
 
-import zigo
-from zigo import Tensor
+import arvon
+from arvon import Tensor
 
 
 class AutogradTests(unittest.TestCase):
@@ -49,10 +49,10 @@ class AutogradTests(unittest.TestCase):
         x.max(dim=1, keepdim=True).backward(Tensor([[4.0], [6.0]]))
         self.assertEqual(x.grad.tolist(), [[2.0, 2.0], [0.0, 6.0]])
         x.zero_grad()
-        zigo.mean(x, dim=0).backward(Tensor([2.0, 6.0]))
+        arvon.mean(x, dim=0).backward(Tensor([2.0, 6.0]))
         self.assertEqual(x.grad.tolist(), [[1.0, 3.0], [1.0, 3.0]])
         x.zero_grad()
-        zigo.sum_squares(x).backward()
+        arvon.sum_squares(x).backward()
         self.assertEqual(x.grad.tolist(), [[4.0, 4.0], [6.0, 8.0]])
 
     def test_unary_chain(self):
@@ -62,13 +62,13 @@ class AutogradTests(unittest.TestCase):
         for actual, expected in zip(x.grad.tolist(), [1 / 16, -1 / 54]):
             self.assertAlmostEqual(actual, expected, places=12)
         y = Tensor(0.5, requires_grad=True)
-        zigo.exp(y).backward()
+        arvon.exp(y).backward()
         self.assertAlmostEqual(y.grad.item(), math.exp(0.5), places=12)
 
     def test_batch_matmul(self):
         x = Tensor([[[1.0, 2.0]], [[3.0, 4.0]]], requires_grad=True)
         w = Tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], requires_grad=True)
-        zigo.matmul(x, w).backward(Tensor([[[1.0, 1.0, 1.0]], [[2.0, 2.0, 2.0]]]))
+        arvon.matmul(x, w).backward(Tensor([[[1.0, 1.0, 1.0]], [[2.0, 2.0, 2.0]]]))
         self.assertEqual(x.grad.tolist(), [[[6.0, 15.0]], [[12.0, 30.0]]])
         self.assertEqual(w.grad.tolist(), [[7.0, 7.0, 7.0], [10.0, 10.0, 10.0]])
         a = Tensor([2.0, 3.0], requires_grad=True)
@@ -108,7 +108,7 @@ class AutogradTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             x += 1
         with self.assertRaises(RuntimeError):
-            zigo.add(x, 1, out=x.detach())
+            arvon.add(x, 1, out=x.detach())
         self.assertEqual(x.item(), 3)
         with self.assertRaises(RuntimeError):
             x.detach().backward()
