@@ -823,6 +823,27 @@ uv build
 `python -m pip install <wheel文件路径>` 安装即可，无需 Zig。
 从源码安装可运行 `python -m pip install .`。
 
+### 构建 manylinux wheel
+
+在使用 glibc 的 Linux 上，`uv build` 会直接生成最低支持 glibc 2.35 的 wheel。
+`setup.py` 为 Zig 选择基线 CPU 指令集，并通过 `bdist_wheel.plat_name`
+设置平台标签。可编辑安装和直接运行 `zig build` 仍针对本机 CPU 优化。
+
+发布前用 `auditwheel show` 检查共享库依赖，并在隔离环境中验证安装。
+工具根据实际引用的符号推算兼容范围，可能显示更低的 glibc 版本。
+以下以 Linux x86_64 和 CPython 3.14 为例。
+
+```sh
+wheel=./dist/zigo-0.1.0-cp314-cp314-manylinux_2_35_x86_64.whl
+uvx auditwheel show "$wheel"
+unzip -p "$wheel" '*.dist-info/WHEEL'
+uv run --isolated --no-project --python 3.14 --with "$wheel" \
+  python -I -c 'from zigo import Tensor; assert Tensor([40, 2]).sum() == 42'
+```
+
+发布前确认目标仓库中的项目名和上传权限。用 `uv publish --dry-run "$wheel"`
+预演，再用 `uv publish "$wheel"` 只上传验证过的文件。
+
 ## 接口与实现
 
 - `build.zig` 从 sysconfig 读取头文件路径和扩展后缀，用 translate-c 导入 Python.h。

@@ -1,7 +1,7 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const target = b.graph.host;
+    const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const python = b.option([]const u8, "python", "CPython executable") orelse ".venv/bin/python";
     const mimalloc = b.option(bool, "mimalloc", "Use mimalloc for native allocations") orelse true;
