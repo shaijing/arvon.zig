@@ -97,6 +97,16 @@ class DeviceChecks:
         self.assertIs(z.matmul(src, src, out=src), src)
         self.assertEqual(src.tolist(), [[7, 10], [15, 22]])
 
+    def test_broadcast_and_overlapping_copy(self):
+        dst = z.Tensor(range(15), "int32", device=self.target).reshape(5, 3)
+        self.assertIs(dst.fill_(7), dst)
+        self.assertEqual(dst.tolist(), [[7] * 3] * 5)
+        src = z.Tensor([1, 2, 3], "int32")
+        self.assertIs(dst.copy_(src), dst)
+        self.assertEqual(dst.tolist(), [[1, 2, 3]] * 5)
+        dst.copy_(dst[1, ::-1])
+        self.assertEqual(dst.tolist(), [[3, 2, 1]] * 5)
+
     def test_device_guards(self):
         x = z.Tensor([[1, 2], [3, 4]], "float32", device=self.target)
         with z.autocast("bf16"):
@@ -115,8 +125,14 @@ class DeviceChecks:
             z.matmul(x, x, out=x.cpu())
         with self.assertRaises((ValueError, TypeError)):
             z.matmul(x, x, backend="cpu")
-        with self.assertRaises((ValueError, TypeError)):
-            x + x
+        if self.target.startswith("metal"):
+            with self.assertRaises((ValueError, TypeError)):
+                x + x
+        elif z.cuda_libraries("cudnn")["cudnn"]["bindings"]:
+            self.assertEqual((x + x).tolist(), [[2, 4], [6, 8]])
+        else:
+            with self.assertRaisesRegex(RuntimeError, "cuDNN"):
+                x + x
 
 
 @unittest.skipUnless(z.cuda_available(), "requires CUDA and cuBLAS")

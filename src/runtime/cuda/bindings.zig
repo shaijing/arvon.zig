@@ -192,6 +192,19 @@ pub const Cudnn = struct {
     cudnnCreate: Create,
     cudnnDestroy: Destroy,
     cudnnSetStream: SetStream,
+    cudnnCreateTensorDescriptor: Create,
+    cudnnDestroyTensorDescriptor: Destroy,
+    cudnnSetTensor4dDescriptor: *const fn (Handle, c_int, c_int, c_int, c_int, c_int, c_int) callconv(.c) Status,
+    cudnnTransformTensor: *const fn (Handle, Const, Handle, Const, Const, Handle, Handle) callconv(.c) Status,
+    cudnnCreateOpTensorDescriptor: Create,
+    cudnnDestroyOpTensorDescriptor: Destroy,
+    cudnnSetOpTensorDescriptor: *const fn (Handle, c_int, c_int, c_int) callconv(.c) Status,
+    cudnnOpTensor: *const fn (Handle, Handle, Const, Handle, Const, Const, Handle, Const, Const, Handle, Handle) callconv(.c) Status,
+    cudnnCreateReduceTensorDescriptor: Create,
+    cudnnDestroyReduceTensorDescriptor: Destroy,
+    cudnnSetReduceTensorDescriptor: *const fn (Handle, c_int, c_int, c_int, c_int, c_int) callconv(.c) Status,
+    cudnnGetReductionWorkspaceSize: *const fn (Handle, Handle, Handle, Handle, *usize) callconv(.c) Status,
+    cudnnReduceTensor: *const fn (Handle, Handle, ?Handle, usize, ?Handle, usize, Const, Handle, Const, Const, Handle, Handle) callconv(.c) Status,
     cudnnBackendCreateDescriptor: *const fn (c_int, *Handle) callconv(.c) Status,
     cudnnBackendDestroyDescriptor: Destroy,
     cudnnBackendSetAttribute: *const fn (Handle, c_int, c_int, i64, Const) callconv(.c) Status,
@@ -221,6 +234,37 @@ pub const Cutensor = struct {
     cutensorDestroyTensorDescriptor: Destroy,
     // Exported data, not a function. Dereference once to get the descriptor.
     CUTENSOR_COMPUTE_DESC_32F: *const ?Handle,
+    CUTENSOR_COMPUTE_DESC_64F: *const ?Handle,
+    cutensorCreatePermutation: *const fn (Handle, *Handle, Handle, [*]const i32, c_int, Handle, [*]const i32, Handle) callconv(.c) Status,
+    cutensorDestroyOperationDescriptor: Destroy,
+    cutensorCreatePlanPreference: *const fn (Handle, *Handle, c_int, c_int) callconv(.c) Status,
+    cutensorDestroyPlanPreference: Destroy,
+    cutensorCreatePlan: *const fn (Handle, *Handle, Handle, Handle, u64) callconv(.c) Status,
+    cutensorDestroyPlan: Destroy,
+    cutensorPermute: *const fn (Handle, Handle, Const, Const, Handle, Stream) callconv(.c) Status,
+};
+
+// NPP 13 uses size_t lengths and a by-value stream context.
+pub const NppContext = extern struct {
+    stream: Stream,
+    device: c_int,
+    multiprocessors: c_int,
+    threads_per_sm: c_int,
+    threads_per_block: c_int,
+    shared_per_block: usize,
+    major: c_int,
+    minor: c_int,
+    flags: c_uint,
+    reserved: c_uint,
+};
+pub const Npps = struct {
+    nppGetStreamContext: *const fn (*NppContext) callconv(.c) Status,
+    nppsAddC_32f_I_Ctx: *const fn (f32, Handle, usize, NppContext) callconv(.c) Status,
+    nppsAddC_64f_I_Ctx: *const fn (f64, Handle, usize, NppContext) callconv(.c) Status,
+    nppsAbs_32f_Ctx: *const fn (Const, Handle, usize, NppContext) callconv(.c) Status,
+    nppsAbs_64f_Ctx: *const fn (Const, Handle, usize, NppContext) callconv(.c) Status,
+    nppsDiv_32f_Ctx: *const fn (Const, Const, Handle, usize, NppContext) callconv(.c) Status,
+    nppsDiv_64f_Ctx: *const fn (Const, Const, Handle, usize, NppContext) callconv(.c) Status,
 };
 
 pub const Cupti = struct {
@@ -263,6 +307,7 @@ pub fn Table(comptime id: LibraryId) type {
         .cutensor => Cutensor,
         .cupti => Cupti,
         .cufile => Cufile,
+        .npps => Npps,
     };
 }
 

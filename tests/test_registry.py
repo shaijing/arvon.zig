@@ -59,9 +59,9 @@ class FrontendTests(unittest.TestCase):
         self.assertEqual(staged["kernel"], "cuda.cublas.staged")
         self.assertTrue(staged["fallback"])
         self.assertIn(("cuda.cublas.resident", "placement"), staged["rejected"])
-        mismatch = z.explain("matmul", a, a.astype("float64"), backend="cuda")
-        self.assertIsNone(mismatch["kernel"])
-        self.assertEqual(mismatch["rejected"][-1][1], "dtype")
+        mixed = z.explain("matmul", a, a.astype("float64"), backend="cuda")
+        self.assertEqual(mixed["kernel"], "cuda.cublas.staged")
+        self.assertEqual(mixed["dtype"], "float64")
         self.assertEqual((5 - a).tolist(), [[4, 3], [2, 1]])
         self.assertEqual((12 / a).tolist(), [[12, 6], [4, 3]])
         self.assertEqual(z.explain("sum", a, dim=1)["shape"], (2,))
@@ -87,7 +87,7 @@ class FrontendTests(unittest.TestCase):
 
     def test_rejected_candidate_does_not_allocate_result(self):
         a = T([[1], [2]], "float32")
-        b = T([[1, 2]], "float64")
+        b = T([[1, 2]], "int64")
         z.reset_peak_memory_stats()
         peak = z.memory_stats()["peak_allocated_bytes"]
         with self.assertRaises(TypeError):

@@ -46,6 +46,7 @@ pub const LibraryId = enum {
     cutensor,
     cupti,
     cufile,
+    npps,
 
     pub const all = std.meta.tags(LibraryId);
 
@@ -67,6 +68,7 @@ pub const LibraryId = enum {
             .nccl => Names.init("nccl", "2", null),
             .cutensor => Names.init("cutensor", "2", null),
             .cupti => Names.init("cupti", "13", "12"),
+            .npps => Names.init("npps", "13", null),
             .cufile => Names.init("cufile", "0", null),
         };
     }

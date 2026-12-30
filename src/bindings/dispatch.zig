@@ -26,6 +26,9 @@ pub fn failure(err: anyerror) Obj {
         error.EmptyReduction => pyz.fail(py.PyExc_ValueError, "empty reduction dimension"),
         error.ReadOnly => pyz.fail(py.PyExc_ValueError, "destination is read-only or internally overlapping"),
         error.InvalidCast => pyz.fail(py.PyExc_TypeError, "incompatible output dtype"),
+        error.CudnnUnavailable => pyz.fail(py.PyExc_RuntimeError, "cuDNN unavailable, install arvon[cudnn]"),
+        error.CutensorUnavailable => pyz.fail(py.PyExc_RuntimeError, "cuTENSOR unavailable, install arvon[cuda]"),
+        error.NppUnavailable => pyz.fail(py.PyExc_RuntimeError, "NPP unavailable, install arvon[cuda]"),
         error.CudaUnavailable => pyz.fail(py.PyExc_RuntimeError, "CUDA runtime, cuBLAS or GPU unavailable"),
         error.CudaFailure => pyz.fail(py.PyExc_RuntimeError, "CUDA execution failed"),
         error.UnsupportedBackend => pyz.fail(py.PyExc_ValueError, "backend does not support this operation"),
@@ -246,40 +249,58 @@ pub fn Api(comptime T: type) type {
             if (!resident) {
                 if (lhs) a = T.header(p.left).view() else if (borrowed) a = .{ .data = @ptrFromInt(origin), .layout = &temporary };
                 if (rhs) b = T.header(p.right).view();
-                if (kind == .binary and (!lhs or !rhs)) {
-                    temporary = core.Layout.dense(if (!lhs) call.types.lhs else call.types.rhs.?, &.{}, null);
-                    const sv = scalarView(&bytes, &temporary, if (!lhs) p.left else p.right) orelse return null;
-                    if (!lhs) a = sv else b = sv;
-                }
+            }
+            if (kind == .binary and (!lhs or !rhs)) {
+                temporary = core.Layout.dense(if (!lhs) call.types.lhs else call.types.rhs.?, &.{}, null);
+                const sv = scalarView(&bytes, &temporary, if (!lhs) p.left else p.right) orelse return null;
+                if (!lhs) a = sv else b = sv;
             }
             if (out != null and !T.checkWritable(out)) return null;
-            const left = if (resident) &T.header(p.left).layout else a.?.layout;
+            const left = if (resident and lhs) &T.header(p.left).layout else a.?.layout;
             const right = if (resident and rhs) &T.header(p.right).layout else if (b) |v| v.layout else null;
             call.prepare(left, right) catch |err| return failure(err);
             if (kind == .reduction and !p.explain and (p.dim == null or p.dim == &py._Py_NoneStruct) and !options.keep and out == null and !call.recording.tracking()) {
-                const value = call.scalar(a.?) catch |err| return failure(err);
+                const value = if (resident)
+                    call.scalarResident(T.buffer(p.left).?) catch |err| return failure(err)
+                else
+                    call.scalar(a.?) catch |err| return failure(err);
                 return switch (value) {
                     inline else => |x| scalar.box(x),
                 };
             }
             const host_out = if (out != null and !resident) T.header(out).view() else null;
-            const device_a = if (resident) T.buffer(p.left) else null;
-            const device_b = if (resident and rhs) T.buffer(p.right) else null;
+            var device_a = if (resident and lhs) T.buffer(p.left) else null;
+            var device_b = if (resident and rhs) T.buffer(p.right) else null;
             const device_out = if (resident and out != null) T.buffer(out) else null;
             const output_mode: D.OutputMode = if (out == null)
                 .allocate
             else if (resident)
-                call.deviceOutput(&T.header(out).layout, device_out.?, device_a.?, device_b) catch |err| return failure(err)
+                call.deviceOutput(&T.header(out).layout, device_out.?, device_a, device_b) catch |err| return failure(err)
             else
                 call.hostOutput(host_out.?, a.?, b) catch |err| return failure(err);
             var dense: core.Layout = undefined;
             var output_spill: core.Layout.Spill = undefined;
             const dst = if (output_mode == .direct) &T.header(out).layout else blk: {
-                dense = call.outputLayout(&output_spill);
+                // Device kernels cast promoted in-place results before the byte copy.
+                dense = if (resident and kind == .binary and output_mode == .temporary)
+                    core.Layout.dense(T.header(out).layout.dtype, call.output.dims(), &output_spill)
+                else
+                    call.outputLayout(&output_spill);
                 break :blk &dense;
             };
             if (p.explain) return diagnostic(op, &call, dst, output_mode);
             const choice = call.select(dst) catch |err| return failure(err);
+            var uploaded: ?core.Storage = null;
+            defer if (uploaded) |*storage| storage.deinit(core.memory.allocator);
+            if (resident and kind == .binary and (!lhs or !rhs)) {
+                const dev = core.Device{ .location = call.target.location };
+                const sv = if (!lhs) a.? else b.?;
+                const host = core.device.Buffer.host(sv) catch |err| return failure(err);
+                uploaded = dev.allocate(sv.nbytes()) catch |err| return failure(err);
+                const buffer = uploaded.?.buffer().?;
+                dev.copy(buffer, sv.layout, host, sv.layout) catch |err| return failure(err);
+                if (!lhs) device_a = buffer else device_b = buffer;
+            }
             call.materialize(&a, &b) catch |err| return failure(err);
             if (output_mode == .direct) {
                 const done = if (resident)

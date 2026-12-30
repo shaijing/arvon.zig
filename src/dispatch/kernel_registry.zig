@@ -242,7 +242,7 @@ pub fn executeResident(comptime op: Operator, selection: Selection(op), q: *cons
                 .a = try V.device(q.a, a, false),
                 .b = if (b) |rhs| try V.device(q.b.?, rhs, false) else null,
                 .detail = q.detail,
-                .output = try V.device(q.dst.?, dst, true),
+                .output = if (comptime frontend.get(op).kind == .reduction) .{ .tensor = try V.device(q.dst.?, dst, true) } else try V.device(q.dst.?, dst, true),
             };
             return Bucket(op, target).execute(choice, &args);
         },
@@ -257,13 +257,16 @@ pub fn run(comptime op: Operator, backend: Backend, a: View, b: ?View, dst: View
 
 // Scalar reductions preserve the wide accumulator of the public Python
 // API while still selecting the same registered reduction implementation.
-pub fn scalar(comptime op: Operator, backend: Backend, a: View, detail: *const Detail(op)) api.KernelError!Result {
-    if (backend != .cpu) return error.UnsupportedBackend;
+pub fn scalar(comptime op: Operator, backend: Backend, a: anytype, detail: *const Detail(op)) api.KernelError!Result {
+    const location = @TypeOf(a).target;
     if (detail.outer.shape.rank != 0 or detail.inner.len() != a.len()) return error.InvalidOperation;
-    const q = api.Query(op).init(a.layout, null, null, detail, false);
+    const q = api.Query(op).init(a.layout, null, null, detail, location != .cpu);
     const choice = try select(op, backend, &q, null);
     var value: Result = undefined;
-    try Bucket(op, .cpu).execute(choice.cpu, &api.Prepared(op, .cpu){ .a = a, .b = null, .detail = detail, .output = .{ .scalar = &value } });
+    const args = api.Prepared(op, location){ .a = a, .b = null, .detail = detail, .output = .{ .scalar = &value } };
+    switch (choice) {
+        inline else => |selected, target| try Bucket(op, target).execute(selected, &args),
+    }
     return value;
 }
 
@@ -284,7 +287,7 @@ test "coverage is per frontend operator and backend" {
     for (frontend.operators) |op| {
         try std.testing.expectEqual(Coverage.full, coverage(op, .cpu));
         const expected: Coverage = if (op == .matmul) .partial else .missing;
-        try std.testing.expectEqual(expected, coverage(op, .cuda));
+        try std.testing.expectEqual(Coverage.partial, coverage(op, .cuda));
         try std.testing.expectEqual(expected, coverage(op, .metal));
     }
     try std.testing.expect(Bucket(.matmul, .cpu).Choice != Bucket(.matmul, .cuda).Choice);
@@ -422,8 +425,13 @@ test "unsupported accelerator calls never choose CPU or touch the destination" {
     for ([_]Backend{ .cuda, .metal }) |target| {
         const absent = explain(.add, target, &api.Query(.add).init(&layout, &layout, &out, &{}, false));
         try std.testing.expectEqual(null, absent.name);
-        try std.testing.expectEqual(0, absent.count);
-        try std.testing.expectError(error.UnsupportedBackend, run(.add, target, a, a, dst, &{}));
+        if (target == .cuda) {
+            try std.testing.expectEqual(api.RejectReason.dtype, absent.rejected[1].reason);
+            try std.testing.expectError(error.InvalidOperation, run(.add, target, a, a, dst, &{}));
+        } else {
+            try std.testing.expectEqual(0, absent.count);
+            try std.testing.expectError(error.UnsupportedBackend, run(.add, target, a, a, dst, &{}));
+        }
         const unsupported = explain(.matmul, target, &api.Query(.matmul).init(&layout, &layout, &out, &detail, true));
         try std.testing.expectEqual(null, unsupported.name);
         try std.testing.expectEqual(api.RejectReason.dtype, unsupported.rejected[0].reason);

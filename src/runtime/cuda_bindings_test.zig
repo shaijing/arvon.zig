@@ -72,6 +72,7 @@ fn checkLibrary(comptime id: cuda.LibraryId) !void {
             try success(api.cuptiGetVersion(&version));
             v = @intCast(version);
         },
+        .npps => return, // No version query in the signal processing library.
         .cufile => try success(api.cuFileGetVersion(&v).err),
     }
     try testing.expect(v > 0);

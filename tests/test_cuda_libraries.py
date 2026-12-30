@@ -138,7 +138,8 @@ class CudaLibraryTests(unittest.TestCase):
                 """,
                 root,
             )
-        self.assertEqual(len(info), 16)
+        self.assertEqual(len(info), 17)
+        self.assertIn("npps", info)
         for name, entry in info.items():
             if name != "driver":
                 self.assertFalse(entry["available"])

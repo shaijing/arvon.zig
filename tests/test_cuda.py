@@ -1,5 +1,6 @@
-"""Optional cuBLAS integration tests with CPU tensors as the reference."""
+"""Optional CUDA integration tests with CPU tensors as the reference."""
 
+import math
 import unittest
 
 import arvon
@@ -42,5 +43,98 @@ class CudaMatmulTests(unittest.TestCase):
         a = arvon.Tensor([1, 2])
         with self.assertRaises(TypeError):
             arvon.matmul(a, a, backend="cuda")
+
+
+
+@unittest.skipUnless(
+    arvon.cuda_available() and all(
+        lib["bindings"] for lib in arvon.cuda_libraries("cudnn", "cutensor", "npps").values()
+    ),
+    "requires CUDA, cuDNN, cuTENSOR and NPP",
+)
+class CudaTensorTests(unittest.TestCase):
+    def check_tensor(self, actual, expected):
+        self.assertEqual(actual.shape, expected.shape)
+        self.assertEqual(actual.dtype, expected.dtype)
+        for x, y in zip(actual.reshape(-1).tolist(), expected.reshape(-1).tolist(), strict=True):
+            self.assertTrue(math.isclose(x, y, rel_tol=1e-6, abs_tol=1e-7), (x, y))
+
+    def test_mixed_matmul(self):
+        a = arvon.Tensor(range(24), "float32").reshape(2, 3, 4)
+        b = arvon.Tensor(range(8), "float64").reshape(4, 2)
+        expected = a[:, ::-1] @ b
+        self.check_tensor(a.cuda()[:, ::-1] @ b.cuda(), expected)
+        self.check_tensor(arvon.matmul(a[:, ::-1], b, backend="cuda"), expected)
+
+    def test_elementwise(self):
+        for dtype in ("float16", "bfloat16", "float32", "float64"):
+            a = arvon.Tensor([[1, 2, 3], [4, 5, 6]], dtype)
+            b = arvon.Tensor([[-2], [3]], dtype)
+            for op in (arvon.neg, arvon.abs, arvon.sqrt, arvon.exp, arvon.log):
+                with self.subTest(dtype=dtype, op=op):
+                    x = b if op == arvon.abs else a
+                    self.check_tensor(op(x.cuda().T), op(x.T))
+                    self.check_tensor(op(x.T, backend="cuda"), op(x.T))
+            for op in (arvon.add, arvon.sub, arvon.mul, arvon.div, arvon.floor_divide):
+                with self.subTest(dtype=dtype, op=op):
+                    expected = op(a[:, ::-1], b)
+                    self.check_tensor(op(a.cuda()[:, ::-1], b.cuda()), expected)
+                    self.check_tensor(op(a[:, ::-1], b, backend="cuda"), expected)
+
+    def test_reductions(self):
+        for dtype in ("float16", "bfloat16", "float32", "float64"):
+            a = arvon.Tensor(range(24), dtype).reshape(2, 3, 4)
+            x, y = a[:, ::-1, 1:], a.cuda()[:, ::-1, 1:]
+            for op in (arvon.sum, arvon.sum_squares, arvon.min, arvon.max, arvon.mean):
+                with self.subTest(dtype=dtype, op=op):
+                    self.assertEqual(op(y), op(x))
+                    self.assertEqual(op(x, backend="cuda"), op(x))
+                    expected = op(x, dim=(0, 2), keepdim=True)
+                    self.check_tensor(op(y, dim=(0, 2), keepdim=True), expected)
+                    self.check_tensor(op(x, dim=(0, 2), keepdim=True, backend="cuda"), expected)
+            self.assertEqual(y.sum(dim=1).device, y.device)
+
+    def test_scalars_promotion_and_writeback(self):
+        a = arvon.Tensor([[1, 2], [3, 4]], "float32")
+        x = a.cuda()
+        self.check_tensor(2 - x, 2 - a)
+        self.check_tensor(x / 2, a / 2)
+        b = arvon.Tensor([0.5, 1.5], "float64")
+        self.check_tensor(x + b.cuda(), a + b)
+        x += b.cuda()
+        a += b
+        self.check_tensor(x, a)
+        out = x.T
+        expected = a + a
+        self.assertIs(arvon.add(x, x, out=out), out)
+        self.check_tensor(out, expected)
+        target = x[:, 0]
+        self.assertIs(x.sum(dim=1, out=target), target)
+        self.check_tensor(target, expected.T.sum(dim=1))
         with self.assertRaises(TypeError):
-            arvon.matmul(a.astype("float32"), a.astype("float64"), backend="cuda")
+            arvon.Tensor([1, 2], "int64").cuda().neg()
+
+    def test_division_checks_before_writing(self):
+        for dtype in ("float32", "float64"):
+            zero = abs(arvon.Tensor([-0.0], dtype).cuda()).item()
+            self.assertEqual(math.copysign(1, zero), 1)
+            for values in ([-0.0], [float("nan"), 0.0], [1.0, -0.0]):
+                y = arvon.Tensor(values, dtype).cuda()
+                x = arvon.Tensor([7] * len(values), dtype).cuda()
+                for op in (arvon.div, arvon.floor_divide):
+                    with self.assertRaises(ZeroDivisionError):
+                        op(x, y, out=x)
+                    self.assertEqual(x.tolist(), [7] * len(values))
+            y = arvon.Tensor([float("nan"), 1], dtype).cuda()
+            self.assertTrue(math.isnan((1 / y)[0]))
+            self.assertTrue(math.isnan(y.max()))
+
+    def test_empty_and_high_rank(self):
+        x = arvon.Tensor([], "float32").reshape(3, 0).cuda()
+        self.assertEqual((x + 1).shape, x.shape)
+        self.assertEqual(x.sum(dim=1).tolist(), [0, 0, 0])
+        self.assertEqual(x.sum_squares(), 0)
+        with self.assertRaises(ValueError):
+            x.mean()
+        a = arvon.Tensor(range(8), "float32").reshape(2, 1, 1, 1, 1, 2, 1, 1, 2)
+        self.check_tensor(a.cuda().sum((0, 8)), a.sum((0, 8)))

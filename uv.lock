@@ -12,7 +12,7 @@ cublas = [
     { name = "cuda-toolkit", extra = ["cublas", "cudart"], marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
 ]
 cuda = [
-    { name = "cuda-toolkit", extra = ["cublas", "cudart", "cufft", "cufile", "cupti", "curand", "cusolver", "cusparse", "nvjitlink", "nvrtc"], marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
+    { name = "cuda-toolkit", extra = ["cublas", "cudart", "cufft", "cufile", "cupti", "curand", "cusolver", "cusparse", "npp", "nvjitlink", "nvrtc"], marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
     { name = "cutensor-cu13", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
     { name = "nvidia-cudnn-cu13", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
     { name = "nvidia-nccl-cu13", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
@@ -35,7 +35,7 @@ requires-dist = [
     { name = "arvon", extras = ["cublas"], marker = "extra == 'cudnn'" },
     { name = "arvon", extras = ["cudnn"], marker = "extra == 'cuda'" },
     { name = "cuda-toolkit", extras = ["cublas", "cudart"], marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'cublas'", specifier = ">=13,<14" },
-    { name = "cuda-toolkit", extras = ["cufft", "cufile", "cupti", "curand", "cusolver", "cusparse", "nvjitlink", "nvrtc"], marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'cuda'", specifier = ">=13,<14" },
+    { name = "cuda-toolkit", extras = ["cufft", "cufile", "cupti", "curand", "cusolver", "cusparse", "npp", "nvjitlink", "nvrtc"], marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'cuda'", specifier = ">=13,<14" },
     { name = "cutensor-cu13", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'cuda'", specifier = ">=2,<3" },
     { name = "numpy", marker = "extra == 'numpy'", specifier = ">=2.3.3" },
     { name = "nvidia-cudnn-cu13", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'cudnn'", specifier = ">=9,<10" },
@@ -85,6 +85,9 @@ cusolver = [
 cusparse = [
     { name = "nvidia-cusparse" },
     { name = "nvidia-nvjitlink" },
+]
+npp = [
+    { name = "nvidia-npp" },
 ]
 nvjitlink = [
     { name = "nvidia-nvjitlink" },
@@ -276,6 +279,15 @@ source = { registry = "https://pypi.org/simple" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/16/ab/237fe93bcf36a32c4063d03e11617814d4f8fd3fde0848fba05c28d41616/nvidia_nccl_cu13-2.32.7-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:b0635c3c752847f063926726e872d6282ad7c2058ea725e53a482f1088155a28", size = 206436045, upload-time = "2026-12-01T00:31:37.948Z" },
     { url = "https://files.pythonhosted.org/packages/f7/c1/dcd3a0487af6ba348626baed686f5eced5e3a78dc76d1bd6570cb0462eaa/nvidia_nccl_cu13-2.32.7-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:aeb74cd018c1825f5bd5a7c3420a288c648001368b85ac3c5569aa4e7658d4ca", size = 206591681, upload-time = "2026-12-01T00:32:14.456Z" },
+]
+
+[[package]]
+name = "nvidia-npp"
+version = "13.3.0.6"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/dc/f1/3a56f2e6401624e8d9c43d1c438c38cf5afb09007ebc4c348dbb14649a39/nvidia_npp-13.3.0.6-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:5d256c0cce3465764134e405c6a1ae7fcb80d844f57234ccd01471ddec780d80", size = 326089039, upload-time = "2026-12-07T17:11:12.469Z" },
+    { url = "https://files.pythonhosted.org/packages/8b/0a/710a5e2c0ecf10a47c21196f3cbd5a4c3c4f99c85ac7c9271270d56623f6/nvidia_npp-13.3.0.6-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:8939dd6185eb66e6b388f45d191ed0c8ed229a46cbd785cf69092c3492d3af4e", size = 453934083, upload-time = "2026-12-07T17:11:47.482Z" },
 ]
 
 [[package]]

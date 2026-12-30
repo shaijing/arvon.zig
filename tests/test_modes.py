@@ -19,7 +19,8 @@ class DispatchModeTests(unittest.TestCase):
             x.matmul(y, backend="meta")
         with self.assertRaises(TypeError):
             x.neg(out=x, backend="meta")
-        for key in ("invalid", "cuda"):
+        self.assertEqual(arvon.explain("neg", x, backend="cuda")["kernel"], "cuda.cutensor.neg.staged")
+        for key in ("invalid", "metal"):
             with self.assertRaises(ValueError):
                 x.neg(backend=key)
         self.assertEqual(x.tolist(), [[1], [2]])

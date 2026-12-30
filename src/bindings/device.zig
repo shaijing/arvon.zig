@@ -38,17 +38,40 @@ pub fn Api(comptime T: type) type {
 
         /// Device-to-device assignment uses a snapshot because two imported
         /// buffers can alias even if the two Python owners are unrelated.
-        pub fn assign(obj: Object, out: *const Layout, src: Buffer, input: *const Layout) !void {
+        pub fn assign(comptime op: core.dispatch.Operator, obj: Object, out: *const Layout, src: Buffer, input: *const Layout) !void {
             const dst = try T.header(obj).resource();
             const dev = core.Device{ .location = dst.location };
-            if (src.location == .cpu) return dev.copy(dst, out, src, input);
-            if (!src.location.eql(dst.location)) return error.DeviceMismatch;
-            var tmp = try dev.allocate(input.nbytes());
-            defer tmp.deinit(core.memory.allocator);
+            if (src.location != .cpu and !src.location.eql(dst.location)) return error.DeviceMismatch;
+            var axes: Layout.Spill = undefined;
+            const expanded = input.broadcastTo(out.dims(), &axes) orelse return error.IncompatibleShape;
+            if (dst.location == .metal and src.location == .cpu) return dev.copy(dst, out, src, &expanded);
+
+            // Snapshot before broadcasting so a fill uploads just one element.
+            var tmp: ?core.Storage = null;
+            defer if (tmp) |*storage| storage.deinit(core.memory.allocator);
             var spill: Layout.Spill = undefined;
-            const dense = Layout.dense(input.dtype, input.dims(), &spill);
-            try dev.copy(tmp.buffer().?, &dense, src, input);
-            return dev.copy(dst, out, tmp.buffer().?, &dense);
+            var dense: Layout = undefined;
+            var layout = input;
+            var buffer = src;
+            if (src.location == .cpu or dst.overlaps(out, src, input)) {
+                tmp = try dev.allocate(input.nbytes());
+                buffer = tmp.?.buffer().?;
+                dense = Layout.dense(input.dtype, input.dims(), &spill);
+                try dev.copy(buffer, &dense, src, input);
+                layout = &dense;
+            }
+            if (dst.location == .metal) {
+                const broadcast = layout.broadcastTo(out.dims(), &axes) orelse return error.IncompatibleShape;
+                return dev.copy(dst, out, buffer, &broadcast);
+            }
+            var call = try core.dispatch.Call(op).init(out, layout, .{
+                .mode = .inplace,
+                .lhs = dst.location,
+                .rhs = dst.location,
+                .dst = dst.location,
+            });
+            defer call.deinit();
+            try call.executeResident(try call.select(out), out, dst, buffer, dst);
         }
 
         pub fn copyHost(t: Type, view: Host, shape: []const isize) Object {

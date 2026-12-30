@@ -159,9 +159,9 @@ assert (-out).sum() == 20
 - 默认根据输入的 Storage 选择设备。`backend="meta"` 只推断形状和 dtype，
   不执行数值计算，不能搭配 `out`，也不会检测除零等数据相关错误。
 - Linux 上可用 `arvon.cuda_available()` 检查 CUDA 运行时、cuBLAS 和 GPU。
-  `arvon.matmul(x, y, backend="cuda")` 支持同类型的 float16、bfloat16、
-  float32 和 float64 输入。每次调用将主机数据传至 GPU，计算完成后同步拷回。
-  如果两侧输入已在同一 CUDA 设备，`x @ y` 会直接使用显存并将结果留在该设备。
+  使用 `uv sync --extra cuda` 安装[完整算子依赖](docs/cuda.md#张量算子)。
+  对 CPU 张量显式传入 `backend="cuda"` 会上传输入并同步拷回结果。
+  同一 CUDA 设备上的张量直接使用显存，张量结果留在该设备。
 - 一元和二元方法提供尾缀为 `_` 的原地版本。整数输入的 `sqrt`、`exp`、
   `log` 提升为 float64，复数的 `abs` 返回对应精度的实数。
 - CPU 二元内核对适用的同类型连续区间使用 SIMD，大数组会分段并行。
@@ -179,7 +179,9 @@ ARVON_NUM_THREADS=8 .venv/bin/python benchmarks/bench_dispatch.py
 `Tensor.device` 返回 `"cpu"`、`"cuda:0"` 或 `"metal:0"` 等位置。
 `.to(device)`、`.cpu()`、`.cuda(index)` 和 `.metal()` 执行同步传输。
 同设备默认返回原对象，可用 `copy=True` 请求独立副本。跨设备运算需要显式搬移数据。
-目前 CPU 覆盖全部 18 个原语。常驻 CUDA 支持同类型浮点矩阵乘法，Metal 使用默认设备上的
+CPU 和 CUDA 都注册了 18 个原语。CUDA 的逐元素运算、归约和矩阵乘法支持
+float16、bfloat16、float32 和 float64，包括混合浮点输入。整数和复数计算请使用 CPU。
+CUDA 的 `fill_` 和同类型 `copy_` 也支持非浮点张量。Metal 使用默认设备上的
 MPS 执行 float32 矩阵乘法。设备张量支持视图和写入，求导和自动精度转换限于 CPU 张量。
 
 ```python
@@ -580,12 +582,12 @@ Linux x86_64 和 aarch64 可按需安装 CUDA 13 用户态库。默认安装不�
 |---|---|
 | `uv sync --extra cublas` | CUDA Runtime、cuBLAS、cuBLASLt 和 NVRTC，适用于张量矩阵乘法 |
 | `uv sync --extra cudnn` | `cublas` 组及 cuDNN |
-| `uv sync --extra cuda` | `cudnn` 组及其余已绑定的 CUDA 用户态库，包括 cuFFT、cuSOLVER、NCCL 和 cuTENSOR |
+| `uv sync --extra cuda` | `cudnn` 组及其余已绑定的 CUDA 用户态库，包括 cuFFT、cuSOLVER、NCCL、NPP 和 cuTENSOR |
 
 也可用 `python -m pip install '.[cuda]'` 从源码安装。Python 扩展自动发现当前环境中的 CUDA wheel，按库优先使用已加载的兼容版本和 wheel，缺少的组件再从系统查找。安装后即可调用 `arvon.cuda_available()` 或创建 CUDA 张量。使用自定义目录或仅使用系统库时，请参考[加载策略](docs/cuda.md#使用-nvidia-wheel-或独立目录)。
 
 通过 `@import("arvon").cuda` 创建流、记录事件、分配页锁定主机内存，或用 NVRTC 编译 CUDA C++ 并加载自定义内核。
-Linux 下按需加载 16 个 CUDA 动态库。Python 可用 `arvon.cuda_libraries("nvrtc", "cufft")` 检查指定组件，
+Linux 下按需加载 17 个 CUDA 动态库。Python 可用 `arvon.cuda_libraries("nvrtc", "cufft")` 检查指定组件，
 或用 `arvon.cuda_libraries()` 查看全部组件。
 [CUDA 运行时指南](docs/cuda.md) 包含库清单、路径策略、Zig 示例与多流同步说明。
 Python 的张量运算仍同步返回。
@@ -871,5 +873,5 @@ uv run --isolated --no-project --python 3.14 --with "$wheel" \
 - `src/ops/` 声明内置原语并完成抽象求值。
 - `src/core/iterator.zig` 合并可连续遍历的轴，为二元内核生成带步长的区间。
 - `src/kernels/cpu/` 实现 CPU 数值内核、SIMD 和并行分段。
-- `src/kernels/cuda/` 和 `src/kernels/metal/` 注册 cuBLAS 和 MPS 矩阵乘法实现。
-- `src/root.zig` 汇总 Zig 公共接口与测试入口。标量计算和归约由 CPU 内核实现。
+- `src/kernels/cuda/` 和 `src/kernels/metal/` 分别注册 NVIDIA 库算子和 MPS 矩阵乘法。
+- `src/root.zig` 汇总 Zig 公共接口与测试入口。

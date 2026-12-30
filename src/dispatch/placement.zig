@@ -22,7 +22,7 @@ pub fn resolve(input: ?Location, other: ?Location, output: ?Location, request: i
         .cuda => .cuda,
         .metal => .metal,
     };
-    // The legacy cuBLAS entry explicitly stages CPU inputs and outputs.
+    // Explicit CUDA requests can stage CPU inputs and outputs.
     if (backend != natural and !(backend == .cuda and location == .cpu)) return error.DeviceMismatch;
     return .{ .backend = backend, .location = location };
 }

@@ -4,6 +4,24 @@
 
 Linux 上通过 `libcudart.so` 和 `libcuda.so.1` 按需加载符号，Zig 程序需要链接 libc。加载 PTX、cubin 或 fatbin 不依赖 cuBLAS，也不需要在构建 arvon 时安装 nvcc。Python 的 `arvon.cuda_available()` 仍检查矩阵乘法所需的 cuBLAS。以下接口用于 Zig，Python 张量运算继续同步返回。
 
+## 张量算子
+
+使用 `uv sync --extra cuda` 安装计算库。用 `arvon.cuda_libraries("cudnn", "cutensor", "npps")` 检查扩展符号。缺少所需库时调用会报错，显式 CUDA 请求不会改在 CPU 上计算。
+
+| 原语 | 使用的库 |
+|---|---|
+| `matmul` | cuBLAS，混合浮点输入先由 cuDNN 转换 |
+| `add`、`sub`、`mul` | cuDNN |
+| `sum`、`sum_squares`、`mean`、`min`、`max` | cuDNN |
+| `neg`、`sqrt`、`exp`、`log` | cuTENSOR |
+| `abs` | NPP |
+| `div`、`floor_divide` | NPP 除法和 cuDNN 除零检查，向下取整还使用 cuTENSOR |
+| `fill_`、`copy_` | CUDA Runtime，支持同类型设备拷贝和广播 |
+
+计算支持 float16、bfloat16、float32 和 float64。逐元素运算将低精度输入扩展到 float32，归约使用 float64 累加，类型转换由 cuDNN 完成。张量结果写回前按前端推导的类型转换。矩阵乘法使用 cuBLAS 的相应输入类型，半精度和 BF16 以 float32 累加。逐元素运算和归约的输入元素数上限为 `2^31 - 1`。
+
+常驻张量的非连续布局在设备端整理。归约按保留轴和归约轴分组，支持多轴和 `keepdim`。全量标量归约只回传一个值。除法写入前回传最小绝对值，以便发现正负零时抛出 `ZeroDivisionError` 并保留原输出。CPU 张量可通过 `backend="cuda"` 显式请求暂存式计算。
+
 ## 按需加载 CUDA 动态库
 
 [加载器](../src/runtime/cuda/loader.zig) 的组件划分和路径策略参考本地 `cuda-rust/cuda-bindings`。Linux 下按库名加载并缓存句柄，[Zig 绑定](../src/runtime/cuda/bindings.zig) 提供下表中的常用 C API。构建扩展时无需安装 CUDA SDK。NVTX 3 在参考项目中通过头文件编译，未列入动态库。
@@ -15,7 +33,8 @@ Linux 上通过 `libcudart.so` 和 `libcuda.so.1` 按需加载符号，Zig 程�
 | `cublas`、`cublaslt` | 批量 GEMM、矩阵布局、矩阵乘法描述符和执行 |
 | `curand`、`cufft` | 伪随机数生成器、均匀和正态分布、实数和复数 FFT |
 | `cusparse`、`cusolver`、`cusolvermg` | CSR 稀疏矩阵与向量乘法、单精度 Cholesky 分解、多 GPU 设备选择 |
-| `cudnn`、`cutensor` | cuDNN 后端描述符和执行、cuTENSOR 张量描述符与计算类型 |
+| `cudnn`、`cutensor` | cuDNN 张量转换、二元运算、归约和后端描述符，cuTENSOR 一元运算与执行计划 |
+| `npps` | NPP 13 信号处理、绝对值和除法 |
 | `nccl` | 通信器初始化、分组调用、AllReduce、AllGather |
 | `cupti`、`cufile` | 时间戳、活动跟踪、文件和缓冲区注册、直接读写 |
 

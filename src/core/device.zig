@@ -118,8 +118,17 @@ pub const Device = struct {
         const from = try address(src);
         const direction: cuda_api.Copy = if (src.location == .cpu) .upload else if (dst.location == .cpu) .download else .local;
         const run = CopyRun.init(out, in, scope.cuda != null);
+        // Materialize leading broadcast axes by doubling a packed prefix.
+        // A scalar fill then needs only logarithmically many CUDA copies.
+        var count = in.len();
+        if (dst.location == .cuda and out.isContiguous() and std.mem.eql(isize, out.dims(), in.dims())) {
+            for (in.dims(), in.steps()) |dim, stride| {
+                if (dim > 1 and stride != 0) break;
+                count /= @intCast(dim);
+            }
+        }
         var i: usize = 0;
-        while (i < in.len()) : (i += run.items) {
+        while (i < count) : (i += run.items) {
             const dest = to + @as(usize, @intCast(out.position(i)));
             const source = from + @as(usize, @intCast(in.position(i)));
             if (scope.cuda) |active| {
@@ -132,7 +141,16 @@ pub const Device = struct {
                 @memcpy(dest[0..run.bytes], source[0..run.bytes]);
             }
         }
-        if (scope.cuda) |active| try active.synchronizeDefault();
+        if (scope.cuda) |active| {
+            const start = to + @as(usize, @intCast(out.offset));
+            var filled = count * out.dtype.width();
+            while (filled < out.nbytes()) {
+                const amount = @min(filled, out.nbytes() - filled);
+                try active.copyBytes(start + filled, start, amount, .local);
+                filled += amount;
+            }
+            try active.synchronizeDefault();
+        }
     }
 };
 

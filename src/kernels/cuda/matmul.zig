@@ -7,7 +7,8 @@ const CudaView = @import("../../core/view.zig").View(.cuda);
 const matrix = @import("../device_matrix.zig");
 const cuda = @import("../../runtime/cuda.zig");
 const blas = @import("cublas.zig");
-pub const Error = @import("../../core/resource.zig").Error;
+const tensor = @import("tensor.zig");
+pub const Error = @import("../../dispatch/kernel_api.zig").KernelError;
 
 pub fn available() bool {
     const scope = cuda.Scope.current() catch return false;
@@ -15,58 +16,39 @@ pub fn available() bool {
     return true;
 }
 
-fn upload(scope: cuda.Scope, src: View, workspace: []u8) Error![*]u8 {
-    const target = try scope.allocate(src.nbytes());
-    errdefer scope.free(target);
-    const origin = if (src.isContiguous()) src.first() else blk: {
-        // Pack in logical order before batch broadcasting. This also handles
-        // negative and non-element-aligned host strides.
-        if (workspace.len < src.nbytes()) return error.InvalidOperation;
-        const width = src.layout.dtype.width();
-        for (0..src.len()) |i| @memcpy(workspace[i * width ..][0..width], src.bytesAt(i)[0..width]);
-        break :blk workspace.ptr;
-    };
-    try scope.copyBytes(target, origin, src.nbytes(), .upload);
-    return target;
-}
-
 pub fn runStaged(dst: View, a: View, b: View, workspace: []u8) Error!void {
-    const scope = try cuda.Scope.current();
-    const api = try blas.get(scope);
-    if (dst.len() == 0) return;
-    var spill: matrix.Spill = undefined;
-    const plan = matrix.normalizedPlan(dst.layout, a.layout, b.layout, &spill);
-    if (plan.inner == 0) {
-        @memset(@constCast(dst.first()[0..dst.nbytes()]), 0);
-        return;
-    }
-    const da = try upload(scope, a, workspace);
-    defer scope.free(da);
-    const db = try upload(scope, b, workspace);
-    defer scope.free(db);
-    const dc = try scope.allocate(dst.nbytes());
-    defer scope.free(dc);
-    try launch(scope, api, &plan, da, db, dc);
-    try scope.copyBytes(@constCast(dst.first()), dc, dst.nbytes(), .download);
+    return run(dst, a, b, workspace);
 }
 
 pub fn runResident(dst: CudaView, a: CudaView, b: CudaView) Error!void {
-    const scope = try cuda.Scope.enter(dst.data.location.cuda);
+    return run(dst, a, b, &.{});
+}
+
+fn run(dst: anytype, a: @TypeOf(dst), b: @TypeOf(dst), workspace: []u8) Error!void {
+    const resident = @TypeOf(dst).target == .cuda;
+    const scope = if (resident) try cuda.Scope.enter(dst.data.location.cuda) else try cuda.Scope.current();
     defer scope.exit();
     const api = try blas.get(scope);
     if (dst.len() == 0) return;
-    const dc = @as([*]u8, @ptrCast(dst.data.handle)) + @as(usize, @intCast(dst.layout.offset));
-    const dims = a.dims();
-    if (dims[dims.len - 1] == 0) {
+    var scratch = tensor.Scratch{ .scope = scope, .workspace = workspace };
+    defer scratch.deinit();
+    errdefer scope.synchronizeDefault() catch {};
+    const dtype = dst.layout.dtype;
+    const dc = if (resident) tensor.address(dst) else try scratch.alloc(dtype, dst.len());
+    if (a.dims()[a.dims().len - 1] == 0) {
         try scope.zero(dc, dst.nbytes());
-        return scope.synchronizeDefault();
+        try scope.synchronizeDefault();
+    } else {
+        const da = try scratch.input(a, a.layout, dtype);
+        const db = try scratch.input(b, b.layout, dtype);
+        // Batch strides refer to the packed, promoted operands.
+        var spill: matrix.Spill = undefined;
+        const left = Layout.dense(dtype, a.dims(), &spill.left);
+        const right = Layout.dense(dtype, b.dims(), &spill.right);
+        const plan = matrix.Plan.initPrepared(left, right, dtype, dst.dims(), &spill.plan);
+        try launch(scope, api, &plan, da, db, dc);
     }
-    var spill: matrix.Spill = undefined;
-    var inputs = try matrix.Operands.init(.cuda, dst, a, b, &spill);
-    defer inputs.deinit();
-    const da = @as([*]const u8, @ptrCast(inputs.left.buffer.handle)) + inputs.left.offset;
-    const db = @as([*]const u8, @ptrCast(inputs.right.buffer.handle)) + inputs.right.offset;
-    try launch(scope, api, &inputs.plan, da, db, dc);
+    if (!resident) try scope.copyBytes(@constCast(dst.first()), dc, dst.nbytes(), .download);
 }
 
 fn launch(scope: cuda.Scope, api: *const blas.Api, plan: *const matrix.Plan, da: [*]const u8, db: [*]const u8, dc: [*]u8) Error!void {

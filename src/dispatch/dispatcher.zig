@@ -211,13 +211,13 @@ pub fn Call(comptime op: Operator) type {
             return .{ .data = view.data, .layout = layout };
         }
 
-        pub fn deviceOutput(self: *const Self, dst: *const Layout, out: Buffer, a: Buffer, b: ?Buffer) !OutputMode {
+        pub fn deviceOutput(self: *const Self, dst: *const Layout, out: Buffer, a: ?Buffer, b: ?Buffer) !OutputMode {
             if (!self.target.resident() or !out.location.eql(self.target.location)) return error.DeviceMismatch;
             if (!out.writable) return error.ReadOnly;
             try validateOutput(&self.output, dst, self.mode);
             try out.validate(dst);
             if (!dst.isContiguous() or !out.aligned(dst) or dst.dtype != self.output.dtype) return .temporary;
-            if (out.overlaps(dst, a, self.left())) return .temporary;
+            if (a) |lhs| if (out.overlaps(dst, lhs, self.left())) return .temporary;
             if (b) |rhs| if (out.overlaps(dst, rhs, self.right().?)) return .temporary;
             return .direct;
         }
@@ -239,6 +239,7 @@ pub fn Call(comptime op: Operator) type {
                     (self.left().dtype == lhs.layout.dtype and d.overlaps(lhs)) or
                     (self.right().?.dtype == rhs.?.layout.dtype and d.overlaps(rhs.?));
             }
+            if (self.target.backend != .cpu and !dst.isContiguous()) return true;
             const a = self.input(0, lhs);
             const b = if (rhs) |v| self.input(1, v) else null;
             return switch (schema.kind) {
@@ -254,6 +255,17 @@ pub fn Call(comptime op: Operator) type {
         pub fn scalar(self: *const Self, a: View) !Result {
             if (self.meta or self.target.resident()) return error.InvalidOperation;
             return kernels.scalar(op, self.target.backend, a, &self.detail);
+        }
+
+        pub fn scalarResident(self: *const Self, a: Buffer) !Result {
+            if (self.meta or !self.target.resident()) return error.InvalidOperation;
+            switch (self.target.backend) {
+                .cpu => return error.DeviceMismatch,
+                inline else => |backend| {
+                    const V = @import("../core/view.zig").View(backend);
+                    return kernels.scalar(op, backend, try V.device(self.left(), a, false), &self.detail);
+                },
+            }
         }
 
         pub inline fn outputLayout(self: *const Self, spill: ?*Layout.Spill) Layout {

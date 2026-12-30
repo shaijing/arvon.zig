@@ -1,6 +1,6 @@
 # Arvon 算子注册与分发设计
 
-**实现状态**　内置 18 个原语已迁入两张注册表。编译期根据内核注册项生成覆盖表。CPU 全部覆盖，CUDA 和 Metal 部分支持矩阵乘法。第 1 节列出实现入口与边界，第 9 节列出验收条件。文中的简化 Zig 片段用于解释接口，公开 Python 示例见第 7 节和 [README](../README.md)。
+**实现状态**　内置 18 个原语已迁入两张注册表。编译期根据内核注册项生成覆盖表。CPU 全部覆盖，CUDA 为全部 18 个原语提供部分覆盖，Metal 部分支持矩阵乘法。第 1 节列出实现入口与边界，第 9 节列出验收条件。文中的简化 Zig 片段用于解释接口，公开 Python 示例见第 7 节和 [README](../README.md)。
 
 **Primitive Registry 负责前端定义，Kernel Registry 负责后端实现。** 前端为每个原语定义一次语义。每个后端都要逐项实现并验证前端声明的能力。后端可以选择不同算法，但必须遵守相同的输入输出、精度、别名、写入和错误约定。
 
@@ -326,7 +326,7 @@ flowchart TD
 | 纯元数据或视图 | 该路径只计算描述符或共享存储，无需数值内核。若 `reshape` 需要复制，复制路径仍须有后端支持 |
 | 部分支持或缺失 | 记录尚未覆盖的算子、dtype、布局或调用模式。其他后端已有实现无法补足本后端的缺口 |
 
-CUDA 的两个 cuBLAS 候选和 Metal 的 MPS 候选均为 `partial`，其余未注册的原语自动标为 `missing`。请求未覆盖的后端会明确报错，禁止静默改用 CPU。
+CUDA 为计算原语注册常驻和暂存两种候选，为写入原语注册常驻候选，详见[依赖与类型范围](cuda.md#张量算子)。CUDA 和 Metal 的已注册候选均为 `partial`，未注册的组合自动标为 `missing`。请求未覆盖的后端会明确报错，禁止静默改用 CPU。
 
 **编译期检查与运行时验证**　`comptime` 能检查注册项存在、签名、优先级和覆盖声明匹配，任意 `probe` 条件能否覆盖所有合法输入还需要测试。由前端提供共用测试用例，每个后端运行同一组用例，核对抽象求值结果、数值误差、输出身份、别名和失败后的写入状态。测试单独记录缺少设备或运行库导致的跳过。
 
@@ -336,9 +336,7 @@ CUDA 的两个 cuBLAS 候选和 Metal 的 MPS 候选均为 `partial`，其余未
 |---|---|---|
 | float32 的 `[M, 0] @ [0, N]` 返回形状为 `[M, N]` 的全零结果 | 支持 | 支持 |
 | 可写的 `out` 与输入重叠时，保留原输入直到计算结束，返回原输出对象 | 通过临时输出支持 | 通过临时输出支持 |
-| float32 与 float64 相乘按类型提升规则返回 float64 | 支持 | 缺失，当前 cuBLAS 适配器要求输入输出同类型 |
-
-要补齐最后一项，CUDA 后端需按前端的 `TypePlan` 完成转换或提供其他内核。前端保留统一的提升规则。
+| float32 与 float64 相乘按类型提升规则返回 float64 | 支持 | cuDNN 提升输入类型后调用 cuBLAS |
 
 #### 按什么粒度注册
 
@@ -349,7 +347,7 @@ CUDA 的两个 cuBLAS 候选和 Metal 的 MPS 候选均为 `partial`，其余未
 | `(add, cpu) → Cpu(.add)` | [binary.run](../src/kernels/cpu/binary.zig) | TensorIterator、SIMD 前缀、标量尾部、混合 dtype 及可失败写入前的检查。其他二元原语用同一个工厂生成各自的条目 |
 | `(sum, cpu) → Cpu(.sum)` | [reduction.run](../src/kernels/cpu/reduction.zig) | 归约迭代与累加策略。按 Schema 区分宽标量返回和 Tensor 输出 |
 | `(matmul, cpu) → Cpu(.matmul)` | [matmul.run](../src/kernels/cpu/matmul.zig) | 空输出、K 为零、[GEMM](../src/kernels/cpu/gemm.zig) 与通用乘法。GEMM 继续管理小矩阵、分块、打包、线程池和自动调优 |
-| `(matmul, cuda) → cuda.cublas.staged` | [CUDA matmul](../src/kernels/cuda/matmul.zig) | 接受主机输入，按需整理步长、上传、执行 cuBLAS 和回传。要求支持的同类型实浮点输入输出 |
+| `(matmul, cuda) → cuda.cublas.staged` | [CUDA matmul](../src/kernels/cuda/matmul.zig) | 接受主机输入，按需整理步长、上传、执行 cuBLAS 和回传。支持混合实浮点输入 |
 | `(matmul, cuda) → cuda.cublas.resident` | [CUDA matmul](../src/kernels/cuda/matmul.zig) | 在同一设备内计算，按需整理输入和临时输出 |
 | `(matmul, metal) → metal.mps` | [Metal matmul](../src/kernels/metal/matmul.zig) | 通过 MPS 执行常驻 float32 矩阵乘法 |
 
@@ -370,7 +368,7 @@ pub const entries = .{ Cpu(.add), Cpu(.sum), Cpu(.matmul) };
 const catalog = cpu.entries ++ cuda.entries ++ metal.entries;
 ```
 
-[CUDA Runtime](../src/runtime/cuda.zig) 按需加载，分配、复制、DLPack 同步和矩阵乘法共用设备作用域。[cuBLAS](../src/kernels/cuda/cublas.zig) 按设备编号和主上下文 ID 独占借用句柄，最多缓存 8 个空闲句柄。每个句柄可复用专用流，同步返回前等待此流，详见[流、事件与内核启动](cuda.md)。无法确认主上下文身份时仅使用一次，执行失败的句柄也会销毁。CUDA 和 Metal 共用[矩阵输入整理与批次规划](../src/kernels/device_matrix.zig)。
+[CUDA Runtime](../src/runtime/cuda.zig) 按需加载，分配、复制、DLPack 同步和矩阵乘法共用设备作用域。[cuBLAS](../src/kernels/cuda/cublas.zig) 按设备编号和主上下文 ID 独占借用句柄，最多缓存 8 个空闲句柄。每个句柄可复用专用流，同步返回前等待此流，详见[流、事件与内核启动](cuda.md)。无法确认主上下文身份时仅使用一次，执行失败的句柄也会销毁。CUDA 的[输入整理与类型转换](../src/kernels/cuda/tensor.zig)由逐元素、归约和矩阵乘法共享，CUDA 和 Metal 共用[矩阵批次规划](../src/ops/matmul.zig)。
 
 #### 查询、选择和执行
 
@@ -436,7 +434,7 @@ fn Bucket(comptime op: Operator, comptime backend: Backend) type {
 | 调用 | 输入存储 | 执行实现 | 输出存储 |
 |---|---|---|---|
 | 当前默认 `a @ b` | CPU | CPU | CPU |
-| 当前显式 [CUDA matmul](../src/kernels/cuda/matmul.zig) | CPU | CUDA，临时上传并回传 | CPU |
+| 显式请求 [CUDA 计算](cuda.md#张量算子) | CPU | CUDA，临时上传并回传 | CPU |
 | `a @ b`，两者常驻同一 CUDA 设备 | CUDA | CUDA，直接借用设备内存 | 同一 CUDA 设备 |
 | `a @ b`，两者常驻兼容的 Metal 设备且有可用内核 | Metal | Metal | 同一 Metal 设备 |
 
@@ -445,7 +443,7 @@ fn Bucket(comptime op: Operator, comptime backend: Backend) type {
 ### 6.3 Backend Fallback 与失败边界
 
 1. 先完成参数校验和语义推导。形状错误、只读目标或非法类型转换直接报错。
-2. 确定执行后端。默认按输入存储推导，跨设备操作需显式传输。CPU 张量可以显式请求暂存式 CUDA matmul。
+2. 确定执行后端。默认按输入存储推导，跨设备操作需显式传输。CPU 张量可以显式请求暂存式 CUDA 计算。
 3. 在选定后端内按优先级过滤候选。相同结果语义的候选可交给调优器选择。硬件能力、精度与确定性约束优先于速度。
 4. 候选全部明确拒绝且尚未执行时，查询选定后端的 `fallback`。回退使用同一组内排在最后的候选，不能重新发起选择或改变后端。当前没有启用递归分解，全部候选拒绝即报错。
 5. 显式 CUDA 请求禁止静默切换到 CPU。区分 `UnsupportedBackend`、`CudaUnavailable`、`CudaFailure`。设备故障或已产生副作用后停止执行。

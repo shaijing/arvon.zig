@@ -58,7 +58,7 @@ pub fn Api(comptime T: type) type {
             if (!checkWritable(obj)) return false;
             if (T.location(obj) != .cpu) {
                 const source = core.device.Buffer.host(src) catch |err| return failedWrite(err);
-                return writeDevice(obj, &layout, source, src.layout);
+                return writeDevice(op, obj, &layout, source, src.layout);
             }
             const dst = T.header(obj).borrow(&layout);
             var plan = core.dispatch.Call(op).init(&layout, src.layout, .{ .mode = .inplace }) catch |err| return failedWrite(err);
@@ -89,11 +89,9 @@ pub fn Api(comptime T: type) type {
             return write(obj, .fill, dst, src);
         }
 
-        fn writeDevice(obj: Object, dst: *const Layout, src_buf: core.device.Buffer, src: *const Layout) bool {
+        fn writeDevice(comptime op: core.dispatch.Operator, obj: Object, dst: *const Layout, src_buf: core.device.Buffer, src: *const Layout) bool {
             if (!checkWritable(obj)) return false;
-            var spill: Layout.Spill = undefined;
-            const broadcast = src.broadcastTo(dst.dims(), &spill) orelse return failedWrite(error.IncompatibleShape);
-            T.Devices.assign(obj, dst, src_buf, &broadcast) catch |err| return failedWrite(err);
+            T.Devices.assign(op, obj, dst, src_buf, src) catch |err| return failedWrite(err);
             return true;
         }
 
@@ -119,7 +117,7 @@ pub fn Api(comptime T: type) type {
                     _ = pyz.fail(py.PyExc_ValueError, "device copy requires matching devices and dtypes");
                     return false;
                 }
-                return writeDevice(obj, &dst, resident, &layout);
+                return writeDevice(.copy, obj, &dst, resident, &layout);
             }
             const src = h.borrow(&layout);
             if (layout.dtype == dst.dtype) return write(obj, .copy, dst, src);
