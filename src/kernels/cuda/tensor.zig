@@ -15,7 +15,6 @@ const Dnn = @import("cudnn.zig");
 const pointwise = @import("pointwise.zig");
 const Ptr = [*]u8;
 const Error = api.KernelError;
-pub const directScalar = pointwise.directScalar;
 
 pub const Scratch = struct {
     scope: cuda.Scope,
@@ -277,6 +276,15 @@ pub fn Kernel(comptime id: api.Operator) type {
         pub const backend = api.Backend.cuda;
         pub const coverage = api.Coverage.partial;
         pub const name = "cuda." ++ library ++ "." ++ @tagName(id) ++ ".resident";
+
+        pub fn policy(_: DType, out: ?DType) api.Policy {
+            // Binary kernels perform their own checked conversion before writeback.
+            return .{ .temporary_dtype = if (kind == .binary) out else null };
+        }
+
+        pub fn directScalar(dtype: DType, index: usize) bool {
+            return kind == .binary and pointwise.directScalar(op, dtype, index);
+        }
 
         pub fn probe(q: *const api.Query(op)) ?api.RejectReason {
             if (kind == .binary and q.inputs[1].len() != q.inputs[0].len()) return .layout;

@@ -66,7 +66,7 @@ pub fn Api(comptime T: type) type {
             }
             const dest = core.dispatch.Operand{ .layout = out, .buffer = dst };
             const source = core.dispatch.Operand{ .layout = layout, .buffer = buffer };
-            var call = try core.dispatch.plan(op, .{ dest, source }, dest, .{ .mode = .inplace });
+            var call = try core.dispatch.plan(op, .{ dest, source }, .inplace, .{});
             defer call.deinit();
             try call.run(null);
         }

@@ -2,10 +2,12 @@
 const std = @import("std");
 const api = @import("../../dispatch/kernel_api.zig");
 const matmul = @import("matmul.zig");
-const device = @import("../../core/device.zig");
+const transfer = @import("../transfer.zig");
 const tensor = @import("tensor.zig");
 const shared = @import("shared.zig");
 const Layout = @import("../../core/layout.zig").Layout;
+const DType = @import("../../dtype.zig").DType;
+const frontend = @import("../../dispatch/registry.zig");
 const View = @import("../../core/view.zig").View(.metal);
 
 pub fn castInto(dst: View, src: View) api.KernelError!void {
@@ -16,7 +18,7 @@ pub fn castInto(dst: View, src: View) api.KernelError!void {
 
 pub fn Kernel(comptime op: api.Operator) type {
     return switch (op) {
-        .fill, .copy => Transfer(op),
+        .fill, .copy => transfer.Kernel(.metal, op),
         .matmul => Numeric(MpsMatmul),
         else => Numeric(tensor.Kernel(op)),
     };
@@ -29,6 +31,15 @@ fn Numeric(comptime Native: type) type {
         pub const backend = api.Backend.metal;
         pub const coverage = api.Coverage.partial;
         pub const name = Native.name;
+
+        pub fn policy(input: DType, out: ?DType) api.Policy {
+            var result: api.Policy = .{};
+            if (frontend.get(op).kind == .reduction and tensor.supportsFloat(input))
+                result.accumulator = .{ .dtype = .float32 };
+            // A checked lane can fail after other lanes have written.
+            if (out) |d| result.stage = (!d.isFloat() and !d.isComplex()) or (op == .div and d.isComplex());
+            return result;
+        }
 
         fn native(inputs: api.Inputs(op, *const Layout), dst: *const Layout) bool {
             if (tensor.supportsFloat(dst.dtype)) {
@@ -54,25 +65,6 @@ fn Numeric(comptime Native: type) type {
             for (&layouts, args.inputs) |*l, v| l.* = v.layout;
             if (native(layouts, args.output.layout)) return Native.run(args);
             return shared.run(op, args);
-        }
-    };
-}
-
-fn Transfer(comptime id: api.Operator) type {
-    return struct {
-        pub const op = id;
-        pub const backend = api.Backend.metal;
-        pub const coverage = api.Coverage.partial;
-        pub const name = "metal.runtime." ++ @tagName(op);
-
-        pub fn probe(q: *const api.Query(op)) ?api.RejectReason {
-            if (q.inputs[1].dtype != q.dst.dtype) return .dtype;
-            return null;
-        }
-
-        pub fn run(args: *const api.Prepared(op, backend)) api.KernelError!void {
-            const dev = device.Device{ .location = args.output.data.location };
-            try dev.copy(args.output.data, args.output.layout, args.inputs[1].data, args.inputs[1].layout);
         }
     };
 }

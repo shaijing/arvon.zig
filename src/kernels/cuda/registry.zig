@@ -1,36 +1,17 @@
 //! All CUDA kernels consume device views on the selected GPU.
 const api = @import("../../dispatch/kernel_api.zig");
 const matmul = @import("matmul.zig");
-
 const tensors = @import("tensor.zig");
-const device = @import("../../core/device.zig");
+const transfer = @import("../transfer.zig");
+
 pub fn Kernel(comptime op: api.Operator) type {
     return switch (op) {
-        .fill, .copy => Transfer(op),
+        .fill, .copy => transfer.Kernel(.cuda, op),
         .matmul => Cublas,
         else => tensors.Kernel(op),
     };
 }
 
-fn Transfer(comptime id: api.Operator) type {
-    return struct {
-        pub const op = id;
-        pub const backend = api.Backend.cuda;
-        pub const coverage = api.Coverage.partial;
-        pub const name = "cuda.runtime." ++ @tagName(op);
-
-        pub fn probe(q: *const api.Query(op)) ?api.RejectReason {
-            if (q.inputs[1].dtype != q.dst.dtype) return .dtype;
-            return null;
-        }
-
-        pub fn run(args: *const api.Prepared(op, backend)) api.KernelError!void {
-            const dev = device.Device{ .location = args.output.data.location };
-            try dev.copy(args.output.data, args.output.layout, args.inputs[1].data, args.inputs[1].layout);
-        }
-    };
-}
-pub const directScalar = tensors.directScalar;
 pub const castInto = tensors.castInto;
 pub const available = matmul.available;
 pub const clearIdleHandles = @import("handles.zig").clearIdleHandles;

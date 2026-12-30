@@ -2,6 +2,7 @@
 //! pointers and device handles are handed to the selected implementation
 //! only for the duration of submission.
 const Precision = @import("promotion.zig").Precision;
+const DType = @import("../dtype.zig").DType;
 const DeviceView = @import("../core/view.zig").View;
 const MatmulPlan = @import("../ops/matmul.zig").Plan;
 const ReductionPlan = @import("../ops/reduction.zig").Plan;
@@ -11,6 +12,15 @@ pub const Operator = @import("primitive.zig").Operator;
 pub const Backend = @import("primitive.zig").Backend;
 pub const Coverage = enum { full, partial, missing };
 pub const RejectReason = enum { dtype, layout };
+
+/// Optional kernel constraints applied before planning the output layout.
+/// Logical result types and alias checks remain common to all backends.
+pub const Policy = struct {
+    accumulator: ?Precision = null,
+    temporary_dtype: ?DType = null,
+    stage: bool = false,
+};
+
 pub const KernelError = error{
     InvalidOperation,
     UnsupportedBackend,

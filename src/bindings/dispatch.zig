@@ -13,6 +13,7 @@ const Obj = pyz.Object;
 
 pub fn failure(err: anyerror) Obj {
     return switch (err) {
+        error.ScalarConversion => null, // scalar.unbox set the Python exception.
         error.DeviceMismatch => pyz.fail(py.PyExc_ValueError, "tensor devices and backend must match; use .to(device) to move tensors explicitly"),
         error.MetalUnavailable => pyz.fail(py.PyExc_RuntimeError, "Metal or requested GPU unavailable"),
         error.MetalFailure => pyz.fail(py.PyExc_RuntimeError, "Metal execution failed"),
@@ -193,12 +194,29 @@ pub fn Api(comptime T: type) type {
             return .{ .layout = &h.layout, .buffer = try h.resource() };
         }
 
+        const WeakScalar = struct {
+            index: u1,
+            dtype: core.DType,
+            value: Obj,
+            out: Obj,
+            layout: core.Layout = undefined,
+            bytes: [16]u8 = undefined,
+
+            pub fn materialize(self: *@This(), dtype: core.DType) !D.Operand {
+                self.layout = core.Layout.dense(dtype, &.{}, null);
+                const view = scalarView(&self.bytes, &self.layout, self.value) orelse return error.ScalarConversion;
+                // Conversion can run Python after the output buffer was borrowed.
+                if (self.out != null and !T.header(self.out).writable) return error.ReadOnly;
+                return D.Operand.host(view);
+            }
+        };
+
         fn execute(comptime op: Operator, p: Params) Obj {
             const schema = comptime D.registry.get(op);
             const kind = schema.kind;
             const out = if (p.mode == .inplace) p.left else if (p.out == &py._Py_NoneStruct) null else p.out;
             const mode = if (out != null and p.mode != .inplace) D.Mode.out else p.mode;
-            var options = D.Options{ .mode = mode, .backend = backend(p.key) orelse return null, .keep = p.keep != 0 };
+            var options = D.Options{ .backend = backend(p.key) orelse return null, .keep = p.keep != 0 };
             const lhs = p.left != null and T.isTensor(p.left);
             const rhs = p.right != null and T.isTensor(p.right);
             for ([_]Obj{ if (!lhs) p.left else null, if (!rhs) p.right else null }) |foreign| {
@@ -228,58 +246,69 @@ pub fn Api(comptime T: type) type {
             }
             const owner = if (lhs) p.left else if (rhs) p.right else null;
             if (out != null and !T.isTensor(out)) return pyz.fail(py.PyExc_TypeError, "out must be a Tensor");
-            var av: ?D.AbstractValue = if (lhs) T.header(p.left).layout.abstractify() else if (borrowed) temporary.abstractify() else null;
-            var bv: ?D.AbstractValue = if (rhs) T.header(p.right).layout.abstractify() else null;
-            var lhs_axes: core.Shape.Axes = undefined;
-            var rhs_axes: core.Shape.Axes = undefined;
-            if (options.backend == .meta) {
-                if (av == null) av = abstractInput(p.left, &lhs_axes);
-                if (py.PyErr_Occurred() != null) return null;
-                if (bv == null and p.right != null) bv = abstractInput(p.right, &rhs_axes);
-                if (py.PyErr_Occurred() != null) return null;
+            const meta = options.backend == .meta;
+            const n = comptime schema.arity();
+            var inputs: [n]D.Operand = undefined;
+            var values: [n]D.AbstractValue = undefined;
+            var sizes: [n]core.Shape.Axes = undefined;
+            var missing: ?u1 = null;
+            // Eager calls borrow storage once. Only meta needs abstract inputs here.
+            inline for (0..n) |i| {
+                const obj = if (i == 0) p.left else p.right;
+                const tensor = if (i == 0) lhs else rhs;
+                if (tensor) {
+                    if (meta) {
+                        values[i] = T.header(obj).layout.abstractify();
+                    } else inputs[i] = operand(obj) catch |err| return failure(err);
+                } else if (i == 0 and borrowed) {
+                    if (meta) {
+                        values[i] = temporary.abstractify();
+                    } else inputs[i] = D.Operand.host(.{ .data = @ptrFromInt(origin), .layout = &temporary }) catch |err| return failure(err);
+                } else {
+                    const abstract = if (meta) abstractInput(obj, &sizes[i]) else null;
+                    if (meta and py.PyErr_Occurred() != null) return null;
+                    if (abstract) |value| {
+                        values[i] = value;
+                    } else if (kind == .binary and missing == null) {
+                        missing = i;
+                    } else return if (p.slot) pyz.notImplemented() else pyz.fail(py.PyExc_TypeError, "expected Tensor operands");
+                }
             }
-            if ((av == null and bv == null) or (kind != .binary and (av == null or (schema.arity() == 2 and bv == null)))) {
-                return if (p.slot) pyz.notImplemented() else pyz.fail(py.PyExc_TypeError, "expected Tensor operands");
+            var scalar_arg: WeakScalar = undefined;
+            const weak = if (kind == .binary) blk: {
+                const i = missing orelse break :blk @as(?*WeakScalar, null);
+                const other = if (i == 0) p.left else p.right;
+                const dtype = scalar.infer(other) orelse return if (p.slot and mode == .functional) pyz.notImplemented() else pyz.fail(py.PyExc_TypeError, "expected a numeric scalar or Tensor");
+                if (meta) values[i] = D.AbstractValue.scalar(dtype);
+                scalar_arg = .{ .index = i, .dtype = dtype, .value = other, .out = out };
+                break :blk &scalar_arg;
+            } else null;
+            if (kind == .reduction) {
+                const rank = if (meta) values[0].shape.rank else inputs[0].layout.shape.rank;
+                if (!axesFor(rank, p.dim, &options)) return null;
             }
-            if (kind == .binary and (av == null or bv == null)) {
-                const other = if (av == null) p.left else p.right;
-                const weak = scalar.infer(other) orelse return if (p.slot and mode == .functional) pyz.notImplemented() else pyz.fail(py.PyExc_TypeError, "expected a numeric scalar or Tensor");
-                if (av == null) av = D.AbstractValue.scalar(weak) else bv = D.AbstractValue.scalar(weak);
-            }
-            if (kind == .reduction and !axesFor(av.?.shape.rank, p.dim, &options)) return null;
             if (schema.autocast() != .none) {
                 options.precision = autocastDtype(if (owner != null) T.header(owner).storage.backing.location().backend() else .cpu);
                 if (py.PyErr_Occurred() != null) return null;
             }
-            if (options.backend == .meta) {
+            if (meta) {
                 if (p.explain) return pyz.fail(py.PyExc_ValueError, "meta does not select kernels");
                 var axes: core.Shape.Axes = undefined;
-                const inferred = D.infer(op, if (comptime schema.arity() == 2) .{ av.?, bv.? } else .{av.?}, options, &axes) catch |err| return failure(err);
+                const inferred = D.infer(op, values, mode, options, &axes) catch |err| return failure(err);
                 return metaResult(inferred.result);
             }
-            var inputs: [schema.arity()]D.Operand = undefined;
-            if (lhs) inputs[0] = operand(p.left) catch |err| return failure(err);
-            if (comptime schema.arity() == 2) {
-                if (rhs) inputs[1] = operand(p.right) catch |err| return failure(err);
-            }
-            if (borrowed) inputs[0] = D.Operand.host(.{ .data = @ptrFromInt(origin), .layout = &temporary }) catch |err| return failure(err);
-            var bytes: [16]u8 = undefined;
-            if (kind == .binary and (!lhs or !rhs)) {
-                const types = D.promotion.resolve(schema, &.{ av.?, bv.? }, null) catch |err| return failure(err);
-                const i = types.weak.?;
-                temporary = core.Layout.dense(types.inputs[i], &.{}, null);
-                const sv = scalarView(&bytes, &temporary, if (!lhs) p.left else p.right) orelse return null;
-                inputs[i] = D.Operand.host(sv) catch |err| return failure(err);
-                inputs[i].scalar_dtype = if (!lhs) av.?.dtype else bv.?.dtype;
-            }
             if (out != null and !T.checkWritable(out)) return null;
-            const dest = if (out != null) operand(out) catch |err| return failure(err) else null;
+            const dest: D.Output = switch (mode) {
+                .functional => .functional,
+                .inplace => .inplace,
+                .out => .{ .out = operand(out) catch |err| return failure(err) },
+            };
             if (p.explain) {
                 var axes: core.Shape.Axes = undefined;
-                const info = D.explain(op, inputs, dest, options, &axes) catch |err| return failure(err);
+                const info = D.explainWithScalar(op, inputs, dest, options, weak, &axes) catch |err| return failure(err);
                 return diagnostic(op, &info);
             }
-            var call = D.plan(op, inputs, dest, options) catch |err| return failure(err);
+            var call = D.planWithScalar(op, inputs, dest, options, weak) catch |err| return failure(err);
             defer call.deinit();
             if (core.cuda.isCapturing()) {
                 if (call.target != .cuda or call.destination != .direct) return pyz.fail(py.PyExc_RuntimeError, "CUDA graph capture requires a direct CUDA out= tensor");
@@ -318,12 +347,15 @@ pub fn Api(comptime T: type) type {
             const names = pyz.keywordNames(&.{ "operator", "input", "other", "dim", "keepdim", "out", "backend" });
             if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "sO|O$OpOO:explain", &names, &name, &p.left, &p.right, &p.dim, &p.keep, &p.out, &p.key) == 0) return null;
             const id = D.registry.lookup(std.mem.span(name)) orelse return pyz.fail(py.PyExc_ValueError, "unknown primitive");
-            const schema = D.registry.get(id);
-            if (schema.kind == .mutation or (p.right != null) != (schema.arity() == 2) or (schema.kind != .reduction and (p.keep != 0 or p.dim != null)))
-                return pyz.fail(py.PyExc_TypeError, "arguments do not match primitive signature");
-            return switch (id) {
-                inline else => |op| execute(op, p),
-            };
+            switch (id) {
+                inline else => |op| {
+                    const schema = comptime D.registry.get(op);
+                    if (schema.kind == .mutation or (p.right != null) != (schema.arity() == 2) or
+                        (schema.kind != .reduction and (p.keep != 0 or p.dim != null)))
+                        return pyz.fail(py.PyExc_TypeError, "arguments do not match primitive signature");
+                    return execute(op, p);
+                },
+            }
         }
 
         pub fn slots() []const py.PyType_Slot {
@@ -370,25 +402,22 @@ pub fn Api(comptime T: type) type {
             return struct {
                 fn call(obj: Obj, args: Obj, kwargs: Obj) callconv(.c) Obj {
                     var p = Params{ .left = if (module) null else obj };
-                    const object_args = if (module) "O" else "";
-                    const first: []const [:0]const u8 = if (module) &.{"input"} else &.{};
-                    const common: []const [:0]const u8 = &.{ "out", "backend" };
-                    const fmt = object_args ++ switch (schema.kind) {
-                        .unary => "|$OO",
-                        .reduction => "|Op$OO",
-                        else => "O|$OO",
-                    } ++ ":" ++ schema.name;
-                    const names = pyz.keywordNames(first ++ switch (schema.kind) {
-                        .unary => @as([]const [:0]const u8, &.{}),
-                        .reduction => @as([]const [:0]const u8, &.{ "dim", "keepdim" }),
-                        else => @as([]const [:0]const u8, &.{"other"}),
-                    } ++ common);
-                    const parsed = switch (schema.kind) {
-                        .unary => if (module) py.PyArg_ParseTupleAndKeywords(args, kwargs, fmt, &names, &p.left, &p.out, &p.key) else py.PyArg_ParseTupleAndKeywords(args, kwargs, fmt, &names, &p.out, &p.key),
-                        .reduction => if (module) py.PyArg_ParseTupleAndKeywords(args, kwargs, fmt, &names, &p.left, &p.dim, &p.keep, &p.out, &p.key) else py.PyArg_ParseTupleAndKeywords(args, kwargs, fmt, &names, &p.dim, &p.keep, &p.out, &p.key),
-                        else => if (module) py.PyArg_ParseTupleAndKeywords(args, kwargs, fmt, &names, &p.left, &p.right, &p.out, &p.key) else py.PyArg_ParseTupleAndKeywords(args, kwargs, fmt, &names, &p.right, &p.out, &p.key),
+                    // Keep each format fragment, its keywords and its C arguments together.
+                    const Names = []const [:0]const u8;
+                    const first = if (module)
+                        .{ .fmt = "O", .names = @as(Names, &.{"input"}), .refs = .{&p.left} }
+                    else
+                        .{ .fmt = "", .names = @as(Names, &.{}), .refs = .{} };
+                    const params = switch (schema.kind) {
+                        .unary => .{ .fmt = "|", .names = @as(Names, &.{}), .refs = .{} },
+                        .reduction => .{ .fmt = "|Op", .names = @as(Names, &.{ "dim", "keepdim" }), .refs = .{ &p.dim, &p.keep } },
+                        .binary, .matmul => .{ .fmt = "O|", .names = @as(Names, &.{"other"}), .refs = .{&p.right} },
+                        .mutation => @compileError("mutation has a dedicated binding"),
                     };
-                    if (parsed == 0) return null;
+                    const fmt = first.fmt ++ params.fmt ++ "$OO:" ++ schema.name;
+                    const names = pyz.keywordNames(first.names ++ params.names ++ @as(Names, &.{ "out", "backend" }));
+                    const refs = first.refs ++ params.refs ++ .{ &p.out, &p.key };
+                    if (@call(.auto, py.PyArg_ParseTupleAndKeywords, .{ args, kwargs, fmt, &names } ++ refs) == 0) return null;
                     return execute(op, p);
                 }
             }.call;

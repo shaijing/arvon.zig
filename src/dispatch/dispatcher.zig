@@ -32,7 +32,7 @@ pub const Primitive = registry.Primitive;
 pub const Operand = struct {
     layout: *const Layout,
     buffer: Buffer,
-    // Original Python number type before unboxing into the promoted dtype.
+    /// Native callers can supply a preconverted scalar and its original type.
     scalar_dtype: ?DType = null,
 
     pub fn host(v: View) !Operand {
@@ -68,27 +68,29 @@ pub fn castInto(dst: Operand, src: Operand) !void {
         const dev = Device{ .location = location };
         return dev.copy(dst.buffer, dst.layout, src.buffer, src.layout);
     }
-    if (location == .metal) {
-        const M = @import("../core/view.zig").View(.metal);
-        return kernels.metalCastInto(try M.device(dst.layout, dst.buffer, true), try M.device(src.layout, src.buffer, false));
-    }
-    const V = @import("../core/view.zig").View(.cuda);
-    return kernels.cudaCastInto(try V.device(dst.layout, dst.buffer, true), try V.device(src.layout, src.buffer, false));
+    return kernels.castResident(dst.buffer, dst.layout, src.buffer, src.layout);
 }
+
+/// The caller chooses where the result belongs. The plan decides whether
+/// that requires temporary storage. In-place calls always write to input 0.
+pub const Output = union(Mode) {
+    functional,
+    inplace,
+    out: Operand,
+};
 
 pub const Options = struct {
     backend: DispatchKey = .auto,
-    mode: Mode = .functional,
     axes: [Shape.max_rank]bool = @splat(true),
     keep: bool = false,
     precision: ?DType = null,
 };
 
-pub inline fn infer(comptime op: Operator, inputs: Primitive(op).Inputs, options: Options, axes: ?*Shape.Axes) !Primitive(op).Result {
+pub inline fn infer(comptime op: Operator, inputs: Primitive(op).Inputs, mode: Mode, options: Options, axes: ?*Shape.Axes) !Primitive(op).Result {
     const P = Primitive(op);
-    if (options.backend == .meta and options.mode != .functional) return error.InvalidOperation;
+    if (options.backend == .meta and mode != .functional) return error.InvalidOperation;
     const attrs: P.Attrs = if (P.schema.kind == .reduction) .{ .axes = options.axes, .keep = options.keep } else .{};
-    return P.infer(inputs, attrs, .{ .mode = options.mode, .precision = options.precision, .spill = axes });
+    return P.infer(inputs, attrs, .{ .mode = mode, .precision = options.precision, .spill = axes });
 }
 
 pub const Destination = union(enum) {
@@ -106,8 +108,15 @@ pub const Destination = union(enum) {
 };
 
 /// Only return a plan after its backend has accepted the actual layouts.
-pub fn plan(comptime op: Operator, inputs: api.Inputs(op, Operand), out: ?Operand, options: Options) !ExecutionPlan(op) {
-    var call = try ExecutionPlan(op).prepare(inputs, out, options);
+pub fn plan(comptime op: Operator, inputs: api.Inputs(op, Operand), output: Output, options: Options) !ExecutionPlan(op) {
+    return planWithScalar(op, inputs, output, options, null);
+}
+
+/// A binary frontend may supply an optional pointer with index, dtype and
+/// materialize(dtype) returning an Operand. The scalar replaces inputs[index].
+/// Its materialized storage and layout must outlive the call.
+pub fn planWithScalar(comptime op: Operator, inputs: api.Inputs(op, Operand), output: Output, options: Options, scalar: anytype) !ExecutionPlan(op) {
+    var call = try ExecutionPlan(op).prepare(inputs, output, options, scalar);
     errdefer call.deinit();
     try kernels.select(op, call.target.backend(), &call.query(), null);
     return call;
@@ -126,8 +135,12 @@ pub fn Diagnostic(comptime op: Operator) type {
     };
 }
 
-pub fn explain(comptime op: Operator, inputs: api.Inputs(op, Operand), out: ?Operand, options: Options, axes: *Shape.Axes) !Diagnostic(op) {
-    var call = try ExecutionPlan(op).prepare(inputs, out, options);
+pub fn explain(comptime op: Operator, inputs: api.Inputs(op, Operand), output: Output, options: Options, axes: *Shape.Axes) !Diagnostic(op) {
+    return explainWithScalar(op, inputs, output, options, null, axes);
+}
+
+pub fn explainWithScalar(comptime op: Operator, inputs: api.Inputs(op, Operand), output: Output, options: Options, scalar: anytype, axes: *Shape.Axes) !Diagnostic(op) {
+    var call = try ExecutionPlan(op).prepare(inputs, output, options, scalar);
     defer call.deinit();
     const staged = call.destination == .temporary;
     return .{
@@ -187,33 +200,56 @@ pub fn ExecutionPlan(comptime op: Operator) type {
             if (self.spill) |s| allocator.destroy(s);
         }
 
-        fn prepare(inputs: [n]Operand, out: ?Operand, options: Options) !Self {
-            if (options.backend == .meta or (out != null) != (options.mode != .functional)) return error.InvalidOperation;
+        fn prepare(operands: [n]Operand, output: Output, options: Options, scalar: anytype) !Self {
+            if (options.backend == .meta) return error.InvalidOperation;
+            var inputs = operands;
+            if (schema.kind != .binary and scalar != null) return error.InvalidOperation;
+            const deferred = schema.kind == .binary and @TypeOf(scalar) != @TypeOf(null);
+            const weak_index: ?usize = if (deferred and scalar != null) scalar.?.index else null;
+            if (weak_index) |i| {
+                if (i >= n or (output == .inplace and i == 0)) return error.InvalidOperation;
+            }
+            const mode: Mode = output;
+            const out: ?Operand = switch (output) {
+                .functional => null,
+                .inplace => inputs[0],
+                .out => |dst| dst,
+            };
             var values: P.Inputs = undefined;
             var locations: [n]?DeviceLocation = undefined;
             var high = false;
-            inline for (inputs, 0..) |v, i| {
-                if (v.scalar_dtype) |dtype| {
-                    if (v.layout.shape.rank != 0 or v.buffer.location != .cpu) return error.InvalidOperation;
+            inline for (0..n) |i| {
+                // A deferred slot has no physical operand until promotion is complete.
+                const weak = if (deferred and weak_index == i) scalar.?.dtype else inputs[i].scalar_dtype;
+                if (weak) |dtype| {
+                    if (schema.kind != .binary) return error.InvalidOperation;
                     values[i] = AbstractValue.scalar(dtype);
                     locations[i] = null;
                 } else {
+                    const v = inputs[i];
                     values[i] = v.layout.abstractify();
                     locations[i] = v.buffer.location;
+                    high = high or v.layout.shape.rank > Shape.inline_rank;
+                    try v.buffer.validate(v.layout);
                 }
-                high = high or v.layout.shape.rank > Shape.inline_rank;
-                try v.buffer.validate(v.layout);
             }
             const target = try placement.resolve(&locations, if (out) |v| v.buffer.location else null, options.backend);
             const spill = if (high) try allocator.create(Spill) else null;
             errdefer if (spill) |s| allocator.destroy(s);
-            var result = try infer(op, values, options, if (spill) |s| &s.output else null);
-            if (target == .metal and schema.kind == .reduction and values[0].dtype.isFloat() and values[0].dtype != .float64) {
-                result.types.compute = .{ .dtype = .float32 };
-                result.types.accumulator = result.types.compute;
+            var result = try infer(op, values, mode, options, if (spill) |s| &s.output else null);
+            const policy = try kernels.policy(op, target.backend(), result.types.inputs[0], if (out) |d| d.layout.dtype else null);
+            if (policy.accumulator) |precision| {
+                result.types.compute = precision;
+                result.types.accumulator = precision;
             }
-            if (!kernels.supports(op, target.backend())) return error.UnsupportedBackend;
-            if (result.types.weak) |i| if (inputs[i].layout.dtype != result.types.inputs[i]) return error.InvalidCast;
+            if (schema.kind == .binary) if (result.types.weak) |i| {
+                const dtype = result.types.inputs[i];
+                if (deferred and weak_index == i) inputs[i] = try scalar.?.materialize(dtype);
+                const v = inputs[i];
+                if (v.layout.shape.rank != 0 or v.buffer.location != .cpu) return error.InvalidOperation;
+                if (v.layout.dtype != dtype) return error.InvalidCast;
+                try v.buffer.validate(v.layout);
+            };
 
             var derived: if (derives) [n]?Layout else void = if (derives) @splat(null) else {};
             var layouts: [n]*const Layout = undefined;
@@ -239,11 +275,12 @@ pub fn ExecutionPlan(comptime op: Operator) type {
             const dest: Destination = blk: {
                 if (out) |d| {
                     if (!d.buffer.writable) return error.ReadOnly;
-                    try validateOutput(&result.result, d.layout, options.mode);
+                    try validateOutput(&result.result, d.layout, mode);
                     try d.buffer.validate(d.layout);
-                    if (d.layout.dtype == result.result.dtype and !stage(inputs, layouts, d)) break :blk .{ .direct = d };
+                    if (d.layout.dtype == result.result.dtype and !policy.stage and !requiresTemporary(inputs, layouts, d))
+                        break :blk .{ .direct = d };
                 }
-                const dtype = if (target == .cuda and schema.kind == .binary and out != null) out.?.layout.dtype else result.result.dtype;
+                const dtype = policy.temporary_dtype orelse result.result.dtype;
                 const dense = Layout.dense(dtype, result.result.dims(), if (spill) |s| &s.dense else null);
                 if (out) |d| break :blk .{ .temporary = .{ .target = d, .layout = dense } };
                 break :blk .{ .allocate = dense };
@@ -251,26 +288,22 @@ pub fn ExecutionPlan(comptime op: Operator) type {
             return .{ .inputs = inputs, .target = target, .spill = spill, .output = result.result, .types = result.types, .derived = derived, .detail = detail, .destination = dest };
         }
 
-        fn stage(inputs: [n]Operand, layouts: [n]*const Layout, output: Operand) bool {
+        fn requiresTemporary(inputs: [n]Operand, layouts: [n]*const Layout, output: Operand) bool {
             const dst = output.layout;
             const out = output.buffer;
             if (out.location.resident()) {
                 // Transfers already snapshot aliased sources before expansion.
                 if (schema.kind == .mutation) return false;
-                // Checked Metal kernels can fail after other lanes have written.
-                if (out.location == .metal and ((!dst.dtype.isFloat() and !dst.dtype.isComplex()) or
-                    (op == .div and dst.dtype.isComplex()))) return true;
                 if (!dst.isContiguous() or !out.aligned(dst)) return true;
                 inline for (inputs, layouts) |v, l| if (out.overlaps(dst, v.buffer, l)) return true;
                 return false;
             }
             const d = output.view();
             if (schema.kind == .matmul or schema.kind == .reduction) {
-                if (!dst.isContiguous() or !(dst.dtype.isFloat() or dst.dtype.isComplex())) return true;
+                if (!dst.isContiguous()) return true;
                 inline for (inputs, layouts) |v, l| if (l.dtype == v.layout.dtype and d.overlaps(v.view())) return true;
                 return false;
             }
-            if (schema.kind == .unary and !dst.dtype.isFloat() and !dst.dtype.isComplex()) return true;
             inline for (inputs, layouts) |v, l| {
                 const input = v.view().withLayout(l);
                 if (unsafeAlias(d, input) and !(schema.kind == .mutation and d.isContiguous() and input.isContiguous())) return true;
@@ -315,7 +348,7 @@ pub fn ExecutionPlan(comptime op: Operator) type {
                 var buffers: [n]Buffer = undefined;
                 var q = self.query();
                 if (self.types.weak) |i| {
-                    if (self.target == .cuda and kernels.directScalar(op, q.dst.dtype, i)) q.weak = i;
+                    if (kernels.directScalar(op, self.target.backend(), q.dst.dtype, i)) q.weak = i;
                 }
                 inline for (self.inputs, 0..) |v, i| buffers[i] = if (q.weak == i) v.buffer else try v.upload(dev, &uploaded);
                 try kernels.executeResident(op, &q, buffers, output);
@@ -350,17 +383,106 @@ fn testOperand(l: *const Layout) Operand {
 test "metadata and in-place validation use the same operator schema" {
     const a = Layout.vector(.int64, 3);
     const b = Layout.vector(.int64, 1);
-    const meta = try infer(.div, .{ a.abstractify(), b.abstractify() }, .{ .backend = .meta }, null);
+    const meta = try infer(.div, .{ a.abstractify(), b.abstractify() }, .functional, .{ .backend = .meta }, null);
     try std.testing.expectEqual(DType.float64, meta.result.dtype);
     try std.testing.expectEqualSlices(isize, &.{3}, meta.result.dims());
-    try std.testing.expectError(error.InvalidCast, plan(.div, .{ testOperand(&a), testOperand(&b) }, testOperand(&a), .{ .mode = .inplace }));
-    try std.testing.expectError(error.IncompatibleShape, plan(.add, .{ testOperand(&b), testOperand(&a) }, testOperand(&b), .{ .mode = .inplace }));
+    try std.testing.expectError(error.InvalidCast, plan(.div, .{ testOperand(&a), testOperand(&b) }, .inplace, .{}));
+    try std.testing.expectError(error.IncompatibleShape, plan(.add, .{ testOperand(&b), testOperand(&a) }, .inplace, .{}));
+}
+
+test "inplace writes input zero and out writes the supplied buffer" {
+    const l = Layout.vector(.float32, 1);
+    var a: f32 = 2;
+    const b: f32 = 3;
+    var c: f32 = 0;
+    const lhs = try Operand.host(.{ .layout = &l, .data = std.mem.asBytes(&a), .writable = true });
+    const rhs = try Operand.host(.{ .layout = &l, .data = std.mem.asBytes(&b) });
+    const dst = try Operand.host(.{ .layout = &l, .data = std.mem.asBytes(&c), .writable = true });
+    var separate = try plan(.add, .{ lhs, rhs }, .{ .out = dst }, .{});
+    defer separate.deinit();
+    try separate.run(null);
+    try std.testing.expectEqual(@as(f32, 2), a);
+    try std.testing.expectEqual(@as(f32, 5), c);
+
+    var update = try plan(.add, .{ lhs, rhs }, .inplace, .{});
+    defer update.deinit();
+    try update.run(null);
+    try std.testing.expectEqual(@as(f32, 5), a);
+    try std.testing.expectError(error.ReadOnly, plan(.add, .{ rhs, lhs }, .inplace, .{}));
+}
+
+test "preconverted scalars must match the promoted input dtype" {
+    const vector = Layout.vector(.float32, 3);
+    const f32_layout = Layout.dense(.float32, &.{}, null);
+    const f64_layout = Layout.dense(.float64, &.{}, null);
+    var scalar = testOperand(&f32_layout);
+    scalar.scalar_dtype = .float64;
+    var call = try plan(.sub, .{ scalar, testOperand(&vector) }, .functional, .{});
+    defer call.deinit();
+    try std.testing.expectEqual(@as(?usize, 0), call.types.weak);
+    try std.testing.expectEqual(DType.float32, call.output.dtype);
+    scalar.layout = &f64_layout;
+    try std.testing.expectError(error.InvalidCast, plan(.add, .{ testOperand(&vector), scalar }, .functional, .{}));
+}
+
+test "backend policy adjusts reduction precision without touching device memory" {
+    var axes: Shape.Axes = undefined;
+    for ([_]DType{ .float16, .bfloat16, .float32, .float64 }) |dtype| {
+        const layout = Layout.vector(dtype, 4);
+        var input = testOperand(&layout);
+        for ([_]DeviceLocation{ .cpu, .{ .cuda = 0 }, .{ .metal = 0 } }) |location| {
+            input.buffer.location = location;
+            const info = try explain(.sum, .{input}, .functional, .{}, &axes);
+            const precision: DType = if (location == .metal and dtype != .float64) .float32 else .float64;
+            try std.testing.expectEqual(dtype, info.output.dtype);
+            try std.testing.expectEqual(precision, info.types.compute.dtype);
+            try std.testing.expectEqual(precision, info.types.accumulator.?.dtype);
+            try std.testing.expect(info.report.name != null);
+        }
+    }
+}
+
+test "checked Metal outputs stage even when disjoint and dense" {
+    var axes: Shape.Axes = undefined;
+    var backing: [64]u8 align(16) = undefined;
+    const cases = [_]struct { Operator, DType, bool }{
+        .{ .add, .int32, true },
+        .{ .div, .complex64, true },
+        .{ .add, .complex64, false },
+        .{ .add, .float32, false },
+    };
+    inline for (cases) |case| {
+        const op, const dtype, const staged = case;
+        const layout = Layout.vector(dtype, 3);
+        var input = testOperand(&layout);
+        input.buffer.location = .{ .metal = 0 };
+        var out = input;
+        out.buffer.handle = &backing;
+        out.buffer.size = backing.len;
+        const info = try explain(op, .{ input, input }, .{ .out = out }, .{}, &axes);
+        try std.testing.expect(info.report.name != null);
+        try std.testing.expectEqual(staged, info.staged);
+        try std.testing.expectEqual(if (staged) layout.nbytes() else 0, info.temporary_bytes);
+    }
+}
+
+test "CUDA binary writeback uses the in-place destination dtype" {
+    const narrow = Layout.vector(.float32, 4);
+    const wide = Layout.vector(.float64, 4);
+    var a = testOperand(&narrow);
+    var b = testOperand(&wide);
+    a.buffer.location = .{ .cuda = 0 };
+    b.buffer.location = a.buffer.location;
+    var call = try plan(.add, .{ a, b }, .inplace, .{});
+    defer call.deinit();
+    try std.testing.expectEqual(DType.float64, call.output.dtype);
+    try std.testing.expectEqual(DType.float32, call.destination.temporary.layout.dtype);
 }
 
 test "moving a call keeps expanded layouts local and borrows unchanged layouts" {
     const a = Layout.vector(.float32, 3);
     const b = Layout.vector(.float32, 1);
-    const original = try plan(.add, .{ testOperand(&a), testOperand(&b) }, null, .{});
+    const original = try plan(.add, .{ testOperand(&a), testOperand(&b) }, .functional, .{});
     const moved = original;
     try std.testing.expect(moved.spill == null);
     try std.testing.expect(moved.layout(0) == &a);
@@ -372,7 +494,7 @@ test "moving a call keeps expanded layouts local and borrows unchanged layouts" 
 test "kernel masks include inherited and newly broadcast axes" {
     const lhs = Layout.vector(.float32, 3).broadcastTo(&.{ 4, 3 }, null).?;
     const rhs = Layout.dense(.float32, &.{ 4, 1 }, null);
-    var call = try plan(.add, .{ testOperand(&lhs), testOperand(&rhs) }, null, .{});
+    var call = try plan(.add, .{ testOperand(&lhs), testOperand(&rhs) }, .functional, .{});
     defer call.deinit();
     try std.testing.expect(call.layout(0) == &lhs);
     try std.testing.expectEqual([2]u32{ 0b01, 0b10 }, call.query().detail.*);
@@ -383,7 +505,7 @@ test "call storage follows the operator schema" {
     try std.testing.expect(@FieldType(ExecutionPlan(.sum), "inputs") == [1]Operand);
     try std.testing.expect(@FieldType(ExecutionPlan(.neg), "derived") == void);
     const a = try Layout.init(.float32, &.{ 2, 2 }, null);
-    const original = try plan(.matmul, .{ testOperand(&a), testOperand(&a) }, null, .{ .precision = .bfloat16 });
+    const original = try plan(.matmul, .{ testOperand(&a), testOperand(&a) }, .functional, .{ .precision = .bfloat16 });
     var moved = original;
     defer moved.deinit();
     try std.testing.expect(moved.layout(0) == &moved.derived[0].?);
@@ -395,12 +517,12 @@ test "a moved high-rank call owns distinct shapes for the result and broadcast o
     var high: Layout.Spill = undefined;
     const a = try Layout.init(.float32, &.{ 2, 3, 1, 2, 1 }, &high);
     const b = Layout.vector(.float32, 4);
-    const original = try plan(.add, .{ testOperand(&a), testOperand(&b) }, null, .{});
+    const original = try plan(.add, .{ testOperand(&a), testOperand(&b) }, .functional, .{});
     var moved = original;
     defer moved.deinit();
     try std.testing.expect(moved.spill != null);
     try std.testing.expectEqualSlices(isize, &.{ 2, 3, 1, 2, 4 }, moved.output.dims());
     try std.testing.expectEqualSlices(isize, &.{ 24, 8, 8, 4, 0 }, moved.layout(0).steps());
     try std.testing.expectEqualSlices(isize, &.{ 0, 0, 0, 0, 4 }, moved.layout(1).steps());
-    try std.testing.expectError(error.IncompatibleShape, plan(.add, .{ testOperand(&a), testOperand(&b) }, testOperand(&a), .{ .mode = .inplace }));
+    try std.testing.expectError(error.IncompatibleShape, plan(.add, .{ testOperand(&a), testOperand(&b) }, .inplace, .{}));
 }

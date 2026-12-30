@@ -10,6 +10,79 @@ from arvon import Tensor
 
 
 class DispatchTests(unittest.TestCase):
+    def test_named_signatures(self):
+        a = Tensor([[1, 2], [3, 4]], "float32")
+        for name, op in arvon.primitives.items():
+            if op.kind == "mutation":
+                with self.assertRaisesRegex(TypeError, "primitive signature"):
+                    arvon.explain(name, a, a)
+                continue
+            kwargs = {}
+            if op.arity == 2:
+                kwargs = {"other": a}
+            elif op.kind == "reduction":
+                kwargs = {"dim": 1, "keepdim": True}
+            expected = getattr(a, name)(*kwargs.values())
+            for owner, args in ((arvon, {"input": a, **kwargs}), (a, kwargs)):
+                with self.subTest(name=name, method=owner is a):
+                    call = getattr(owner, name)
+                    out = expected.copy()
+                    out.zero_()
+                    self.assertIs(call(**args, out=out, backend="cpu"), out)
+                    self.assertEqual(out.tolist(), expected.tolist())
+                    self.assertEqual(call(**args, backend="meta")["shape"], expected.shape)
+                    with self.assertRaises(TypeError):
+                        call(*args.values(), out)
+                    with self.assertRaises(TypeError):
+                        call(**args, unknown=True)
+
+    def test_deferred_scalar_conversion(self):
+        class Scalar:
+            calls = 0
+
+            def __float__(self):
+                self.calls += 1
+                return 2.5
+
+        x = Tensor([1, 2], "float32").reshape(1, 1, 1, 1, 2)
+        value = Scalar()
+        self.assertEqual(arvon.sub(value, x, backend="meta")["dtype"], "float32")
+        self.assertEqual(value.calls, 0)
+        self.assertEqual(arvon.explain("sub", value, x)["shape"], x.shape)
+        self.assertEqual(value.calls, 1)
+        self.assertEqual(arvon.sub(value, x).flatten().tolist(), [1.5, 0.5])
+        self.assertEqual(value.calls, 2)
+        self.assertIs(x.add_(value), x)
+        self.assertEqual(value.calls, 3)
+        self.assertEqual(x.flatten().tolist(), [3.5, 4.5])
+        self.assertEqual((x + Tensor(1, "float64")).dtype, "float64")
+
+        small = Tensor([1], "int8")
+        self.assertEqual(arvon.add(small, 256, backend="meta")["dtype"], "int8")
+        with self.assertRaises(OverflowError):
+            arvon.explain("add", small, 256)
+        with self.assertRaises(OverflowError):
+            small.add_(256)
+        self.assertEqual(small.item(), 1)
+
+    def test_scalar_conversion_can_run_python(self):
+        x = Tensor([1, 2], "float32")
+
+        class Failing:
+            def __float__(self):
+                raise RuntimeError("failed conversion")
+
+        class Freeze:
+            def __float__(self):
+                x.writable = False
+                return 2.0
+
+        with self.assertRaisesRegex(RuntimeError, "failed conversion"):
+            arvon.add(x, Failing(), out=x)
+        with self.assertRaisesRegex(ValueError, "read-only"):
+            x.add_(Freeze())
+        self.assertEqual(x.tolist(), [1, 2])
+
     def test_binary_entry_points(self):
         a = Tensor([7, -9, 11], "float32")
         b = Tensor([2, 4, 8], "float32")

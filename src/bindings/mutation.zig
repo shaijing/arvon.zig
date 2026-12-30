@@ -59,7 +59,7 @@ pub fn Api(comptime T: type) type {
             const dst = T.header(obj).borrow(&layout);
             const dest = core.dispatch.Operand.host(dst) catch |err| return failedWrite(err);
             const source = core.dispatch.Operand.host(src) catch |err| return failedWrite(err);
-            var call = core.dispatch.plan(op, .{ dest, source }, dest, .{ .mode = .inplace }) catch |err| return failedWrite(err);
+            var call = core.dispatch.plan(op, .{ dest, source }, .inplace, .{}) catch |err| return failedWrite(err);
             defer call.deinit();
             call.run(null) catch |err| return failedWrite(err);
             return true;

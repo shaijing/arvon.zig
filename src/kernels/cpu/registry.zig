@@ -7,6 +7,7 @@ const binary = @import("binary.zig");
 const unary = @import("unary.zig");
 const reduction = @import("reduction.zig");
 const matmul = @import("matmul.zig");
+const DType = @import("../../dtype.zig").DType;
 
 pub fn Kernel(comptime id: api.Operator) type {
     const kind = frontend.get(id).kind;
@@ -15,6 +16,12 @@ pub fn Kernel(comptime id: api.Operator) type {
         pub const backend = api.Backend.cpu;
         pub const coverage = api.Coverage.full;
         pub const name = "cpu." ++ @tagName(op);
+
+        pub fn policy(_: DType, out: ?DType) api.Policy {
+            const d = out orelse return .{};
+            const checked = kind == .unary or kind == .matmul or kind == .reduction;
+            return .{ .stage = checked and !d.isFloat() and !d.isComplex() };
+        }
 
         pub fn probe(q: *const api.Query(op)) ?api.RejectReason {
             if (kind == .matmul or kind == .reduction) {

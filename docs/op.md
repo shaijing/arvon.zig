@@ -62,7 +62,8 @@ flowchart TD
     C -->|No| E{Metadata only?}
     E -->|Yes| F[Infer shape and dtype]
     E -->|No| G[Resolve device and infer types and shape]
-    G --> H[Derive layouts and check the destination]
+    G --> S[Apply kernel policy and convert any weak scalar]
+    S --> H[Derive layouts and check the destination]
     H --> I[Probe the selected backend]
     I -->|Explain| J[Return diagnostics]
     I -->|Accepted for execution| K[Allocate any required storage]
@@ -173,10 +174,13 @@ diagnostics, and execution.
 | `result` | Storage dtype used for the mathematical result and `out=` validation |
 
 A Python scalar and a rank-zero tensor both have shape `()`. Only the
-Python scalar is weak. The binding unboxes it into the selected dtype
-and preserves its original type in `Operand.scalar_dtype`. Execution and
-diagnostics check the value's range. Pure metadata inference uses only
-the descriptor.
+Python scalar is weak. Inference uses its original type to select the
+effective dtype once. Execution and `explain` then convert the value to
+`TypePlan.inputs[weak]` and check its range. A `meta` call stops after
+inference, so it never calls the scalar's numeric conversion methods.
+Zig callers supplying an already converted scalar can set
+`Operand.scalar_dtype` to its original type. The dispatcher verifies
+that the physical dtype matches the plan.
 
 ```python
 import arvon as z
@@ -373,12 +377,19 @@ pub fn main() !void {
         .writable = true,
     });
 
-    var call = try core.dispatch.plan(.add, .{ a, b }, out, .{ .mode = .out });
+    var call = try core.dispatch.plan(.add, .{ a, b }, .{ .out = out }, .{});
     defer call.deinit();
     try call.run(null);
     std.debug.assert(result[0] == 4 and result[1] == 6);
 }
 ```
+
+The third argument to `plan` and `explain` is an `Output` tagged union.
+Pass `.functional` to request a new result, `.inplace` to update the first
+input, or `.{ .out = out }` to write to an explicit operand. Only `.out`
+carries an operand. The plan selects the physical destination below.
+For abstract evaluation, `dispatch.infer` takes a `Mode` in the same
+position and requires no output storage.
 
 | Destination | What the plan retains | Argument to `run` |
 | --- | --- | --- |
@@ -574,6 +585,14 @@ The [kernel registry](../src/dispatch/kernel_registry.zig) maps each
 time. That mapping drives coverage, diagnostics, and execution. Each
 implementation can select its own algorithm at runtime.
 
+Before binding the output layout, the dispatcher asks the selected kernel
+for its optional [planning policy](../src/dispatch/kernel_api.zig).
+A kernel can specify accumulation precision, require a temporary for
+checked writes, or select its dtype. The dispatcher still checks shapes,
+write permissions, and overlap. Both `explain` and execution use these
+decisions. The optional `directScalar` check runs only at submission,
+when CUDA can check whether the required NPP function is available.
+
 ```python
 import arvon as z
 
@@ -604,6 +623,10 @@ the specific inputs still require runtime checks.
    invokes the CPU implementation. `executeResident` checks device
    buffers and builds CUDA or Metal views. CUDA can also pass supported
    weak scalar arguments by value.
+
+CUDA and Metal use the same [transfer kernel](../src/kernels/transfer.zig)
+for `fill` and `copy`. The broadcasted source layout describes repeated
+elements, and the destination device handles the transfer.
 
 The dispatcher propagates placement, library, and execution failures.
 It never silently transfers the result to another backend.

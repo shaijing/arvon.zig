@@ -12,11 +12,9 @@ const Operator = api.Operator;
 const Backend = api.Backend;
 const View = @import("../core/view.zig").View(.cpu);
 const Layout = @import("../core/layout.zig").Layout;
+const DType = @import("../dtype.zig").DType;
 
-pub const directScalar = cuda.directScalar;
 const runtime = @import("../runtime/cuda.zig");
-pub const metalCastInto = metal.castInto;
-pub const cudaCastInto = cuda.castInto;
 pub const cudaAvailable = cuda.available;
 pub const clearIdleHandles = cuda.clearIdleHandles;
 const Buffer = @import("../core/view.zig").Buffer;
@@ -28,14 +26,46 @@ pub const Report = struct {
     rejection: ?Rejection = null,
 };
 
-/// Each operator/backend pair names at most one concrete implementation.
-/// Coverage, diagnostics and execution all use this same comptime mapping.
-fn Kernel(comptime op: Operator, comptime backend: Backend) ?type {
+fn Registry(comptime backend: Backend) type {
     return switch (backend) {
-        .cpu => cpu.Kernel(op),
-        .cuda => cuda.Kernel(op),
-        .metal => metal.Kernel(op),
+        .cpu => cpu,
+        .cuda => cuda,
+        .metal => metal,
     };
+}
+
+/// Coverage, planning, diagnostics and execution use the same implementation.
+fn Kernel(comptime op: Operator, comptime backend: Backend) ?type {
+    return Registry(backend).Kernel(op);
+}
+
+pub fn castResident(dst: Buffer, dst_layout: *const Layout, src: Buffer, src_layout: *const Layout) api.KernelError!void {
+    switch (dst.location.backend()) {
+        .cpu => return error.DeviceMismatch,
+        inline else => |target| {
+            const V = DeviceView(target);
+            return Registry(target).castInto(try V.device(dst_layout, dst, true), try V.device(src_layout, src, false));
+        },
+    }
+}
+
+pub inline fn policy(comptime op: Operator, backend: Backend, input: DType, out: ?DType) api.KernelError!api.Policy {
+    switch (backend) {
+        inline else => |target| {
+            const K = (comptime Kernel(op, target)) orelse return error.UnsupportedBackend;
+            return if (@hasDecl(K, "policy")) K.policy(input, out) else .{};
+        },
+    }
+}
+
+/// A direct scalar may require a runtime library. Only query it at submission.
+pub fn directScalar(comptime op: Operator, backend: Backend, dtype: DType, index: usize) bool {
+    switch (backend) {
+        inline else => |target| {
+            const K = (comptime Kernel(op, target)) orelse return false;
+            return @hasDecl(K, "directScalar") and K.directScalar(dtype, index);
+        },
+    }
 }
 
 const CoverageRow = std.enums.EnumArray(Backend, Coverage);
@@ -52,6 +82,10 @@ const coverage_table = blk: {
                 @compileError("wrong probe signature: " ++ K.name);
             if (@TypeOf(K.run) != fn (*const api.Prepared(op, backend)) api.KernelError!void)
                 @compileError("wrong run signature: " ++ K.name);
+            if (@hasDecl(K, "policy") and @TypeOf(K.policy) != fn (DType, ?DType) api.Policy)
+                @compileError("wrong policy signature: " ++ K.name);
+            if (@hasDecl(K, "directScalar") and @TypeOf(K.directScalar) != fn (DType, usize) bool)
+                @compileError("wrong directScalar signature: " ++ K.name);
             row.set(backend, K.coverage);
         }
         if (row.get(.cpu) != .full)
@@ -112,7 +146,7 @@ pub fn executeResident(comptime op: Operator, q: *const api.Query(op), inputs: a
     try checkOutput(op, q.dst, q.detail);
     for (inputs, 0..) |input, i| {
         if (q.weak == i) {
-            if (dst.location != .cuda or input.location != .cpu or !directScalar(op, q.dst.dtype, i)) return error.DeviceMismatch;
+            if (input.location != .cpu or !directScalar(op, dst.location.backend(), q.dst.dtype, i)) return error.DeviceMismatch;
             try input.validate(q.inputs[i]);
         } else if (!input.location.eql(dst.location)) return error.DeviceMismatch;
     }
