@@ -1,6 +1,6 @@
 # Arvon 算子注册与分发设计
 
-**实现状态**　内置 18 个原语已迁入两张注册表。编译期根据内核注册项生成覆盖表。CPU 全部覆盖，CUDA 为全部 18 个原语提供部分覆盖，Metal 部分支持矩阵乘法。第 1 节列出实现入口与边界，第 9 节列出验收条件。文中的简化 Zig 片段用于解释接口，公开 Python 示例见第 7 节和 [README](../README.md)。
+**实现状态**　内置 18 个原语已迁入两张注册表。编译期根据内核注册项生成覆盖表。CPU 全部覆盖，CUDA 和 Metal 均为全部 18 个原语提供部分覆盖。第 1 节列出实现入口与边界，第 9 节列出验收条件。文中的简化 Zig 片段用于解释接口，公开 Python 示例见第 7 节和 [README](../README.md)。
 
 **Primitive Registry 负责前端定义，Kernel Registry 负责后端实现。** 前端为每个原语定义一次语义。每个后端都要逐项实现并验证前端声明的能力。后端可以选择不同算法，但必须遵守相同的输入输出、精度、别名、写入和错误约定。
 
@@ -180,7 +180,7 @@ CPU 和 CUDA 共享[相邻维度合并规则](../src/core/iteration.zig)。CPU �
 | 决策 | 规则 |
 |---|---|
 | 输入 | 保留每个操作数的位置和 `weak_type`。先按 Schema 的 autocast 策略确定有效输入类型，再按提升规则确定需要的转换。实际调用和诊断按目标类型检查数值范围，纯 Meta 只读描述符 |
-| 计算与累加 | `Precision` 可表示存储 dtype 或宽整数 `int128`。矩阵乘法和归约提供累加精度，逐元素运算的 `accumulator` 为 `null`。例如 float16 矩阵乘法以 float32 累加，浮点归约以 float64 累加 |
+| 计算与累加 | `Precision` 可表示存储 dtype 或宽整数 `int128`。矩阵乘法和归约提供累加精度，逐元素运算的 `accumulator` 为 `null`。例如 float16 矩阵乘法以 float32 累加，Metal 着色器以 float32 累加浮点归约，float64 输入由共享缓冲区上的 CPU 内核以 float64 累加 |
 | 结果 | `standard` 处理常规提升，`floating` 处理整数真除法，`magnitude` 将复数绝对值映射到实数。`reduction` 按操作区分整数求和、均值及极值。特殊限制由 Schema 引用的校验函数处理 |
 | 写回 | 先确定数学结果的 dtype，再检查目标。沿用 `out=` 的精确匹配、原地转换限制和溢出检查。CPU 和 CUDA 的全量归约在默认模式下均按结果 dtype 写入同设备零维张量。`keepdim=True` 保留归约轴 |
 
@@ -249,7 +249,7 @@ flowchart TD
 - `out` 和 `inplace` 是调用模式。先检查支持能力、形状、dtype、可写性和内部重叠，再决定是否需要中间结果。
 - 有效写权限受限于 Storage、创建视图时继承的权限上限及对象当前写入标记。不同 Storage 也可能分别借用同一外部缓冲区。对相同地址空间中的实际可达范围保守检查重叠。
 - 逐元素计算只在内核允许且输入输出布局相同时直接覆盖。错位切片、矩阵乘法有效输入与输出重叠、非连续输出以及可能失败的窄化转换按需暂存。若自动精度转换已为两个输入安排独立缓冲区，原输入和输出共享内存也能安全计算。
-- `Destination` 是标签联合。`allocate` 保存新布局，`direct` 保存可直接写入的操作数，`temporary` 同时保存最终目标和临时布局。常驻 CUDA 与 Metal 矩阵乘法共用同一套检查。连续、按元素对齐、类型匹配且与输入无重叠的目标可直接写入。其余合法目标在临时设备存储上计算，成功后由 `Device.copy` 写回一次。直接写入的内核若在提交后发生设备错误，目标可能已被部分修改。
+- `Destination` 是标签联合。`allocate` 保存新布局，`direct` 保存可直接写入的操作数，`temporary` 同时保存最终目标和临时布局。常驻 CUDA 与 Metal 矩阵乘法共用同一套检查。连续、按元素对齐、类型匹配且与输入无重叠的目标可直接写入。其余合法目标在临时设备存储上计算，成功后由 `Device.copy` 或带类型转换的 `castInto` 写回。Metal 的整数输出和复数除法也使用临时存储，避免溢出或除零时部分覆盖目标。直接写入的内核若在提交后发生设备错误，目标可能已被部分修改。
 - 涉及可失败转换时，先完成校验和转换再提交，不能在失败后只更新一部分用户输出。已经开始写入的内核失败后禁止盲目重试。
 
 ## 5. 批量映射与混合精度
@@ -264,7 +264,7 @@ flowchart TD
 
 ### 5.2 混合精度
 
-`autocast` 在 Python 上下文中保存目标精度。`plan` 通过类型推导生成输入转换计划，内核选择成功后才转换 CPU 输入。转换缓冲区随调用释放。CUDA 自动混合精度由设备端 cuDNN 转换输入，保留原始张量及布局。显式调用 `astype` 时，`dispatch.castInto` 让 CPU 复用逐元素转换内核，CUDA 复用 cuDNN 的浮点转换和显存缓存。
+`autocast` 在 Python 上下文中保存目标精度。`plan` 通过类型推导生成输入转换计划，内核选择成功后才转换 CPU 输入。转换缓冲区随调用释放。CUDA 自动混合精度由设备端 cuDNN 转换输入，保留原始张量及布局。显式调用 `astype` 时，`dispatch.castInto` 让 CPU 复用逐元素转换内核，CUDA 复用 cuDNN 的浮点转换和显存缓存，Metal 在 float16、bfloat16、float32 之间复用逐元素着色器，其他数值转换在共享缓冲区上完成。指定 `device="metal"` 的自动混合精度在输入转换着色器中先按目标类型舍入，再将 float32 数据交给 MPS。
 
 ## 6. 后端实现与 Kernel Registry
 
@@ -282,7 +282,7 @@ fn Kernel(comptime op: Operator, comptime backend: Backend) ?type {
 }
 ```
 
-[CPU 工厂](../src/kernels/cpu/registry.zig) 读取 `frontend.get(op).kind`，为每个声明生成入口。[CUDA](../src/kernels/cuda/registry.zig) 分别接入传输、矩阵乘法和张量运算。[Metal](../src/kernels/metal/registry.zig) 仅为矩阵乘法返回类型。实现内部仍可按数据类型、布局和硬件能力选择算法。
+[CPU 工厂](../src/kernels/cpu/registry.zig) 读取 `frontend.get(op).kind`，为每个声明生成入口。[CUDA](../src/kernels/cuda/registry.zig) 分别接入传输、矩阵乘法和张量运算。[Metal](../src/kernels/metal/registry.zig) 接入设备传输、MPS 矩阵乘法和 Metal 计算着色器。实现内部仍可按数据类型、布局和硬件能力选择算法。
 
 | 注册项 | 接入点 | 实现内部负责的工作 |
 |---|---|---|
@@ -290,11 +290,14 @@ fn Kernel(comptime op: Operator, comptime backend: Backend) ?type {
 | `cpu.sum` | [reduction.run](../src/kernels/cpu/reduction.zig) | 按归约计划遍历切片，累加后统一写入目标张量 |
 | `cpu.matmul` | [matmul.run](../src/kernels/cpu/matmul.zig) | 空输出、零 K、通用乘法与 [GEMM](../src/kernels/cpu/gemm.zig) 的分块、打包、线程和调优 |
 | `cuda.cublas.resident` | [CUDA matmul](../src/kernels/cuda/matmul.zig) | 在同一设备内计算，按需整理输入 |
-| `metal.mps` | [Metal matmul](../src/kernels/metal/matmul.zig) | MPS 常驻 float32 矩阵乘法 |
+| `metal.mps` | [Metal matmul](../src/kernels/metal/matmul.zig) | MPS 使用 float32 计算，低精度输入和输出在设备上转换 |
+| `metal.compute.*` | [Metal 张量运算](../src/kernels/metal/tensor.zig) | [着色器](../csrc/metal/tensor.metal) 直接读取带步长的视图，支持 float16、bfloat16 和 float32 的逐元素运算与多轴归约，以及同类型整数和 complex64 的基本算术 |
+| `metal.shared.cpu.*` | [共享存储运算](../src/kernels/metal/shared.zig) | CPU 直接访问共享 MTLBuffer，执行 float64、complex128、整数与复数归约及矩阵乘法等运算 |
+| `metal.runtime.*` | [Metal 注册表](../src/kernels/metal/registry.zig) | 填充与同类型复制复用 `Device.copy` |
 
 #### 覆盖与诊断
 
-`coverage(op, backend)` 按稳定 ID 和后端查表。工厂返回 `null` 时该组合标为 `missing`，实现只可声明 `partial` 或 `full`。CPU 全部为 `full`，CUDA 全部为 `partial`，Metal 仅矩阵乘法为 `partial`。Python 可读取 `arvon.primitives["matmul"].coverage`。覆盖声明独立于运行时是否有设备和相关动态库，CUDA 类型范围见[张量算子](cuda.md#张量算子)。
+`coverage(op, backend)` 按稳定 ID 和后端查表。工厂返回 `null` 时该组合标为 `missing`，实现只可声明 `partial` 或 `full`。CPU 全部为 `full`，CUDA 和 Metal 全部为 `partial`。Python 可读取 `arvon.primitives["matmul"].coverage`。覆盖声明独立于运行时是否有设备和相关动态库，CUDA 类型范围见[张量算子](cuda.md#张量算子)。
 
 [公共接口](../src/dispatch/kernel_api.zig) 将探测和执行分开。
 
@@ -325,7 +328,7 @@ fn Kernel(comptime op: Operator, comptime backend: Backend) ?type {
 | 当前默认 `a @ b` | CPU | CPU | CPU |
 | `matmul(a, b, backend="cuda")` | CPU | 设备不匹配，抛出 `ValueError` | 无 |
 | `a @ b`，两者常驻同一 CUDA 设备 | CUDA | CUDA，直接借用设备内存 | 同一 CUDA 设备 |
-| `a @ b`，两者常驻兼容的 Metal 设备且有可用内核 | Metal | Metal | 同一 Metal 设备 |
+| `a @ b`，两者常驻兼容的 Metal 设备且有可用内核 | Metal | MPS 或共享缓冲区上的 CPU 内核 | 同一 Metal 设备 |
 
 [placement.resolve](../src/dispatch/placement.zig) 解析设备。未指定后端时，从有存储的输入推导唯一设备，Python 弱标量随目标设备物化。检查 `out` 和显式请求的一致性。没有张量输入的创建算子使用显式设备或默认 CPU。不同设备编号、跨 CPU 和 GPU 混用需要显式传输。设备缓冲区使用独立的设备访问接口，避免将设备地址传给主机 `CpuView`。Meta 仅在语义需要时检查可用的位置描述。
 

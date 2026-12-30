@@ -68,7 +68,10 @@ pub fn castInto(dst: Operand, src: Operand) !void {
         const dev = Device{ .location = location };
         return dev.copy(dst.buffer, dst.layout, src.buffer, src.layout);
     }
-    if (location != .cuda) return error.InvalidCast;
+    if (location == .metal) {
+        const M = @import("../core/view.zig").View(.metal);
+        return kernels.metalCastInto(try M.device(dst.layout, dst.buffer, true), try M.device(src.layout, src.buffer, false));
+    }
     const V = @import("../core/view.zig").View(.cuda);
     return kernels.cudaCastInto(try V.device(dst.layout, dst.buffer, true), try V.device(src.layout, src.buffer, false));
 }
@@ -204,9 +207,12 @@ pub fn ExecutionPlan(comptime op: Operator) type {
             const target = try placement.resolve(&locations, if (out) |v| v.buffer.location else null, options.backend);
             const spill = if (high) try allocator.create(Spill) else null;
             errdefer if (spill) |s| allocator.destroy(s);
-            const result = try infer(op, values, options, if (spill) |s| &s.output else null);
+            var result = try infer(op, values, options, if (spill) |s| &s.output else null);
+            if (target == .metal and schema.kind == .reduction and values[0].dtype.isFloat() and values[0].dtype != .float64) {
+                result.types.compute = .{ .dtype = .float32 };
+                result.types.accumulator = result.types.compute;
+            }
             if (!kernels.supports(op, target.backend())) return error.UnsupportedBackend;
-            if (target == .metal and casts_inputs and result.types.inputs[0] != values[0].dtype) return error.UnsupportedDeviceCast;
             if (result.types.weak) |i| if (inputs[i].layout.dtype != result.types.inputs[i]) return error.InvalidCast;
 
             var derived: if (derives) [n]?Layout else void = if (derives) @splat(null) else {};
@@ -237,7 +243,7 @@ pub fn ExecutionPlan(comptime op: Operator) type {
                     try d.buffer.validate(d.layout);
                     if (d.layout.dtype == result.result.dtype and !stage(inputs, layouts, d)) break :blk .{ .direct = d };
                 }
-                const dtype = if (target.resident() and schema.kind == .binary and out != null) out.?.layout.dtype else result.result.dtype;
+                const dtype = if (target == .cuda and schema.kind == .binary and out != null) out.?.layout.dtype else result.result.dtype;
                 const dense = Layout.dense(dtype, result.result.dims(), if (spill) |s| &s.dense else null);
                 if (out) |d| break :blk .{ .temporary = .{ .target = d, .layout = dense } };
                 break :blk .{ .allocate = dense };
@@ -251,6 +257,9 @@ pub fn ExecutionPlan(comptime op: Operator) type {
             if (out.location.resident()) {
                 // Transfers already snapshot aliased sources before expansion.
                 if (schema.kind == .mutation) return false;
+                // Checked Metal kernels can fail after other lanes have written.
+                if (out.location == .metal and ((!dst.dtype.isFloat() and !dst.dtype.isComplex()) or
+                    (op == .div and dst.dtype.isComplex()))) return true;
                 if (!dst.isContiguous() or !out.aligned(dst)) return true;
                 inline for (inputs, layouts) |v, l| if (out.overlaps(dst, v.buffer, l)) return true;
                 return false;
@@ -278,7 +287,7 @@ pub fn ExecutionPlan(comptime op: Operator) type {
             var layouts: [n]*const Layout = undefined;
             inline for (0..n) |i| layouts[i] = self.layout(i);
             var q = api.Query(op).init(layouts, self.destination.layout(), &self.detail, self.types.compute);
-            if (self.target == .cuda) {
+            if (self.target.resident()) {
                 q.autocast = casts_inputs and self.types.inputs[0] != layouts[0].dtype;
             }
             return q;
@@ -312,7 +321,9 @@ pub fn ExecutionPlan(comptime op: Operator) type {
                 try kernels.executeResident(op, &q, buffers, output);
                 if (self.destination == .temporary) {
                     const target = self.destination.temporary.target;
-                    try dev.copy(target.buffer, target.layout, output, dst);
+                    if (target.layout.dtype != dst.dtype) {
+                        try castInto(target, .{ .layout = dst, .buffer = output });
+                    } else try dev.copy(target.buffer, target.layout, output, dst);
                 }
             } else {
                 var casts: if (casts_inputs) autocast.Buffers else void = if (casts_inputs) .{} else {};

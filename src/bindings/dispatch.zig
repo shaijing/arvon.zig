@@ -13,7 +13,6 @@ const Obj = pyz.Object;
 
 pub fn failure(err: anyerror) Obj {
     return switch (err) {
-        error.UnsupportedDeviceCast => pyz.fail(py.PyExc_TypeError, "resident autocast requires a device conversion kernel"),
         error.DeviceMismatch => pyz.fail(py.PyExc_ValueError, "tensor devices and backend must match; use .to(device) to move tensors explicitly"),
         error.MetalUnavailable => pyz.fail(py.PyExc_RuntimeError, "Metal or requested GPU unavailable"),
         error.MetalFailure => pyz.fail(py.PyExc_RuntimeError, "Metal execution failed"),
@@ -249,7 +248,7 @@ pub fn Api(comptime T: type) type {
             }
             if (kind == .reduction and !axesFor(av.?.shape.rank, p.dim, &options)) return null;
             if (schema.autocast() != .none) {
-                options.precision = autocastDtype(owner != null and T.header(owner).storage.backing.location() == .cuda);
+                options.precision = autocastDtype(if (owner != null) T.header(owner).storage.backing.location().backend() else .cpu);
                 if (py.PyErr_Occurred() != null) return null;
             }
             if (options.backend == .meta) {
@@ -413,7 +412,7 @@ pub fn Api(comptime T: type) type {
     };
 }
 
-fn autocastDtype(on_cuda: bool) ?core.DType {
+fn autocastDtype(target: D.Backend) ?core.DType {
     const module = py.PyImport_AddModule("arvon");
     if (module == null) return null;
     var ctx: Obj = null;
@@ -429,7 +428,7 @@ fn autocastDtype(on_cuda: bool) ?core.DType {
     var device: Obj = null;
     if (py.PyContextVar_Get(key, &py._Py_NoneStruct, &device) < 0 or device == null) return null;
     defer pyz.decref(device);
-    if (py.PyUnicode_CompareWithASCIIString(device, if (on_cuda) "cuda" else "cpu") != 0) return null;
+    if (py.PyUnicode_CompareWithASCIIString(device, @tagName(target)) != 0) return null;
     const dtype = scalar.dtype(val) orelse return null;
     if (dtype == .float16 or dtype == .bfloat16) return dtype;
     _ = pyz.fail(py.PyExc_ValueError, "invalid autocast dtype");

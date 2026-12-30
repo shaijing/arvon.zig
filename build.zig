@@ -38,6 +38,8 @@ pub fn build(b: *std.Build) void {
     // NVRTC compiles the embedded CUDA sources on demand.
     mod.addAnonymousImport("bf16.cu", .{ .root_source_file = b.path("csrc/cuda/bf16.cu") });
     mod.addAnonymousImport("tests/add.cu", .{ .root_source_file = b.path("csrc/cuda/tests/add.cu") });
+    // Metal compiles the embedded shader on first use.
+    mod.addAnonymousImport("tensor.metal", .{ .root_source_file = b.path("csrc/metal/tensor.metal") });
     const lib = b.addLibrary(.{
         .linkage = .dynamic,
         .name = "_native",

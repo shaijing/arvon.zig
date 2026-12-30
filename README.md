@@ -10,6 +10,7 @@ python/arvon/      # Python 包和公开接口
 src/               # Zig 计算逻辑、CPython 适配和模块注册
 csrc/cuda/         # NVTX 接口和运行时编译的 CUDA 内核
 csrc/cuda/tests/   # NVRTC 测试用 CUDA 源码
+csrc/metal/        # 运行时编译的 Metal 计算着色器
 tests/             # Python 集成测试
 docs/op.md         # 算子声明、变换和后端注册设计
 ```
@@ -137,7 +138,7 @@ assert not z.broadcast_to(y, (2, 3)).writable
 - `broadcast_to(x, shape)` 和 `x.broadcast_to(shape)` 返回只读视图，目标形状必须非负。
   `broadcast_arrays(*arrays)` 也接受数值和列表，返回同形状的只读视图元组。需要独立写入时调用 `.copy()`。
 
-`sum`、`sum_squares`、`mean`、`min` 和 `max` 在 CPU 和 CUDA 上全量归约时都返回同设备的零维张量。
+`sum`、`sum_squares`、`mean`、`min` 和 `max` 在 CPU、CUDA 和 Metal 上全量归约时都返回同设备的零维张量。
 结果可直接参与后续运算，调用 `.item()` 可取回 Python 标量。外部缓冲区的归约返回 CPU 张量。
 浮点结果按输出 dtype 舍入。例如两个 65504 的 float16 求和会得到 `inf`，需要更大范围时可在 CPU 上先调用 `.astype("float32")`。
 指定 `dim` 或 `keepdim=True` 时返回张量。`dim` 可以是负数或多个轴的元组。
@@ -202,10 +203,18 @@ ARVON_NUM_THREADS=8 .venv/bin/python benchmarks/bench_dispatch.py
 `Tensor.device` 返回 `"cpu"`、`"cuda:0"` 或 `"metal:0"` 等位置。
 `.to(device=None, *, copy=False)`、`.cpu()`、`.cuda(index)` 和 `.metal()` 执行显式传输。主机与设备之间的传输会等待完成。
 省略设备或指定当前设备时默认返回原对象，可用 `.to(copy=True)` 请求独立副本。跨设备运算需要显式搬移数据。
-CPU 和 CUDA 都注册了 18 个原语。CUDA 的逐元素运算、归约和矩阵乘法支持
-float16、bfloat16、float32 和 float64，包括混合浮点输入。整数和复数计算请使用 CPU。
-CUDA 的 `fill_` 和同类型 `copy_` 也支持非浮点张量。Metal 使用默认设备上的
-MPS 执行 float32 矩阵乘法。设备张量支持视图和写入，自动精度转换限于 CPU 张量。
+CPU、CUDA 和 Metal 都注册了 18 个原语。CUDA 的逐元素运算、归约和矩阵乘法支持
+float16、bfloat16、float32 和 float64，包括混合浮点输入。
+CUDA 和 Metal 的 `fill_` 和同类型 `copy_` 也支持非浮点张量。
+
+Metal 张量支持浮点、整数和复数算术，以及 `astype`。结果保留在原设备上。
+用 `arvon.explain(...)["kernel"]` 查看执行路径。
+
+- `metal.compute.*` 在 GPU 上执行 float16、bfloat16 和 float32 的逐元素运算及归约，
+  同类型整数的加、减、乘、整除、取负和绝对值，以及 complex64 的加、减、乘、除和取负。
+- `metal.mps` 在 GPU 上执行 float16、bfloat16 和 float32 矩阵乘法，使用 float32 累加。
+- `metal.shared.cpu.*` 由 CPU 直接访问共享的 Metal 缓冲区，处理 float64、complex128、
+  整数与复数的归约和矩阵乘法，以及着色器未覆盖的混合类型和其他运算。
 
 ```python
 import arvon as z
@@ -246,7 +255,9 @@ assert op.coverage["cpu"] == "full"
 bfloat16，也可以指定 `"float16"`。两者都用 float32 累加。上下文可嵌套，
 `arvon.autocast(None)` 临时关闭转换，退出时恢复之前的设置。
 
-默认作用于 CPU。用 `arvon.autocast("float16", device="cuda")` 在 GPU 上转换输入。
+默认作用于 CPU。指定 `device="cuda"` 或 `device="metal"` 可在对应 GPU 上转换输入。
+例如 `with arvon.autocast("float16", device="metal"):` 会先将两个 float32 输入按 float16 舍入，
+以 float32 累加并返回 float16 结果。原张量保持不变。
 `arvon.set_float32_matmul_precision("high")` 允许 CUDA 的 float32 矩阵乘法使用 TF32。
 默认值为 `"highest"`。详见 [CUDA 计算精度](docs/cuda.md#计算精度)。
 
@@ -426,7 +437,7 @@ Python 整数标量通常保留张量类型，整数张量和 Python 浮点标�
 `float64`。布尔张量间的加法和乘法分别表示逻辑或和逻辑与，不支持布尔减法。
 
 整数运算保留越界检查，不会自动回绕。整数求和和平方和的结果按有符号或
-无符号 64 位检查，布尔求和返回真值个数。浮点求和及平方和用 `float64` 累加。
+无符号 64 位检查，布尔求和返回真值个数。Metal 着色器使用 `float32` 累加浮点求和及平方和，其他浮点路径使用 `float64`。
 本项目的溢出、除零和累加规则与 NumPy 部分默认行为不同。
 
 ### BFloat16
@@ -449,7 +460,7 @@ assert (a + a.astype("float16")).dtype == "float32"
 从 float32 和 float64 转换时直接按最近值舍入，恰好在中点时选择尾数最低位
 为偶数的结果。过大值变为带符号无穷，极小值可变为次正规数或带符号零。
 数值转换将信号 NaN 静默化。BF16 算术使用 float32 计算后舍入，求和、平方和
-及均值使用 float64 累加。与 8 位整数张量混算保留 BF16，与 float16、float32
+及均值在 Metal 上使用 float32 累加，在 CPU 和 CUDA 上使用 float64 累加。与 8 位整数张量混算保留 BF16，与 float16、float32
 或 16 位整数张量混算提升为 float32，与 32/64 位整数或 float64 张量混算提升为 float64。
 
 Python 的标准缓冲区格式没有 BF16 编码，直接调用 `memoryview(a)` 会抛出
@@ -925,5 +936,5 @@ uv run --isolated --no-project --python 3.14 --with "$wheel" \
 - `src/ops/` 声明内置原语并完成抽象求值。
 - `src/core/iterator.zig` 合并可连续遍历的轴，为二元内核生成带步长的区间。
 - `src/kernels/cpu/` 实现 CPU 数值内核、SIMD 和并行分段。
-- `src/kernels/cuda/` 和 `src/kernels/metal/` 分别注册 NVIDIA 库算子和 MPS 矩阵乘法。
+- `src/kernels/cuda/` 和 `src/kernels/metal/` 分别注册 NVIDIA 库算子和 Metal 计算着色器、MPS 矩阵乘法及设备传输。
 - `src/root.zig` 汇总 Zig 公共接口与测试入口。

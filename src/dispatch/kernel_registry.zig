@@ -15,6 +15,7 @@ const Layout = @import("../core/layout.zig").Layout;
 
 pub const directScalar = cuda.directScalar;
 const runtime = @import("../runtime/cuda.zig");
+pub const metalCastInto = metal.castInto;
 pub const cudaCastInto = cuda.castInto;
 pub const cudaAvailable = cuda.available;
 pub const clearIdleHandles = cuda.clearIdleHandles;
@@ -80,7 +81,7 @@ pub inline fn select(comptime op: Operator, backend: Backend, q: *const api.Quer
                 if (report) |out| out.rejection = .{ .name = K.name, .reason = reason };
                 return error.InvalidOperation;
             }
-            if (report) |out| out.name = K.name;
+            if (report) |out| out.name = if (@hasDecl(K, "nameFor")) K.nameFor(q) else K.name;
         },
     }
 }
@@ -147,13 +148,12 @@ pub fn executeResident(comptime op: Operator, q: *const api.Query(op), inputs: a
 test "coverage is per frontend operator and backend" {
     for (frontend.operators) |op| {
         try std.testing.expectEqual(Coverage.full, coverage(op, .cpu));
-        const expected: Coverage = if (op == .matmul) .partial else .missing;
         try std.testing.expectEqual(Coverage.partial, coverage(op, .cuda));
-        try std.testing.expectEqual(expected, coverage(op, .metal));
+        try std.testing.expectEqual(Coverage.partial, coverage(op, .metal));
     }
 }
 
-test "probe distinguishes missing implementations and unsupported dtype" {
+test "probe distinguishes unsupported layouts and dtypes" {
     const a = Layout.vector(.float32, 2).slice(1, 2, -1, null);
     const plan = try MatmulPlan.init(a, a, null);
     const dst = Layout.dense(.float32, &.{}, null);
@@ -164,7 +164,11 @@ test "probe distinguishes missing implementations and unsupported dtype" {
     const mixed = explain(.matmul, .cuda, &api.Query(.matmul).init(.{ &a, &b }, &dst, &plan, .{ .dtype = .float32 }));
     try std.testing.expectEqual(null, mixed.name);
     try std.testing.expectEqual(api.RejectReason.dtype, mixed.rejection.?.reason);
-    try std.testing.expectError(error.UnsupportedBackend, select(.add, .metal, &api.Query(.add).init(.{ &a, &a }, &a, &.{ 0, 0 }, .{ .dtype = .float32 }), null));
+    const strided = explain(.add, .metal, &api.Query(.add).init(.{ &a, &a }, &a, &.{ 0, 0 }, .{ .dtype = .float32 }));
+    try std.testing.expectEqual(api.RejectReason.layout, strided.rejection.?.reason);
+    const dense = Layout.vector(.float32, 2);
+    const add = explain(.add, .metal, &api.Query(.add).init(.{ &a, &a }, &dense, &.{ 0, 0 }, .{ .dtype = .float32 }));
+    try std.testing.expectEqualStrings("metal.compute.add", add.name.?);
 }
 
 test "resident accelerator matmul covers strided input and empty contraction" {

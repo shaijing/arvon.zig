@@ -64,10 +64,6 @@ pub fn Api(comptime T: type) type {
                 try dev.copy(buffer, &dense, src, input);
                 layout = &dense;
             }
-            if (dst.location == .metal) {
-                const broadcast = layout.broadcastTo(out.dims(), &axes) orelse return error.IncompatibleShape;
-                return dev.copy(dst, out, buffer, &broadcast);
-            }
             const dest = core.dispatch.Operand{ .layout = out, .buffer = dst };
             const source = core.dispatch.Operand{ .layout = layout, .buffer = buffer };
             var call = try core.dispatch.plan(op, .{ dest, source }, dest, .{ .mode = .inplace });

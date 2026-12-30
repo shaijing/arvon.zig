@@ -77,6 +77,9 @@ pub fn Api(comptime T: type) type {
         }
 
         fn converted(t: Type, src: core.dispatch.Operand, dtype: DType) Object {
+            if (src.layout.dtype.isComplex() and !dtype.isComplex() and dtype != .boolean) {
+                if (py.PyErr_WarnEx(py.PyExc_RuntimeWarning, "Casting complex values to real discards the imaginary part", 1) < 0) return null;
+            }
             const result = T.allocateAt(t, src.layout.dims(), dtype, src.buffer.location);
             if (result == null) return null;
             const h = T.header(result);
@@ -92,9 +95,6 @@ pub fn Api(comptime T: type) type {
         }
 
         pub fn convert(t: Type, view: Host, dtype: DType) Object {
-            if (view.layout.dtype.isComplex() and !dtype.isComplex() and dtype != .boolean) {
-                if (py.PyErr_WarnEx(py.PyExc_RuntimeWarning, "Casting complex values to real discards the imaginary part", 1) < 0) return null;
-            }
             return converted(t, core.dispatch.Operand.host(view) catch |err| return binding.failure(err), dtype);
         }
 
@@ -102,7 +102,7 @@ pub fn Api(comptime T: type) type {
             const dtype = scalar.dtype(arg) orelse return null;
             const h = T.header(obj);
             if (T.location(obj) == .cpu) return convert(obj.*.ob_type, h.view(), dtype);
-            if (dtype != h.layout.dtype and (T.location(obj) != .cuda or !dtype.isFloat() or !h.layout.dtype.isFloat()))
+            if (T.location(obj) == .cuda and dtype != h.layout.dtype and (!dtype.isFloat() or !h.layout.dtype.isFloat()))
                 return pyz.fail(py.PyExc_TypeError, "device dtype conversion requires CUDA floating-point tensors");
             return converted(obj.*.ob_type, .{ .layout = &h.layout, .buffer = T.buffer(obj).? }, dtype);
         }

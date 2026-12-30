@@ -1,6 +1,7 @@
 """Device-aware storage, lifetime and native transfer integration."""
 
 import gc
+import math
 import sys
 import unittest
 
@@ -116,12 +117,8 @@ class DeviceChecks:
     def test_device_guards(self):
         x = z.Tensor([[1, 2], [3, 4]], "float32", device=self.target)
         with z.autocast("bf16"):
-            if self.target.startswith("cuda"):
-                self.assertEqual((x @ x).dtype, "float32")
-                self.assertEqual(z.explain("matmul", x, x)["dtype"], "float32")
-            else:
-                with self.assertRaisesRegex(TypeError, "resident autocast"):
-                    x @ x
+            self.assertEqual((x @ x).dtype, "float32")
+            self.assertEqual(z.explain("matmul", x, x)["dtype"], "float32")
         with self.assertRaises(BufferError):
             memoryview(x)
         with self.assertRaises(BufferError):
@@ -132,10 +129,7 @@ class DeviceChecks:
             z.matmul(x, x, out=x.cpu())
         with self.assertRaises((ValueError, TypeError)):
             z.matmul(x, x, backend="cpu")
-        if self.target.startswith("metal"):
-            with self.assertRaises((ValueError, TypeError)):
-                x + x
-        elif z.cuda_libraries("cudnn")["cudnn"]["bindings"]:
+        if self.target.startswith("metal") or z.cuda_libraries("cudnn")["cudnn"]["bindings"]:
             self.assertEqual((x + x).tolist(), [[2, 4], [6, 8]])
         else:
             with self.assertRaisesRegex(RuntimeError, "cuDNN"):
@@ -175,3 +169,192 @@ class CudaStorageTests(DeviceChecks, unittest.TestCase):
 class MetalStorageTests(DeviceChecks, unittest.TestCase):
     target = "metal:0"
     code = (8, 0)
+
+    def test_pointwise_broadcast_and_writeback(self):
+        for dtype in ("float16", "bfloat16", "float32"):
+            a = z.Tensor([[1], [-3], [7]], dtype)
+            b = z.Tensor([1, 2, 4], dtype)
+            x, y = a.metal()[::-1], b.metal()[::-1]
+            for op in (z.add, z.sub, z.mul, z.div, z.floor_divide):
+                with self.subTest(dtype=dtype, op=op):
+                    result = op(x, y)
+                    self.assertEqual(result.device, self.target)
+                    self.assertEqual(result.dtype, dtype)
+                    self.assertEqual(result.tolist(), op(a[::-1], b[::-1]).tolist())
+            self.assertEqual((2 - x).tolist(), (2 - a[::-1]).tolist())
+            self.assertEqual((x[:0] + y).shape, (0, 3))
+            dst = (x + y).T
+            expected = dst.cpu() + dst.cpu().T
+            self.assertIs(z.add(dst, dst.T, out=dst), dst)
+            self.assertEqual(dst.tolist(), expected.tolist())
+            dst *= 2
+            self.assertEqual(dst.tolist(), (expected * 2).tolist())
+
+    def test_unary_and_special_values(self):
+        a = z.Tensor([0.25, 1, 2, 4], "float32")
+        x = a.metal()[::-1]
+        for op in (z.neg, z.abs, z.sqrt, z.exp, z.log):
+            actual = op(x).tolist()
+            for v, ref in zip(actual, op(a[::-1]).tolist(), strict=True):
+                self.assertTrue(math.isclose(v, ref, rel_tol=1e-6, abs_tol=1e-7))
+        y = z.Tensor([0, 1, -1], "float32").metal() / 0
+        self.assertTrue(math.isnan(y[0]))
+        self.assertEqual(y[1:].tolist(), [math.inf, -math.inf])
+        for op in (z.min, z.max, z.sum):
+            self.assertTrue(math.isnan(op(y).item()))
+
+    def test_projected_reductions(self):
+        for dtype in ("float16", "bfloat16", "float32"):
+            a = z.Tensor(range(24), dtype).reshape(2, 3, 4)
+            x = a.metal()[::-1, :, 3:0:-1]
+            for op in (z.sum, z.sum_squares, z.mean, z.min, z.max):
+                actual = op(x, dim=(0, 2), keepdim=True)
+                expected = op(a[::-1, :, 3:0:-1], dim=(0, 2), keepdim=True)
+                self.assertEqual(actual.tolist(), expected.tolist())
+                self.assertEqual(actual.dtype, dtype)
+            self.assertEqual(z.explain("sum", x)["accumulator"], "float32")
+            empty = x[:, :, :0]
+            self.assertEqual(empty.sum(dim=2).tolist(), [[0] * 3] * 2)
+            self.assertEqual(empty.sum_squares().item(), 0)
+        large = z.Tensor([1, 2, 3], "float32").metal().expand(513, 3)
+        self.assertEqual(large.sum(dim=0).tolist(), [513, 1026, 1539])
+
+    def test_cast_and_mixed_matmul(self):
+        a = z.Tensor([[1, 2], [3, 4]], "float32")
+        x = a.metal()
+        for left in ("float16", "bfloat16", "float32"):
+            for right in ("float16", "bfloat16", "float32"):
+                lhs = x.T.astype(left)
+                rhs = x.astype(right)[:, ::-1]
+                self.assertEqual(lhs.device, self.target)
+                for op in (z.add, z.matmul):
+                    expected = op(a.T.astype(left), a.astype(right)[:, ::-1])
+                    actual = op(lhs, rhs)
+                    self.assertEqual(actual.dtype, expected.dtype)
+                    self.assertEqual(actual.tolist(), expected.tolist())
+        self.assertEqual(x.astype("float64").tolist(), a.tolist())
+
+    def test_high_rank_and_offset_output(self):
+        shape = (2, 1, 1, 1, 3, 1, 1, 1, 2)
+        a = z.Tensor(range(12), "float32").reshape(*shape)
+        x = a.metal()[::-1]
+        data = z.Tensor([-1] * 14, "float32").metal()
+        out = data[1:-1].reshape(*shape)
+        self.assertFalse(z.explain("add", x, x, out=out)["staged"])
+        self.assertIs(z.add(x, x, out=out), out)
+        self.assertEqual(data.tolist(), [-1] + (a[::-1] * 2).reshape(12).tolist() + [-1])
+        self.assertEqual(out.sum(dim=(0, 8)).tolist(), (a * 2).sum(dim=(0, 8)).tolist())
+
+    def test_bfloat16_rounding(self):
+        host = z.Tensor([1 + 2**-8, 1 + 3 * 2**-8, -0.0, math.inf], "float32")
+        actual = host.metal()[::-1].astype("bfloat16")
+        self.assertEqual(actual.bf16_bits().tolist(), host[::-1].astype("bfloat16").bf16_bits().tolist())
+
+    def test_autocast_metal(self):
+        # Rounding the inputs before cancellation differs from casting the output.
+        host = z.Tensor([[1, 1 + 2**-13], [2, 3]], "float32")
+        a = host.metal()[:, ::-1]
+        b = z.Tensor([[1], [-1]], "float32").metal()
+        for dtype in ("float16", "bfloat16"):
+            with z.autocast(dtype, device="metal"):
+                self.assertEqual((host @ host).dtype, "float32")
+                self.assertEqual((a + a).dtype, "float32")
+                self.assertEqual((a @ b.astype("float16")).dtype, "float32")
+                info = z.explain("matmul", a, b)
+                self.assertEqual(info["dtype"], dtype)
+                self.assertEqual(info["compute_dtype"], "float32")
+                self.assertEqual(info["kernel"], "metal.mps")
+                self.assertEqual(z.matmul(a, b, backend="meta")["dtype"], dtype)
+                out = z.Tensor([[0], [0]], dtype).metal()
+                self.assertIs(z.matmul(a, b, out=out), out)
+                self.assertEqual(out.tolist(), [[0], [1]])
+                with z.autocast(None):
+                    self.assertEqual((a @ b).tolist(), [[2**-13], [1]])
+                self.assertEqual((a @ b).dtype, dtype)
+            self.assertEqual((a @ b).dtype, "float32")
+            self.assertEqual(a.tolist(), host[:, ::-1].tolist())
+
+    def test_integer_arithmetic_and_limits(self):
+        for bits in (8, 16, 32, 64):
+            for signed in (True, False):
+                dtype = ("int" if signed else "uint") + str(bits)
+                maximum = (1 << (bits - signed)) - 1
+                minimum = -maximum - 1 if signed else 0
+                with self.subTest(dtype=dtype):
+                    host = z.Tensor([minimum, 0, 1, maximum], dtype)
+                    x = host.metal()[::-1]
+                    self.assertEqual(z.explain("add", x, x)["kernel"], "metal.compute.add")
+                    self.assertEqual((x // 3).tolist(), (host[::-1] // 3).tolist())
+                    self.assertEqual((x * 1).tolist(), x.tolist())
+                    self.assertEqual((x - x).tolist(), [0] * 4)
+                    self.assertEqual((x + 0).tolist(), x.tolist())
+                    self.assertEqual((x / 2).tolist(), (host[::-1] / 2).tolist())
+                    out = z.Tensor([9] * 4, dtype).metal()
+                    for op, v in ((z.add, 1), (z.sub, 1), (z.mul, 2)):
+                        with self.assertRaises(OverflowError):
+                            op(x, v, out=out)
+                        self.assertEqual(out.tolist(), [9] * 4)
+                    with self.assertRaises(ZeroDivisionError):
+                        z.floor_divide(x, 0, out=out)
+                    self.assertEqual(out.tolist(), [9] * 4)
+                    with self.assertRaises(OverflowError):
+                        x += 1
+                    self.assertEqual(x.tolist(), host[::-1].tolist())
+                    if signed:
+                        for op in (z.neg, z.abs):
+                            with self.assertRaises(OverflowError):
+                                op(x)
+                        with self.assertRaises(OverflowError):
+                            x // -1
+                        self.assertEqual((-x[:3]).tolist(), [-maximum, -1, 0])
+                    else:
+                        with self.assertRaises(OverflowError):
+                            -x
+
+    def test_complex_arithmetic(self):
+        for dtype in ("complex64", "complex128"):
+            a = z.Tensor([[1+2j, 3-4j], [2j, -1]], dtype)
+            b = z.Tensor([1j, 2-1j], dtype)
+            x, y = a.metal().T, b.metal()[::-1]
+            for op in (z.add, z.sub, z.mul, z.div, z.matmul):
+                actual = op(x, y)
+                self.assertEqual(actual.device, self.target)
+                self.assertEqual(actual.dtype, dtype)
+                for v, ref in zip(actual.reshape(-1).tolist(), op(a.T, b[::-1]).reshape(-1).tolist(), strict=True):
+                    self.assertAlmostEqual(v, ref, places=5)
+            for op in (z.neg, z.abs, z.sqrt, z.exp, z.log, z.sum, z.sum_squares, z.mean, z.min, z.max):
+                self.assertEqual(op(x).tolist(), op(a.T).tolist())
+            out = x.copy()
+            with self.assertRaises(ZeroDivisionError):
+                z.div(x, z.Tensor([1j, 0], dtype).metal(), out=out)
+            self.assertEqual(out.tolist(), x.tolist())
+            with self.assertRaises(TypeError):
+                x // y
+            with self.assertWarns(RuntimeWarning):
+                self.assertEqual(x.astype("float64").tolist(), [[1, 0], [3, -1]])
+
+    def test_shared_precision_and_promotion(self):
+        eps = 2**-45
+        a = z.Tensor([[1 + eps, -1], [2, 3]], "float64")
+        x = a.metal()
+        self.assertEqual(z.explain("add", x, x)["kernel"], "metal.shared.cpu.add")
+        self.assertEqual((x - 1)[0, 0], eps)
+        self.assertEqual(x[0].sum().item(), eps)
+        self.assertEqual((x @ x.T).tolist(), (a @ a.T).tolist())
+        self.assertEqual(x.exp().tolist(), a.exp().tolist())
+        for dtype in ("int16", "uint32", "int64", "float32", "complex64"):
+            b = z.Tensor([3, 4], dtype)
+            y = b.metal()
+            for op in (z.add, z.mul, z.div, z.matmul):
+                result = op(x, y)
+                self.assertEqual(result.dtype, op(a, b).dtype)
+                self.assertEqual(result.tolist(), op(a, b).tolist())
+        ints = z.Tensor([[1, 2], [3, 4]], "int32").metal()
+        self.assertEqual((ints @ ints).tolist(), [[7, 10], [15, 22]])
+        self.assertEqual(ints.T.sum(dim=0).tolist(), [3, 7])
+        self.assertEqual(ints.mean().item(), 2.5)
+        self.assertEqual(ints.sum_squares().item(), 30)
+        small = ints.astype("int8")
+        with self.assertRaises(OverflowError):
+            small += z.Tensor([2, 128], "int32").metal()
+        self.assertEqual(small.tolist(), ints.tolist())

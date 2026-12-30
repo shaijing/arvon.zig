@@ -1,5 +1,12 @@
 //! FP32 resident Metal matmul. All MPS objects stay live under the local
 //! autorelease pool until the command buffer has finished.
+const compute = @import("compute.zig");
+const tensor = @import("tensor.zig");
+const DType = @import("../../dtype.zig").DType;
+const Layout = @import("../../core/layout.zig").Layout;
+const Storage = @import("../../core/storage.zig").Storage;
+const allocator = @import("../../allocator.zig").allocator;
+const Error = @import("../../dispatch/kernel_api.zig").KernelError;
 const View = @import("../../core/view.zig").View(.metal);
 const device = @import("../../core/device.zig");
 const metal = @import("../../runtime/metal.zig");
@@ -26,7 +33,29 @@ fn bind(buffer: device.Buffer, offset: usize, desc: Id) device.Error!Id {
     return send(?Id, try alloc("MPSMatrix"), "initWithBuffer:offset:descriptor:", .{ buffer.handle, offset, desc }) orelse error.MetalFailure;
 }
 
-pub fn run(dst: View, a: View, b: View) device.Error!void {
+// MPS receives FP32 matrices. Convert low-precision operands in logical
+// order before constructing the batch plan, then narrow the result once.
+const Temporary = struct {
+    storage: ?Storage = null,
+    spill: Layout.Spill = undefined,
+    layout: Layout = undefined,
+
+    fn prepare(self: *Temporary, v: View, output: bool, rounding: ?DType) Error!View {
+        if (v.layout.dtype == .float32 and rounding == null) return v;
+        const dev = device.Device{ .location = v.data.location };
+        self.layout = Layout.dense(.float32, v.dims(), &self.spill);
+        self.storage = try dev.allocate(self.layout.nbytes());
+        const tmp = try View.device(&self.layout, self.storage.?.buffer().?, true);
+        if (!output) try tensor.convert(tmp, v, rounding);
+        return tmp;
+    }
+
+    fn deinit(self: *Temporary) void {
+        if (self.storage) |*storage| storage.deinit(allocator);
+    }
+};
+
+pub fn run(dst: View, a: View, b: View) Error!void {
     const dev = device.Device{ .location = dst.data.location };
     const gpu = try dev.metalDevice();
     if (dst.len() == 0) return;
@@ -37,13 +66,27 @@ pub fn run(dst: View, a: View, b: View) device.Error!void {
         @memset(bytes[start..][0..dst.nbytes()], 0);
         return;
     }
+    var temps: [3]Temporary = @splat(.{});
+    defer for (&temps) |*tmp| tmp.deinit();
+    // Only autocast can lower an FP32 pair. Round both inputs before
+    // multiplication, keeping FP32 storage for MPS accumulation.
+    const rounding: ?DType = if (a.layout.dtype == .float32 and b.layout.dtype == .float32 and dst.layout.dtype != .float32) dst.layout.dtype else null;
+    const output = try temps[0].prepare(dst, true, null);
+    const lhs = try temps[1].prepare(a, false, rounding);
+    const rhs = try temps[2].prepare(b, false, rounding);
+    try multiply(dev, gpu, output, lhs, rhs);
+    if (temps[0].storage != null) try tensor.castInto(dst, output);
+}
+
+fn multiply(dev: device.Device, gpu: Id, dst: View, a: View, b: View) device.Error!void {
+    const start: usize = @intCast(dst.layout.offset);
     var spill: matrix.Spill = undefined;
     var inputs = try matrix.Operands.init(.metal, dst, a, b, &spill);
     defer inputs.deinit();
     const plan = &inputs.plan;
     const left = &inputs.left;
     const right = &inputs.right;
-    const pool = send(?Id, try class("NSAutoreleasePool"), "new", .{}) orelse return error.OutOfMemory;
+    const pool = try compute.pool();
     defer send(void, pool, "drain", .{});
     const op = send(?Id, try alloc("MPSMatrixMultiplication"), "initWithDevice:transposeLeft:transposeRight:resultRows:resultColumns:interiorColumns:alpha:beta:", .{
         gpu, @as(bool, false), @as(bool, false), plan.rows, plan.cols, plan.inner, @as(f64, 1), @as(f64, 0),
@@ -65,8 +108,5 @@ pub fn run(dst: View, a: View, b: View) device.Error!void {
         defer send(void, out, "release", .{});
         send(void, op, "encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:", .{ command, lhs, rhs, out });
     }
-    send(void, command, "commit", .{});
-    send(void, command, "waitUntilCompleted", .{});
-    const completed: usize = 4; // MTLCommandBufferStatusCompleted
-    if (send(usize, command, "status", .{}) != completed) return error.MetalFailure;
+    try compute.finish(command);
 }
