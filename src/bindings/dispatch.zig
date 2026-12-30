@@ -259,11 +259,8 @@ pub fn Api(comptime T: type) type {
             const left = if (resident and lhs) &T.header(p.left).layout else a.?.layout;
             const right = if (resident and rhs) &T.header(p.right).layout else if (b) |v| v.layout else null;
             call.prepare(left, right) catch |err| return failure(err);
-            if (kind == .reduction and !p.explain and (p.dim == null or p.dim == &py._Py_NoneStruct) and !options.keep and out == null and !call.recording.tracking()) {
-                const value = if (resident)
-                    call.scalarResident(T.buffer(p.left).?) catch |err| return failure(err)
-                else
-                    call.scalar(a.?) catch |err| return failure(err);
+            if (kind == .reduction and !resident and !p.explain and (p.dim == null or p.dim == &py._Py_NoneStruct) and !options.keep and out == null and !call.recording.tracking()) {
+                const value = call.scalar(a.?) catch |err| return failure(err);
                 return switch (value) {
                     inline else => |x| scalar.box(x),
                 };

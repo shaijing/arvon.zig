@@ -77,7 +77,7 @@ pub fn Query(comptime op: Operator) type {
     };
 }
 
-// Only reductions can use the unrounded wide-scalar result path.
+// Only CPU reductions can use the unrounded wide-scalar result path.
 pub fn Prepared(comptime op: Operator, comptime memory: Backend) type {
     const V = DeviceView(memory);
     const ReductionTarget = union(enum) { tensor: V, scalar: *Result };
@@ -87,6 +87,6 @@ pub fn Prepared(comptime op: Operator, comptime memory: Backend) type {
         a: V,
         b: ?V,
         detail: *const Detail(op),
-        output: if (registry.get(op).kind == .reduction) ReductionTarget else V,
+        output: if (memory == .cpu and registry.get(op).kind == .reduction) ReductionTarget else V,
     };
 }

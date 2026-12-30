@@ -117,7 +117,8 @@ assert (Tensor([1, 2]) @ Tensor([3, 4])).item() == 11
 形状。`expand()` 通过零步长共享内存，多位置指向同一元素时视图只读。
 要独立修改每个位置，先调用 `copy()`。
 
-`sum`、`sum_squares`、`mean`、`min` 和 `max` 在未启用梯度跟踪时无参数调用返回 Python 标量。
+`sum`、`sum_squares`、`mean`、`min` 和 `max` 在 CUDA 上无参数调用时返回同设备的零维张量。
+结果可直接参与后续 GPU 运算，调用 `.item()` 可取回 Python 标量。CPU 在未跟踪梯度时仍返回 Python 标量。
 指定 `dim` 或 `keepdim=True` 时返回张量。`dim` 可以是负数或多个轴的元组。
 `min` 和 `max` 只返回值。整数求和使用 64 位输出，整数均值返回 float64。
 

@@ -231,7 +231,7 @@ pub fn executeResident(comptime op: Operator, selection: Selection(op), q: *cons
                 .a = try V.device(q.a, a, false),
                 .b = if (b) |rhs| try V.device(q.b.?, rhs, false) else null,
                 .detail = q.detail,
-                .output = if (comptime frontend.get(op).kind == .reduction) .{ .tensor = try V.device(q.dst.?, dst, true) } else try V.device(q.dst.?, dst, true),
+                .output = try V.device(q.dst.?, dst, true),
             };
             return Bucket(op, target).execute(choice, &args);
         },
@@ -244,17 +244,14 @@ pub fn run(comptime op: Operator, backend: Backend, a: View, b: ?View, dst: View
     try execute(op, choice, a, b, dst, detail);
 }
 
-// Scalar reductions preserve the wide accumulator of the public Python
-// API while still selecting the same registered reduction implementation.
-pub fn scalar(comptime op: Operator, a: anytype, detail: *const Detail(op)) api.KernelError!Result {
-    const location = @TypeOf(a).target;
+// CPU scalar reductions preserve the wide accumulator of the Python API.
+pub fn scalar(comptime op: Operator, a: View, detail: *const Detail(op)) api.KernelError!Result {
     if (detail.outer.shape.rank != 0 or detail.inner.len() != a.len()) return error.InvalidOperation;
-    const q = api.Query(op).init(a.layout, null, null, detail, location != .cpu);
-    if (comptime !supports(op, location)) return error.UnsupportedBackend;
-    const choice = try select(op, location, &q, null);
+    const q = api.Query(op).init(a.layout, null, null, detail, false);
+    const choice = try select(op, .cpu, &q, null);
     var value: Result = undefined;
-    const args = api.Prepared(op, location){ .a = a, .b = null, .detail = detail, .output = .{ .scalar = &value } };
-    try Bucket(op, location).execute(@field(choice, @tagName(location)), &args);
+    const args = api.Prepared(op, .cpu){ .a = a, .b = null, .detail = detail, .output = .{ .scalar = &value } };
+    try Bucket(op, .cpu).execute(choice.cpu, &args);
     return value;
 }
 

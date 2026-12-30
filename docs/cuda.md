@@ -20,7 +20,7 @@ Linux 上通过 `libcudart.so` 和 `libcuda.so.1` 按需加载符号，Zig 程�
 
 计算支持 float16、bfloat16、float32 和 float64。逐元素运算将低精度输入扩展到 float32，归约使用 float64 累加，类型转换由 cuDNN 完成。张量结果写回前按前端推导的类型转换。矩阵乘法使用 cuBLAS 的相应输入类型，半精度和 BF16 以 float32 累加。逐元素运算和归约的输入元素数上限为 `2^31 - 1`。
 
-常驻张量的非连续布局在设备端整理。归约按保留轴和归约轴分组，支持多轴和 `keepdim`。全量标量归约只回传一个值。除法写入前回传最小绝对值，以便发现正负零时抛出 `ZeroDivisionError` 并保留原输出。
+常驻张量的非连续布局在设备端整理。归约按保留轴和归约轴分组，支持多轴和 `keepdim`。全量归约将结果写入同设备的零维张量，保留输入浮点类型。调用 `.item()` 时才将该值读回为 Python 标量。除法写入前回传最小绝对值，以便发现正负零时抛出 `ZeroDivisionError` 并保留原输出。
 
 ### 显式设备迁移
 
@@ -32,6 +32,9 @@ import arvon as z
 x = z.Tensor([[1, 2], [3, 4]], "float32").to(device="cuda:0")
 y = (x @ x.T) + 1
 assert y.device == x.device
+total = y.sum()
+assert total.shape == () and total.device == y.device
+assert total.item() == 56
 assert y.sum(dim=1).cpu().tolist() == [18, 38]
 ```
 

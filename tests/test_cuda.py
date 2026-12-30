@@ -101,12 +101,29 @@ class CudaTensorTests(unittest.TestCase):
             x, y = a[:, ::-1, 1:], a.cuda()[:, ::-1, 1:]
             for op in (arvon.sum, arvon.sum_squares, arvon.min, arvon.max, arvon.mean):
                 with self.subTest(dtype=dtype, op=op):
-                    self.assertEqual(op(y), op(x))
-                    self.assertEqual(op(y, backend="cuda"), op(x))
+                    self.assertIsInstance(op(x), float)
+                    expected_scalar = op(x, dim=(0, 1, 2))
+                    for result in (op(y), op(y, dim=None, backend="cuda")):
+                        self.assertIsInstance(result, arvon.Tensor)
+                        self.assertEqual(result.shape, ())
+                        self.assertEqual(result.dtype, dtype)
+                        self.assertEqual(result.device, y.device)
+                        self.assertEqual(result.item(), expected_scalar.item())
+                        self.assertEqual(result.mean().item(), expected_scalar.item())
                     expected = op(x, dim=(0, 2), keepdim=True)
                     self.check_tensor(op(y, dim=(0, 2), keepdim=True), expected)
                     self.check_tensor(op(y, dim=(0, 2), keepdim=True, backend="cuda"), expected)
             self.assertEqual(y.sum(dim=1).device, y.device)
+
+    def test_full_reduction_stays_on_device(self):
+        x = arvon.Tensor([[1, 2], [3, 4]], "float32", device="cuda")
+        total = x.sum()
+        self.assertEqual((x - total).tolist(), [[-9, -8], [-7, -6]])
+        self.assertEqual(total.mean().device, x.device)
+        self.assertEqual(total.mean().item(), 10)
+        self.assertEqual(x.sum(keepdim=True).shape, (1, 1))
+        self.assertIs(x.mean(out=total), total)
+        self.assertEqual(total.item(), 2.5)
 
     def test_scalars_promotion_and_writeback(self):
         a = arvon.Tensor([[1, 2], [3, 4]], "float32")
@@ -141,13 +158,13 @@ class CudaTensorTests(unittest.TestCase):
                     self.assertEqual(x.tolist(), [7] * len(values))
             y = arvon.Tensor([float("nan"), 1], dtype).cuda()
             self.assertTrue(math.isnan((1 / y)[0]))
-            self.assertTrue(math.isnan(y.max()))
+            self.assertTrue(math.isnan(y.max().item()))
 
     def test_empty_and_high_rank(self):
         x = arvon.Tensor([], "float32").reshape(3, 0).cuda()
         self.assertEqual((x + 1).shape, x.shape)
         self.assertEqual(x.sum(dim=1).tolist(), [0, 0, 0])
-        self.assertEqual(x.sum_squares(), 0)
+        self.assertEqual(x.sum_squares().item(), 0)
         with self.assertRaises(ValueError):
             x.mean()
         a = arvon.Tensor(range(8), "float32").reshape(2, 1, 1, 1, 1, 2, 1, 1, 2)

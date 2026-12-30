@@ -256,17 +256,6 @@ pub fn Call(comptime op: Operator) type {
             return kernels.scalar(op, a, &self.detail);
         }
 
-        pub fn scalarResident(self: *const Self, a: Buffer) !Result {
-            if (self.meta or !self.target.resident()) return error.InvalidOperation;
-            switch (self.target.backend) {
-                .cpu => return error.DeviceMismatch,
-                inline else => |backend| {
-                    const V = @import("../core/view.zig").View(backend);
-                    return kernels.scalar(op, try V.device(self.left(), a, false), &self.detail);
-                },
-            }
-        }
-
         pub inline fn outputLayout(self: *const Self, spill: ?*Layout.Spill) Layout {
             return Layout.dense(self.output.dtype, self.output.dims(), spill);
         }

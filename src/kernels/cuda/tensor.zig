@@ -1,5 +1,5 @@
 //! Pack strided inputs and convert dtypes on the selected CUDA device.
-//! Scalar reductions and division checks read back one value.
+//! Only division checks read back a value.
 const CudaView = @import("../../core/view.zig").View(.cuda);
 const std = @import("std");
 const cuda = @import("../../runtime/cuda.zig");
@@ -148,11 +148,10 @@ pub fn Kernel(comptime id: api.Operator) type {
             if (!q.resident) return .{ .reject = .placement };
             if (!q.a.dtype.isFloat() or (q.b != null and !q.b.?.dtype.isFloat())) return .{ .reject = .dtype };
             if (kind == .binary and q.b.?.len() != q.a.len()) return .{ .reject = .layout };
-            if (q.dst) |dst| {
-                if (kind != .reduction and dst.len() != q.a.len()) return .{ .reject = .layout };
-                if (!dst.dtype.isFloat()) return .{ .reject = .dtype };
-                if (!dst.isContiguous()) return .{ .reject = .layout };
-            } else if (kind != .reduction) return .{ .reject = .layout };
+            const dst = q.dst orelse return .{ .reject = .layout };
+            if (kind != .reduction and dst.len() != q.a.len()) return .{ .reject = .layout };
+            if (!dst.dtype.isFloat()) return .{ .reject = .dtype };
+            if (!dst.isContiguous()) return .{ .reject = .layout };
             if (q.a.len() > std.math.maxInt(c_int)) return .{ .reject = .layout };
             return .{ .accept = .{} };
         }
@@ -163,17 +162,7 @@ pub fn Kernel(comptime id: api.Operator) type {
             var s = Scratch{ .scope = scope };
             defer s.deinit();
             errdefer scope.synchronizeDefault() catch {};
-            const dst = if (kind == .reduction) switch (args.output) {
-                .tensor => |v| v,
-                .scalar => |result| {
-                    const ptr = try s.alloc(.float64, 1);
-                    try compute(op, &s, args, .float64, ptr);
-                    var value: f64 = undefined;
-                    try scope.copyBytes(&value, ptr, @sizeOf(f64), .download);
-                    result.* = .{ .float = value };
-                    return;
-                },
-            } else args.output;
+            const dst = args.output;
             const n = dst.len();
             if (n == 0) return;
             const dtype: DType = if (kind == .reduction or dst.layout.dtype == .float64 or args.a.layout.dtype == .float64 or (kind == .binary and args.b.?.layout.dtype == .float64)) .float64 else .float32;

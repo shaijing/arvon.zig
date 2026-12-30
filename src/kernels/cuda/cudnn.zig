@@ -52,11 +52,13 @@ pub fn convert(self: Self, src: Ptr, from: DType, dst: Ptr, to: DType, n: usize)
     defer _ = self.api.cudnnDestroyTensorDescriptor(a);
     const c = try self.tensor(to, 1, n);
     defer _ = self.api.cudnnDestroyTensorDescriptor(c);
-    // cuDNN chooses the host scaling type from the input descriptor.
+    // cuDNN's single-element transform also reads double coefficients
+    // when widening to FP64. The bulk path uses the input precision.
+    const wide = from == .float64 or (n == 1 and to == .float64);
     const one: f64 = 1;
     const single: f32 = 1;
     const zero: f64 = 0;
-    try check(self.api.cudnnTransformTensor(self.handle, if (from == .float64) &one else &single, a, src, &zero, c, dst));
+    try check(self.api.cudnnTransformTensor(self.handle, if (wide) &one else &single, a, src, &zero, c, dst));
 }
 
 pub fn binary(self: Self, op: Operator, dtype: DType, n: usize, x: Ptr, y: Ptr, dst: Ptr) Error!void {
