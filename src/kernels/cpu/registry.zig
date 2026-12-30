@@ -8,10 +8,13 @@ const unary = @import("unary.zig");
 const reduction = @import("reduction.zig");
 const matmul = @import("matmul.zig");
 
-pub const entries = blk: {
-    var candidates: [frontend.operators.len]type = undefined;
-    for (frontend.operators, 0..) |op, i| candidates[i] = Cpu(op);
-    break :blk candidates;
+// Register implementations explicitly so a new frontend ID without a CPU
+// kernel fails the coverage check. The frontend determines each signature.
+pub const entries = .{
+    Cpu(.add),    Cpu(.sub),     Cpu(.mul),  Cpu(.div), Cpu(.floor_div),
+    Cpu(.neg),    Cpu(.abs),     Cpu(.sqrt), Cpu(.exp), Cpu(.log),
+    Cpu(.sum),    Cpu(.squares), Cpu(.mean), Cpu(.min), Cpu(.max),
+    Cpu(.matmul), Cpu(.fill),    Cpu(.copy),
 };
 
 pub fn coverage(_: api.Operator) api.Coverage {
@@ -19,16 +22,7 @@ pub fn coverage(_: api.Operator) api.Coverage {
 }
 
 fn Cpu(comptime id: api.Operator) type {
-    // An exhaustive mapping keeps new frontend operators from advertising
-    // CPU coverage until their implementation has been explicitly selected.
-    const kind: @import("../../dispatch/primitive.zig").Kind = switch (id) {
-        .add, .sub, .mul, .div, .floor_div => .binary,
-        .neg, .abs, .sqrt, .exp, .log => .unary,
-        .sum, .squares, .mean, .min, .max => .reduction,
-        .matmul => .matmul,
-        .fill, .copy => .mutation,
-    };
-    if (kind != frontend.get(id).kind) @compileError("CPU signature mismatch for " ++ @tagName(id));
+    const kind = frontend.definition(id).schema.kind;
     return struct {
         pub const op = id;
         pub const backend = api.Backend.cpu;
@@ -53,7 +47,11 @@ fn Cpu(comptime id: api.Operator) type {
                     .tensor => |result| try reduction.run(op, args.a.data, args.detail, result),
                     .scalar => |result| result.* = try reduction.reduce(args.a, op),
                 },
-                .mutation => if (op == .fill) mutation.fill(dst, args.b.?) else mutation.copy(dst, args.b.?),
+                .mutation => switch (op) {
+                    .fill => mutation.fill(dst, args.b.?),
+                    .copy => mutation.copy(dst, args.b.?),
+                    else => @compileError("missing CPU mutation: " ++ @tagName(op)),
+                },
             }
         }
     };

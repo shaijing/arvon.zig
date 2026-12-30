@@ -93,7 +93,7 @@ pub inline fn resolve(comptime schema: Primitive, inputs: *const schema.Inputs()
 }
 
 test "weak operands and low precision accumulation" {
-    const schema = @import("../ops/primitives.zig").definition;
+    const schema = Primitive.define;
     const a = try AbstractValue.init(.float32, &.{ 4, 4 });
     const w = AbstractValue.scalar(.float64);
     try std.testing.expectEqual(DType.float32, (try resolve(schema(.add), &.{ .lhs = w, .rhs = a }, null)).result);

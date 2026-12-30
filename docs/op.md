@@ -47,7 +47,7 @@ Zig 在编译期用同一份原语目录检查各后端的注册关系，生成�
 | 变换 | `rule` | 选择线性化、转置、批量及 Jet 规则族，或显式标记不支持 |
 | 实现约束 | 后端单独注册候选并声明覆盖范围 | 每个实现都必须遵守同一份输出与副作用约定 |
 
-[原语目录](../src/ops/primitives.zig) 用 `define(op, .matmul, .standard, .bilinear, .matrix_multiply)` 声明矩阵乘法。`Primitive.define` 补齐名称、写入模式、别名与精度策略。`registry.definition` 用该规格生成带类型的推导入口。
+[原语目录](../src/ops/primitives.zig) 用 `op(15, "matmul", .matmul, .standard, .bilinear, .matrix_multiply)` 声明矩阵乘法。公开名称默认与枚举标签相同，可用 `.named("sum_squares")` 等声明指定名称。`Primitive.define` 补齐写入模式、别名与精度策略。`registry.definition` 用该规格生成带类型的推导入口。
 
 ```zig
 const P = core.dispatch.registry.definition(.matmul);
@@ -156,11 +156,11 @@ pub const Storage = union(enum) {
 
 ### 3.2 编译期注册
 
-显式 `Operator` 枚举使用固定整数值，由 `ops/primitives.zig` 的穷举声明生成按 ID 索引的描述表。编译期直接入口取回具体类型，运行时查询接口只暴露普通值。不要把 Zig 的 `type` 字段放进运行时表。
+在 `src/ops/primitives.zig` 的 `declarations` 表中，每行声明一个内置原语。新增原语时在表尾追加连续 ID，保留已有 ID。`dispatch/primitive.zig` 用 `@Enum` 生成穷举的 `Operator`（底层类型为 `u16`）。`dispatch/registry.zig` 按 ID 生成两张表。运行时的 `entries` 保存原语描述，编译期的 `definitions` 保存 `inference.Definition` 生成的类型，提供 `Inputs`、`Attrs` 和 `infer`。
 
 ```zig
 pub fn definition(comptime op: Operator) type {
-    return inference.Definition(get(op));
+    return definitions[@backingInt(op)];
 }
 ```
 
@@ -349,7 +349,7 @@ flowchart TD
 | `(matmul, cuda) → cuda.cublas.resident` | [CUDA matmul](../src/kernels/cuda/matmul.zig) | 在同一设备内计算，按需整理输入和临时输出 |
 | `(matmul, metal) → metal.mps` | [Metal matmul](../src/kernels/metal/matmul.zig) | 通过 MPS 执行常驻 float32 矩阵乘法 |
 
-CPU 候选表遍历前端 ID 生成，穷举映射逐项校验实现类别。若未来拆分 GEMM 和通用矩阵乘法候选，应先从 `gemm.run` 提取适用条件与工作区需求，避免重复选择。
+CPU 候选表通过 `Cpu(.add)` 等条目显式注册实现，直接读取前端生成的 `schema.kind` 选择内核。CPU 声明完整覆盖，缺少候选时编译失败。若未来拆分 GEMM 和通用矩阵乘法候选，应先从 `gemm.run` 提取适用条件与工作区需求，避免重复选择。
 
 #### 由谁注册
 

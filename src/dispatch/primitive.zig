@@ -2,39 +2,33 @@
 //! semantic identifiers. Only the binding maps them to CPython constants.
 const Value = @import("abstract.zig").AbstractValue;
 
-pub const Operator = enum(u16) {
-    add = 0,
-    sub = 1,
-    mul = 2,
-    div = 3,
-    floor_div = 4,
-    neg = 5,
-    abs = 6,
-    sqrt = 7,
-    exp = 8,
-    log = 9,
-    sum = 10,
-    squares = 11,
-    mean = 12,
-    min = 13,
-    max = 14,
-    matmul = 15,
-    fill = 16,
-    copy = 17,
+const catalog = @import("../ops/primitives.zig");
+pub const Operator = blk: {
+    const rows = catalog.declarations;
+    var tags: [rows.len][]const u8 = undefined;
+    var ids: [rows.len]u16 = undefined;
+    for (rows, 0..) |row, i| {
+        if (row.id != i) @compileError("expected consecutive operator IDs at " ++ row.tag);
+        if (row.tag.len == 0) @compileError("empty operator tag");
+        tags[i] = row.tag;
+        ids[i] = row.id;
+    }
+    break :blk @Enum(u16, .exhaustive, &tags, &ids);
 };
+
 pub const DispatchKey = enum { cpu, meta, cuda, metal, auto };
 pub const Mode = enum { functional, inplace, out };
 
 /// Execution location. A metadata-only query never enters a kernel bucket.
 pub const Backend = @import("../core/resource.zig").Backend;
 
-pub const Kind = enum { binary, unary, reduction, matmul, mutation };
-pub const Promotion = enum { standard, floating, preserve, magnitude, reduction };
-pub const Rule = enum { linear, bilinear, quotient, analytic, piecewise, square, unsupported };
+pub const Kind = catalog.Kind;
+pub const Promotion = catalog.Promotion;
+pub const Rule = catalog.Rule;
 pub const Effects = enum { pure, write_lhs };
 pub const Alias = enum { fresh, must_alias, may_alias };
 pub const Autocast = enum { none, matmul_fp32_pair };
-pub const Slot = enum { add, subtract, multiply, true_divide, floor_divide, matrix_multiply, negative, absolute };
+pub const Slot = catalog.Slot;
 pub const Slots = struct {
     functional: ?Slot = null,
     inplace: bool = false,
@@ -76,23 +70,21 @@ pub const Primitive = struct {
         };
     }
 
-    pub fn define(comptime op: Operator, kind: Kind, promotion: Promotion, rule: Rule, slot: ?Slot) Primitive {
+    pub fn define(comptime op: Operator) Primitive {
+        const row = catalog.declarations[@backingInt(op)];
+        const kind = row.kind;
         return .{
             .id = op,
+            .name = row.name,
             .kind = kind,
-            .name = switch (op) {
-                .floor_div => "floor_divide",
-                .squares => "sum_squares",
-                else => @tagName(op),
-            },
-            .promotion = promotion,
-            .rule = rule,
+            .promotion = row.promotion,
+            .rule = row.rule,
             .supports_inplace = kind == .binary or kind == .mutation or kind == .unary,
             .supports_out = kind != .mutation,
             .effects = if (kind == .mutation) .write_lhs else .pure,
             .alias = if (kind == .mutation) .must_alias else .fresh,
             .autocast = if (kind == .matmul) .matmul_fp32_pair else .none,
-            .slots = .{ .functional = slot, .inplace = slot != null and kind == .binary },
+            .slots = .{ .functional = row.slot, .inplace = row.slot != null and kind == .binary },
         };
     }
 };

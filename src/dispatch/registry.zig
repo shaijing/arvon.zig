@@ -10,8 +10,8 @@ pub const entries = blk: {
     @setEvalBranchQuota(30000);
     var result: [operators.len]Primitive = undefined;
     for (operators, 0..) |op, i| {
-        const p = @import("../ops/primitives.zig").definition(op);
-        if (p.id != op or @backingInt(op) != i or p.name.len == 0) @compileError("invalid primitive id or name");
+        const p = Primitive.define(op);
+        if (p.name.len == 0) @compileError("empty primitive name: " ++ @tagName(op));
         if (p.slots.inplace and (!p.supports_inplace or p.slots.functional == null or p.arity() != 2))
             @compileError("invalid in-place slot: " ++ p.name);
         if (p.slots.functional) |slot| {
@@ -37,14 +37,42 @@ pub fn lookup(name: []const u8) ?Operator {
     return null;
 }
 
+// Keep comptime types separate from the runtime metadata returned by get().
+const definitions = blk: {
+    var types: [entries.len]type = undefined;
+    for (entries, 0..) |spec, i| types[i] = inference.Definition(spec);
+    break :blk types;
+};
+
 pub fn definition(comptime op: Operator) type {
-    return inference.Definition(get(op));
+    return definitions[@backingInt(op)];
+}
+
+test "generated operators preserve existing numeric IDs and public names" {
+    // This compatibility fixture is a prefix so new operators can be appended.
+    const original = [_]Operator{
+        .add, .sub, .mul,     .div,  .floor_div, .neg, .abs,    .sqrt, .exp,
+        .log, .sum, .squares, .mean, .min,       .max, .matmul, .fill, .copy,
+    };
+    try std.testing.expect(@typeInfo(Operator).@"enum".tag_type == u16);
+    for (original, 0..) |op, i| {
+        try std.testing.expectEqual(i, @backingInt(op));
+        const name = switch (op) {
+            .floor_div => "floor_divide",
+            .squares => "sum_squares",
+            else => @tagName(op),
+        };
+        try std.testing.expectEqualStrings(name, get(op).name);
+    }
 }
 
 test "every static id has a unique name and a typed frontend entry" {
     inline for (operators) |op| {
         const P = definition(op);
+        try std.testing.expectEqual(op, P.id);
         try std.testing.expectEqual(op, lookup(P.schema.name).?);
+        try std.testing.expect(P.Inputs == (comptime get(op)).Inputs());
+        try std.testing.expect((P.Attrs == inference.ReductionAttrs) == (P.schema.kind == .reduction));
         try std.testing.expectEqual(P.schema.arity(), @typeInfo(P.Inputs).@"struct".field_names.len);
     }
 }
