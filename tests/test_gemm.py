@@ -9,6 +9,62 @@ from arvon import Tensor
 
 
 class GemmTests(unittest.TestCase):
+    def test_matrix_vector_both_orders_and_strides(self):
+        # Exercise both vectorization directions, partial tiles and a worker
+        # range that crosses a batch boundary.
+        try:
+            import numpy as np
+        except ModuleNotFoundError:
+            self.skipTest("NumPy unavailable")
+        rng = np.random.default_rng(94)
+        for dtype in ("float32", "float64"):
+            m, k = 111, 269
+            data = rng.integers(-4, 5, (3, m, k)).astype(dtype)
+            x = rng.integers(-4, 5, k).astype(dtype)
+            vec = Tensor.from_buffer(x)
+            for base in (data, data.transpose(0, 2, 1).copy().transpose(0, 2, 1)):
+                raw = bytearray(base.nbytes + 2)
+                raw[0], raw[-1] = 17, 23
+                a = np.ndarray(
+                    base.shape, dtype, buffer=raw, offset=1, strides=base.strides
+                )
+                a[:] = base
+                matrix = Tensor.from_buffer(a[::-1])
+                expected = data[::-1] @ x
+                for threads in ("1", "4"):
+                    with patch.dict(os.environ, {"ARVON_NUM_THREADS": threads}):
+                        np.testing.assert_array_equal(matrix @ vec, expected)
+                        np.testing.assert_array_equal(
+                            vec @ matrix.transpose(-1, -2), expected
+                        )
+                        np.testing.assert_array_equal(
+                            matrix @ vec[::-1], data[::-1] @ x[::-1]
+                        )
+                self.assertEqual((raw[0], raw[-1]), (17, 23))
+            self.assertEqual((vec @ vec).item(), x @ x)
+            self.assertEqual((vec @ vec[::-1]).item(), x @ x[::-1])
+
+    def test_narrow_products_and_strided_contraction(self):
+        for dtype in ("float32", "float64", "float16", "bfloat16"):
+            for n in (3, 7, 33):
+                with self.subTest(dtype=dtype, n=n):
+                    m, k = 7, 257
+                    a = [i % 5 - 2 for i in range(m * k * 2)]
+                    b = [i % 7 - 3 for i in range(k * n)]
+                    left = Tensor(a, dtype).reshape(m, 2 * k)[:, ::-2]
+                    right = Tensor(b, dtype).reshape(k, n)
+                    expected = [
+                        [
+                            sum(
+                                a[(i + 1) * 2 * k - 1 - 2 * t] * b[t * n + j]
+                                for t in range(k)
+                            )
+                            for j in range(n)
+                        ]
+                        for i in range(m)
+                    ]
+                    self.assertEqual((left @ right).tolist(), expected)
+
     def test_depth_and_tile_tails(self):
         # Integer-valued floats make this oracle exact even with fused operations.
         for dtype in ("float32", "float64"):

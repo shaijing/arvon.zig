@@ -5,7 +5,7 @@ const small = @import("small.zig");
 const tune = @import("tune.zig");
 const avx2 = @import("avx2.zig");
 const isa = @import("isa.zig");
-const builtin = @import("builtin");
+const gemv = @import("gemv.zig");
 const cache = @import("cache.zig");
 const half = @import("half.zig");
 const Schedule = @import("schedule.zig").Schedule;
@@ -20,7 +20,6 @@ const max_mc = cache.max_mc;
 const Matrix = struct {
     data: [*]const u8,
     row_step: isize,
-    left_step: isize,
     cols: usize,
 };
 
@@ -28,16 +27,17 @@ pub fn run(comptime T: type, plan: *const Plan, inputs: [2][*]const u8, out: [*]
     const low = @sizeOf(T) == 2;
     const Acc = if (low) f32 else T;
     const lanes = comptime isa.vectorLength(Acc) orelse return false;
-    if (plan.cols < lanes) return false;
+    if (!low and gemv.run(T, lanes, plan, inputs, out)) return true;
+    // Very small products cannot amortize packing a padded right panel.
+    if (plan.cols < lanes and (plan.rows == 1 or plan.cols == 1 or plan.rows *| plan.inner < 256)) return false;
     const K = Kernel(Acc, lanes, isa.has_bf16 and T == @import("../../bfloat16.zig").BFloat16);
-    // Pack a transposed A once per row block instead of gathering it for
-    // each column panel. Row tasks can then reuse it across the whole block.
-    const transpose_a = isa.has_avx2 and plan.row_step == @sizeOf(T) and
-        plan.left_step != @sizeOf(T) and plan.rows >= lanes and plan.inner >= lanes;
+    // A strided contraction axis is gathered once per block, then reused
+    // by every column panel. Contiguous full-precision rows stream directly.
+    const pack_a = low or plan.left_step != @sizeOf(T);
     const dense = small.eligible(T, plan);
     const batches = plan.left.len();
     var direct = dense and @max(plan.rows, plan.cols, plan.inner) <= @as(usize, if (T == f64) 128 else 192);
-    var schedule = Schedule.init(batches, plan.rows, plan.cols, plan.inner, K.nr, low or transpose_a, direct);
+    var schedule = Schedule.init(batches, plan.rows, plan.cols, plan.inner, K.nr, pack_a, direct);
     const trial = if (dense) tune.begin(plan, schedule.workers, direct) else tune.Trial{};
     if (trial.choice == .opposite_axis) schedule = schedule.alternate(batches, plan.rows, plan.cols, K.nr);
     if (trial.choice == .pack_rhs) direct = false;
@@ -50,12 +50,12 @@ pub fn run(comptime T: type, plan: *const Plan, inputs: [2][*]const u8, out: [*]
     const mc = @min(if (low) blocks.halfRows() else blocks.mc, plan.rows);
     const nc = if (low)
         @min(256, plan.cols)
-    else if (transpose_a or direct)
+    else if (pack_a or direct)
         plan.cols
     else
         @min(plan.cols, cache.columnBlock(blocks, K.nr, @sizeOf(Acc), schedule.workers));
-    const kc = if (trial.choice == .shorter_depth) @max(32, @min(blocks.kc, plan.inner) / 64 * 32) else @min(blocks.kc, plan.inner);
-    const elements = if (low) mc * (kc + nc) else if (transpose_a) mc * kc else 0;
+    const kc = blocks.depth(plan.inner, trial.choice == .shorter_depth);
+    const elements = if (low) mc * (kc + nc) else if (pack_a) mc * kc else 0;
     // Keep workers on separate cache lines even for odd matrix dimensions.
     const scratch_len = std.mem.alignForward(usize, elements, 64 / @sizeOf(Acc));
     var submission: parallel.Submission = if (schedule.workers > 1 or scratch_len > 0) .begin() else .{};
@@ -72,7 +72,7 @@ pub fn run(comptime T: type, plan: *const Plan, inputs: [2][*]const u8, out: [*]
         .shared = shared,
         .direct = direct,
         .prefetch = prefetch,
-        .transpose_a = transpose_a,
+        .pack_a = pack_a,
         .plan = plan,
         .inputs = inputs,
         .out = out,
@@ -99,7 +99,7 @@ fn Job(comptime T: type, comptime K: type) type {
         nc: usize,
         kc: usize,
         schedule: Schedule,
-        transpose_a: bool,
+        pack_a: bool,
         direct: bool,
         prefetch: bool,
         shared: ?Shared(T, K),
@@ -152,17 +152,24 @@ fn Job(comptime T: type, comptime K: type) type {
             while (depth < p.inner) : (depth += self.kc) {
                 const size = @min(self.kc, p.inner - depth);
                 const base = a + @as(isize, @intCast(depth)) * p.left_step;
-                const pack_a = low or self.transpose_a;
+                const pack_a = self.pack_a;
                 const mat = if (pack_a) blk: {
-                    if (isa.has_avx2 and self.transpose_a) {
+                    const lanes = 32 / @sizeOf(Acc);
+                    if (isa.has_avx2 and p.row_step == @sizeOf(T) and p.left_step != @sizeOf(T) and
+                        m >= lanes and size >= lanes)
+                    {
                         avx2.pack(T, Acc, scratch.ptr, size, m, size, self.inputs[0], base, p.left_step);
-                    } else if (low) {
+                    } else {
                         for (0..m) |i| {
-                            half.widen(T, scratch[i * size ..][0..size], self.inputs[0], base + @as(isize, @intCast(i)) * p.row_step, p.left_step);
+                            const start = base + @as(isize, @intCast(i)) * p.row_step;
+                            const dest = scratch[i * size ..][0..size];
+                            if (low) {
+                                half.widen(T, dest, self.inputs[0], start, p.left_step);
+                            } else K.gather(dest, self.inputs[0], start, p.left_step);
                         }
-                    } else unreachable;
-                    break :blk Matrix{ .data = @ptrCast(scratch.ptr), .row_step = @intCast(size * @sizeOf(Acc)), .left_step = @sizeOf(Acc), .cols = if (low) n else p.cols };
-                } else Matrix{ .data = self.inputs[0], .row_step = p.row_step, .left_step = p.left_step, .cols = p.cols };
+                    }
+                    break :blk Matrix{ .data = @ptrCast(scratch.ptr), .row_step = @intCast(size * @sizeOf(Acc)), .cols = if (low) n else p.cols };
+                } else Matrix{ .data = self.inputs[0], .row_step = p.row_step, .cols = p.cols };
                 var j: usize = 0;
                 while (j < n) : (j += K.nr) {
                     const width = @min(K.nr, n - j);
@@ -182,9 +189,6 @@ fn Job(comptime T: type, comptime K: type) type {
 
 fn Kernel(comptime T: type, comptime lanes: usize, comptime bf16: bool) type {
     const V = @Vector(lanes, T);
-    const cpu = builtin.cpu;
-    const fused = (cpu.arch.isX86() and cpu.has(.x86, .fma)) or
-        (cpu.arch.isAARCH64() and cpu.has(.aarch64, .neon));
     return struct {
         pub const nr = 2 * lanes;
 
@@ -242,17 +246,10 @@ fn Kernel(comptime T: type, comptime lanes: usize, comptime bf16: bool) type {
             var i: usize = 0;
             while (i < end) : (i += mr) {
                 var rows: [mr][*]align(1) const T = undefined;
-                var gathered: [mr][max_kc]T = undefined;
                 const count = @min(mr, end - i);
                 for (0..count) |r| {
                     const start = a + @as(isize, @intCast(i + r)) * plan.row_step;
-                    if (plan.left_step == @sizeOf(T)) {
-                        rows[r] = @ptrCast(plan.data + @as(usize, @intCast(start)));
-                    } else {
-                        // Only gather when A cannot be streamed along K.
-                        gather(gathered[r][0..size], plan.data, start, plan.left_step);
-                        rows[r] = &gathered[r];
-                    }
+                    rows[r] = @ptrCast(plan.data + @as(usize, @intCast(start)));
                 }
                 switch (count) {
                     inline 1...mr => |n| tile(n, &rows, panel, c + i * plan.cols, plan.cols, size, width, accumulate, safe_rhs),
@@ -294,7 +291,7 @@ fn Kernel(comptime T: type, comptime lanes: usize, comptime bf16: bool) type {
                     inline for (0..n) |r| {
                         const x: V = @splat(rows[r][k]);
                         inline for (0..2) |j| {
-                            acc[r][j] = if (fused) @mulAdd(V, x, rhs[j], acc[r][j]) else x * rhs[j] + acc[r][j];
+                            acc[r][j] = isa.mulAdd(x, rhs[j], acc[r][j]);
                         }
                     }
                 }

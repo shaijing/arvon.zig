@@ -1,12 +1,9 @@
 //! Direct GEMM for small dense matrices. A register tile reads B in place
 //! while the active column strip fits in cache. Batch axes can be strided.
 const std = @import("std");
-const cpu = @import("builtin").cpu;
 const isa = @import("isa.zig");
 const Plan = @import("../../ops/matmul.zig").Plan;
 const mr = @import("cache.zig").mr;
-const fused = (cpu.arch.isX86() and cpu.has(.x86, .fma)) or
-    (cpu.arch.isAARCH64() and cpu.has(.aarch64, .neon));
 
 pub fn eligible(comptime T: type, p: *const Plan) bool {
     if (T != f32 and T != f64) return false;
@@ -53,7 +50,7 @@ fn strip(
                     inline for (0..rows) |r| {
                         const x: V = @splat(a[(i + r) * depth + k]);
                         inline for (0..vectors) |v| {
-                            acc[r][v] = if (fused) @mulAdd(V, x, rhs[v], acc[r][v]) else x * rhs[v] + acc[r][v];
+                            acc[r][v] = isa.mulAdd(x, rhs[v], acc[r][v]);
                         }
                     }
                 }

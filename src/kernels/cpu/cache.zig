@@ -44,6 +44,15 @@ pub const Blocks = struct {
     mc: usize,
     kc: usize,
 
+    // Spread K over the same number of panels to avoid a very short
+    // final update. Preserve aligned panel starts and the scratch budget.
+    pub fn depth(self: Blocks, k: usize, shorter: bool) usize {
+        const limit = if (shorter) @max(32, @min(self.kc, k) / 64 * 32) else self.kc;
+        if (k <= limit) return k;
+        const count = (k - 1) / limit + 1;
+        return std.mem.alignForward(usize, (k - 1) / count + 1, 16);
+    }
+
     // Leave room for the f32 accumulator block alongside the widened A.
     pub fn halfRows(self: Blocks) usize {
         return self.mc / (2 * mr) * mr;
@@ -105,4 +114,19 @@ test "column blocks fit local C and adapt to the shared cache budget" {
     try std.testing.expectEqual(256, columns(cache, b, 8, 8, 8));
     try std.testing.expectEqual(1024, columns(.{ .l2_kib = 3072 }, b, 16, 4, 8));
     try std.testing.expectEqual(64, columns(.{ .l3_mib = 1 }, b, 16, 4, 32));
+}
+
+test "depth balancing preserves panel count, alignment and scratch bounds" {
+    for ([_]usize{ 32, 96, 192, max_kc }) |kc| {
+        const b = Blocks{ .mc = 96, .kc = kc };
+        for (1..4 * kc + 1) |k| {
+            for ([_]bool{ false, true }) |shorter| {
+                const limit = if (shorter) @max(32, @min(kc, k) / 64 * 32) else kc;
+                const size = b.depth(k, shorter);
+                try std.testing.expect(size <= limit and size <= k);
+                try std.testing.expect(size == k or size % 16 == 0);
+                try std.testing.expectEqual((k - 1) / limit, (k - 1) / size);
+            }
+        }
+    }
 }

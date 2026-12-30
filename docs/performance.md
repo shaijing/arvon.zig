@@ -167,8 +167,17 @@ Floating-point rounding can differ across kernels.
 Arvon implements [blocked GEMM](../src/kernels/cpu/gemm.zig) in Zig for
 matching FP16, BF16, FP32, and FP64 inputs without an external BLAS.
 It reads contiguous data along the contraction axis directly or converts
-it with SIMD. Other strides can require gathering. Mixed types, unsupported
-vector widths, and outputs narrower than a vector use a generic path.
+it with SIMD. Narrow products can use a zero-padded right panel with
+bounded output stores. Very small narrow products, mixed types, and
+targets without a suitable vector width use the generic path.
+
+For compatible FP32 and FP64 products with one output row or column,
+the [matrix-vector kernel](../src/kernels/cpu/gemv.zig) skips packing.
+It shares a vector load across four dot products when the contraction
+axis is contiguous. When the output axis is contiguous, it broadcasts
+each vector element across a strip of the matrix. Each worker computes
+complete outputs. SIMD dot products group terms differently from a
+scalar sum, so rounding can differ.
 
 ### Layout and instruction selection
 
@@ -184,8 +193,9 @@ moving them to a machine with a different instruction set.
 | [Half and BF16](../src/kernels/cpu/half.zig) | Convert blocks to FP32, keep FP32 accumulators through the entire contraction, and round on writeback. Scratch use is at most 384 KiB per worker. |
 | [AVX-512](../src/kernels/cpu/isa.zig) | LLVM builds targeting AVX-512F can use 512-bit vectors for up to 6 × 32 FP32 or 6 × 16 FP64 values. AVX-512 BF16 enables `VDPBF16PS` and `VCVTNEPS2BF16`. |
 
-The kernel can pack a transposed left matrix once per row and contraction
-block for reuse across column panels. This takes up to 384 KiB per worker
+When the left matrix has a non-unit contraction stride, the kernel packs
+each row and depth block once for reuse across column panels. This includes
+transposed, reversed, and sliced inputs. Packing takes up to 384 KiB per worker
 for FP32 and 768 KiB for FP64. Half inputs reuse their scratch buffers.
 For tiny BF16 values, kernels can correct hardware conversion or use FP32
 fused multiply-add to preserve underflow behavior. Fused arithmetic can
@@ -195,8 +205,9 @@ On Linux, [cache detection](../src/kernels/cpu/cache.zig) reads CPU 0's
 L1 data, L2, and L3 sizes from sysfs on first use. Blocking depends on
 cache size, vector width, and accumulator type. The contraction block
 has at most 256 elements and the row block at most 384 rows. Full-precision
-column blocking considers available L2 and per-worker L3. Defaults are
-32 KiB L1, 512 KiB L2, and no L3 constraint.
+column blocking considers available L2 and per-worker L3. The kernel
+balances depth blocks to reduce short final passes over the output.
+Defaults are 32 KiB L1, 512 KiB L2, and no L3 constraint.
 
 ### Threads and shared packing
 
@@ -280,6 +291,14 @@ Use `--threads 4` to request four threads for Arvon, BLAS, and PyTorch.
 For multithreaded runs, use separate processes with `--library arvon`,
 `--library pytorch`, or `--library numpy` to reduce interference between
 thread pools. The default is `--library all`.
+
+To measure the native matrix-vector and narrow matrix paths alongside a
+square product, run the following with the comparison packages installed.
+
+```sh
+ARVON_BLAS=off PYTHONPATH=python python benchmarks/bench_matmul.py \
+    --library arvon --threads 8 --sizes 512x1024x1 1x1024x512 512x1024x7 1024
+```
 
 ### CUDA benchmark
 

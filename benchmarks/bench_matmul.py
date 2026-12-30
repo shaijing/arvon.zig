@@ -175,8 +175,11 @@ def main():
         "ARVON_NUM_THREADS",
     ):
         os.environ[key] = str(args.threads)
-    if args.library == "pytorch":
-        # Only the float64 correctness reference uses NumPy in this mode.
+    if args.library == "pytorch" or (
+        args.library == "arvon" and os.getenv("ARVON_BLAS", "off") == "off"
+    ):
+        # Keep NumPy's reference BLAS workers out of native GEMM timings.
+        # Arvon can use the same thread setting when BLAS is enabled.
         os.environ["OPENBLAS_NUM_THREADS"] = "1"
     import arvon
     import numpy as np
