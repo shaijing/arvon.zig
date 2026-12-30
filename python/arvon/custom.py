@@ -97,6 +97,11 @@ class CustomPrimitive:
         register_rule(self, "batch", rule)
         return rule
 
+    def register_jvp(self, rule):
+        """Attach a rule returning the primal and its directional derivative."""
+        register_rule(self, "jvp", rule)
+        return rule
+
     def _output(self, args, params):
         infer = self._infer
         if infer is None:
@@ -220,9 +225,9 @@ def register_kernel(
 
 
 def register_rule(primitive, transform, rule):
-    """Attach a batching rule."""
-    if transform != "batch" or not callable(rule):
-        raise ValueError("expected a callable batch rule")
+    """Attach a batching or forward differentiation rule."""
+    if transform not in ("batch", "jvp") or not callable(rule):
+        raise ValueError("expected a callable batch or jvp rule")
     if primitive.get_rule(transform) is not None:
         raise ValueError(f"duplicate {transform} rule")
     primitive._rules[transform] = rule

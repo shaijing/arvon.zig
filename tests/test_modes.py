@@ -69,7 +69,10 @@ class DispatchModeTests(unittest.TestCase):
         x = Tensor([1.0])
         for name in ("grad", "requires_grad", "requires_grad_", "backward", "zero_grad", "detach"):
             self.assertFalse(hasattr(x, name))
-        for name in ("jvp", "vjp", "jet", "trans", "linear_transpose", "traceable"):
+        for name in ("grad", "value_and_grad", "jvp", "vjp", "linearize"):
+            self.assertFalse(hasattr(arvon._native, name))
+            self.assertTrue(callable(getattr(arvon, name)))
+        for name in ("jet", "trans", "linear_transpose", "traceable"):
             self.assertFalse(hasattr(arvon, name))
         self.assertIsInstance((x * x).sum().item(), float)
 

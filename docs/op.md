@@ -13,7 +13,7 @@ follows a call from Python through the Zig implementation.
 - [Primitive registry](#primitive-registry) and [type promotion](#broadcasting-and-type-promotion)
 - [Tensor layout and storage](#tensor-layout-and-storage)
 - [Execution plans](#execution-plans) and [output aliasing](#outputs-and-aliasing)
-- [Function transforms](#function-transforms) and [mixed precision](#mixed-precision)
+- [Function transforms](#function-transforms), [automatic differentiation](#automatic-differentiation), and [mixed precision](#mixed-precision)
 - [Kernel selection](#kernel-selection) on CPU, CUDA, and Metal
 - [Custom primitives](#custom-primitives) and [extending the built-ins](#extending-the-built-ins)
 
@@ -555,6 +555,83 @@ a time. An unmapped output with `out_axes=None` uses the first chunk's
 shared value. Empty batches and abstract evaluation each run one mapping
 pass.
 
+### Automatic differentiation
+
+Use `grad(f)` when `f` returns a scalar tensor of shape `()`. Use
+`value_and_grad(f)` to get both the loss and its gradient from one call.
+Both differentiate the first positional argument by default. An integer
+`argnums` selects one argument. A tuple selects several and returns a tuple
+of gradients in the requested order. Arguments may contain nested tuples,
+lists and dictionaries. Keyword arguments pass through unchanged.
+
+```python
+import arvon as z
+
+
+def loss(w, b):
+    return z.mean_square(w + b)
+
+
+w, b = z.Tensor([1., 3.]), z.Tensor(1.)
+value, (dw, db) = z.value_and_grad(loss, argnums=(0, 1))(w, b)
+assert value.item() == 10.
+assert dw.tolist() == [2., 4.]
+assert db.item() == 6.
+assert z.vmap(z.grad(z.square))(w).tolist() == [2., 6.]
+assert z.grad(z.grad(z.square))(b).item() == 2.
+```
+
+For a vector output, choose a direction in input space or a weight for each
+output. The following example uses the Jacobian of elementwise squaring at
+`w`, a diagonal matrix with entries 2 and 6. Neither direction requires
+materializing that matrix.
+
+```python
+v = z.Tensor([3., 2.])
+y, dy = z.jvp(z.square, (w,), (v,))
+assert dy.tolist() == [6., 12.]
+
+_, push = z.linearize(z.square, w)
+assert push(v).tolist() == dy.tolist()
+
+_, pull = z.vjp(z.square, w)
+(dw,) = pull(z.Tensor([1., 2.]))
+assert dw.tolist() == [2., 12.]
+```
+
+- `jvp(f, primals, tangents)` evaluates the function and its directional
+  derivative together. The two input trees must match, including each
+  tensor's shape, dtype and device.
+- `linearize(f, *primals)` returns the value and a reusable function computing
+  Jacobian-vector products. Pass one tangent per positional argument.
+- `vjp(f, *primals)` returns the value and a reusable pullback. Pass one
+  cotangent tree matching the entire output. The pullback returns a tuple
+  matching the positional inputs, with zeros for unused leaves. Both
+  reusable maps save copies of concrete tensor coefficients, so later
+  writes to those tensors do not change the derivative.
+
+[Forward differentiation](../python/arvon/autodiff.py) uses the existing
+trace stack. Each JVP rule computes values and tangents with ordinary
+Arvon operations. Following [Autodidax](https://docs.jax.dev/en/latest/autodidax.html#vjp-and-grad),
+linearization supplies symbolic tangents and evaluates the primal values
+immediately. The [linear interpreter](../python/arvon/_linear.py) records
+only tangent operations. It can replay them in order or traverse them in
+reverse, summing contributions at every shared input. `grad` seeds the
+scalar output with one. Zig handles storage, type inference and numerical
+kernels. Tensors carry no gradient state.
+
+Use pure functions with real floating-point tensor inputs and outputs.
+Keep data-dependent Python branches, mutation and `out=` outside the
+transformed function. Supported operations include `add`, `sub`, `mul`,
+`div`, `neg`, `sqrt`, `exp`, `log`, `sum`, `sum_squares`, `mean`, `matmul`,
+broadcasts, basic indexing, shape views, copies and floating-point
+`astype`. Scalar indexing keeps a rank-zero tensor while tracing.
+`abs`, `min`, `max` and `floor_divide` have no derivative rule and raise
+`NotImplementedError`. Dtype reinterpretation is unsupported. The selected
+device must support both the forward and derivative operations.
+Differentiating through chunked `vmap` can use extra full-size output
+buffers to combine chunk derivatives.
+
 ### Mixed precision
 
 [`autocast`](../src/dispatch/autocast.zig) applies only to matrix
@@ -715,8 +792,14 @@ def batch_double(xs, axes):
     return double(xs[0]), axes[0]
 
 
+@double.register_jvp
+def double_jvp(xs, ts):
+    return double(xs[0]), ts[0] + ts[0]
+
+
 try:
     x = z.Tensor([1., 2.], "float32")
+    assert z.grad(lambda v: double(v).sum())(x).tolist() == [2., 2.]
     assert double(x).tolist() == [2., 4.]
     assert z.eval_shape(double, x) == z.AbstractValue((2,), "float32")
     assert z.vmap(double)(x).tolist() == [2., 4.]
@@ -747,7 +830,13 @@ fixed number of positional tensor inputs. Pass attributes by keyword.
    `register_rule(op, "batch", fn)`. The callback receives
    `(xs, axes, **params)` and returns the result and its mapped axis.
    Mapping without a rule raises an error.
-5. **Unregister when finished.** `unregister(op)` removes the name and
+5. **Define derivatives when needed.** Use `@op.register_jvp` or
+   `register_rule(op, "jvp", fn)`. The rule receives
+   `(primals, tangents, **params)` and returns `(value, tangent)`.
+   Both results must match the inferred shape and dtype. Express the
+   tangent as a linear function of the input tangents using supported
+   primitives so that reverse mode can transpose it.
+6. **Unregister when finished.** `unregister(op)` removes the name and
    invalidates future calls through the old object. In-flight calls
    retain their callback snapshots.
 
@@ -800,6 +889,7 @@ Record device-dependent skips separately from passes.
 | Registration | [Registry tests](../tests/test_registry.py) cover native identity, custom registration conflicts, callbacks in flight, and storage validation. |
 | Dispatch | [Dispatch](../tests/test_dispatch.py) and [modes](../tests/test_modes.py) cover weak scalars, zero-dimensional tensors, negative strides, broadcasting, aliasing, metadata, and autocast recovery. |
 | Views and writes | [Elementwise tests](../tests/test_elementwise.py) and [view transforms](../tests/test_view_transforms.py) cover strided construction, copy and fill, narrowing failures, and nested views. |
+| Differentiation | [Autodiff tests](../tests/test_autodiff.py) check directional finite differences, adjoints, nested gradients, custom JVPs, and reusable maps. |
 | Transforms | [Batching](../tests/test_transforms.py), [composition](../tests/test_transform_composition.py), and [trees](../tests/test_batch_trees.py) check logical axes, nested scopes, output structures, and chunking. |
 | Device kernels | [Device tests](../tests/test_devices.py) and [CUDA tests](../tests/test_cuda.py) check placement, transfers, and CPU agreement. Include `[M, 0] @ [0, N]`, overlapping `out=`, and mixed FP32 and FP64 products where supported. |
 

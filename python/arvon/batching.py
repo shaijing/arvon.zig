@@ -8,9 +8,8 @@ from ._native import Tensor
 from .tracing import (
     Tracer,
     _axis,
-    _dispatch,
+    _view,
     at_level,
-    is_tracer,
     require_rule,
     trace,
     transform_frame,
@@ -25,12 +24,6 @@ def _move(x, src, dst):
     order = list(range(x.ndim))
     order.insert(dst, order.pop(src))
     return x.permute(order)
-
-
-def _view(x, name, args, kwargs, hidden):
-    if is_tracer(x):
-        return _dispatch((x,), "_apply_view", name, (args, kwargs, hidden))
-    return _native._view(x, name, args, kwargs, hidden)
 
 
 def _align(x, rank, frame, column=False):
@@ -180,6 +173,12 @@ def _append(dst, y, start, stop, size):
     axis = len(frames)
     if src.shape[axis] != stop - start:
         raise ValueError("unexpected batch chunk length")
+    if isinstance(src, Tracer):
+        # An enclosing derivative must see how disjoint chunks are joined.
+        # The transpose of each scatter extracts just that chunk's seed.
+        shape = (size, *y.shape[1:])
+        part = _view(y, "scatter", (shape, (slice(start, stop),)), {}, 0)
+        return part if dst is None else dst + part
     if dst is None:
         out = _native._batch_empty(src, axis, size)
         dst = out

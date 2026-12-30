@@ -65,6 +65,31 @@ def _dispatch(args, method, primitive, params):
         _stack.reset(token)
 
 
+def _view(x, name, args, kwargs, hidden):
+    """Apply a logical view below any enclosing transforms."""
+    from . import _native
+
+    if is_tracer(x):
+        return _dispatch((x,), "_apply_view", name, (args, kwargs, hidden))
+    if name == "scatter":
+        # Transpose of basic indexing. Only the new destination is mutated.
+        shape, key = args
+        out = _native.Tensor(0, x.dtype, device=x.device)
+        out = out.expand(x.shape[:hidden] + shape).copy()
+        out[(slice(None),) * hidden + key] = x
+        return out
+    if name == "index" and not hidden:
+        # Native scalar indexing returns a Python number. Keep the result
+        # on the input device and preserve its dtype while tracing.
+        (key,) = args
+        keys = key if isinstance(key, tuple) else (key,)
+        if sum(k is not Ellipsis for k in keys) == x.ndim and all(
+            k is not None and not isinstance(k, slice) for k in keys
+        ):
+            return x[(None, *keys)].squeeze(0)
+    return _native._view(x, name, args, kwargs, hidden)
+
+
 def dispatch_custom(primitive, args, params):
     return _dispatch(args, "_custom", primitive, params)
 

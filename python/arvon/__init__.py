@@ -22,6 +22,7 @@ from ._native import (
     set_float32_matmul_precision,
 )
 from .abstract import AbstractValue, eval_shape
+from .autodiff import grad, jvp, linearize, value_and_grad, vjp
 from .batching import batch, vmap
 from .broadcasting import broadcast_arrays, broadcast_tensors, broadcast_to
 from .composite import Composite, composite, mean_square, square
@@ -67,6 +68,9 @@ __all__ = [
     "eval_shape",
     "explain",
     "get_float32_matmul_precision",
+    "grad",
+    "jvp",
+    "linearize",
     "mean_square",
     "memory_stats",
     "primitives",
@@ -77,6 +81,8 @@ __all__ = [
     "set_float32_matmul_precision",
     "square",
     "unregister",
+    "value_and_grad",
+    "vjp",
     "vmap",
 ]
 

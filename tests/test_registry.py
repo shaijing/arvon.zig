@@ -298,6 +298,6 @@ class CustomTests(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             z.batch(op)(x)
         with self.assertRaises(ValueError):
-            z.register_rule(op, "jvp", lambda x: x)
+            z.register_rule(op, "unknown", lambda x: x)
         z.register_rule(op, "batch", lambda xs, axes: (op(*xs), axes[0]))
         self.assertEqual(z.batch(op)(x).tolist(), [4.0, 6.0])

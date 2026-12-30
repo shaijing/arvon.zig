@@ -2,7 +2,8 @@
 
 Arvon is a multidimensional tensor library for CPython, written in Zig.
 It supports strided views, broadcasting, reductions, matrix multiplication,
-and mixed precision. The CPU backend has no required Python dependencies.
+mixed precision, and functional automatic differentiation in Python.
+The CPU backend has no required Python dependencies.
 CUDA on Linux and Metal on macOS support a subset of operations and dtypes.
 
 ## Install
@@ -49,13 +50,26 @@ A full reduction returns a scalar tensor. Use `.item()` to read its Python
 value. To run on an accelerator, move both inputs with `.cuda()` or
 `.metal()` before multiplying. Results stay on the input device.
 
+Differentiate a scalar loss with respect to the weights. The Python
+transform uses the same tensor operations as the forward computation.
+
+```python
+def loss(w):
+    return (x @ w + 1).mean()
+
+
+value, gradient = z.value_and_grad(loss)(weights)
+assert value.item() == 10.5
+assert gradient.tolist() == [2.5, 3.5, 4.5]
+```
+
 ## Documentation
 
 | Guide | Topics |
 | --- | --- |
 | [Tensor guide](docs/tensors.md) | Indexing, views, broadcasting, dtypes, mutation, and devices |
 | [Interoperability](docs/interop.md) | Python buffers, NumPy, DLPack, and PyTorch |
-| [Operators and transforms](docs/op.md) | Dispatch, `eval_shape`, `vmap`, autocast, and custom primitives |
+| [Operators and transforms](docs/op.md) | Dispatch, [automatic differentiation](docs/op.md#automatic-differentiation), `eval_shape`, `vmap`, autocast, and custom primitives |
 | [CUDA](docs/cuda.md) | Setup, supported operations, streams, memory, graphs, and the Zig runtime |
 | [Performance](docs/performance.md) | CPU memory, threading, matrix multiplication, and benchmarks |
 | [Development](docs/development.md) | Building, testing, source layout, and packaging |

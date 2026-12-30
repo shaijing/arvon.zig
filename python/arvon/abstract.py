@@ -63,6 +63,11 @@ class _Shape(Tracer):
     _custom = _process
 
     def _apply_view(self, name, _, params):
+        if name == "scatter":
+            (shape, _), _, hidden = params
+            return _Shape(
+                AbstractValue(self.shape[:hidden] + shape, self.dtype), self.frame
+            )
         layout = self.shape, self.dtype, self._strides
         shape, dtype, strides = _native._view(layout, name, *params)
         return _Shape(AbstractValue(shape, dtype), self.frame, strides)
