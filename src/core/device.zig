@@ -30,10 +30,11 @@ pub const CopyRun = struct {
     items: usize,
     bytes: usize,
     rows: usize = 1,
+    repeats: usize = 1,
     dst_pitch: usize = 0,
     src_pitch: usize = 0,
 
-    fn init(out: *const Layout, in: *const Layout, cuda: bool) CopyRun {
+    fn init(out: *const Layout, in: *const Layout, cuda: bool, dense_cuda_dst: bool, limit: usize) CopyRun {
         const width = in.dtype.width();
         if (out.isContiguous() and in.isContiguous()) return .{ .items = in.len(), .bytes = in.nbytes() };
         var run = CopyRun{ .items = 1, .bytes = width };
@@ -42,13 +43,20 @@ pub const CopyRun = struct {
         const input_steps = in.steps();
         const output_steps = out.steps();
         var axis = dims.len;
-        while (axis > 0) {
+        while (axis > 0 and run.items < limit) {
             axis -= 1;
             const n: usize = @intCast(dims[axis]);
             if (n == 1) continue;
             const src = input_steps[axis];
             const dst = output_steps[axis];
-            if (src == run.bytes and dst == run.bytes) {
+            // For [M, 1, K] -> [M, N, K], seed K elements in each
+            // row, then duplicate those elements across all M rows at once.
+            if (dense_cuda_dst and src == 0 and dst == run.bytes * run.repeats) {
+                run.repeats *= n;
+                run.items *= n;
+                continue;
+            }
+            if (run.repeats == 1 and src == run.bytes and dst == run.bytes) {
                 run.items *= n;
                 run.bytes *= n;
                 continue;
@@ -64,6 +72,21 @@ pub const CopyRun = struct {
         return run;
     }
 };
+
+// Each copy reads only the populated prefix of each row and writes
+// disjoint bytes. The final copy may be shorter for non-power-of-two sizes.
+fn repeatRows(active: cuda_api.Scope, start: [*]u8, seed: usize, pitch: usize, rows: usize) Error!void {
+    var filled = seed;
+    while (filled < pitch) {
+        const amount = @min(filled, pitch - filled);
+        if (rows > 1) {
+            try active.copy2D(start + filled, pitch, start, pitch, amount, rows, .local);
+        } else {
+            try active.copyBytes(start + filled, start, amount, .local);
+        }
+        filled += amount;
+    }
+}
 
 pub const Device = struct {
     location: DeviceLocation,
@@ -117,16 +140,17 @@ pub const Device = struct {
         const to = try address(dst);
         const from = try address(src);
         const direction: cuda_api.Copy = if (src.location == .cpu) .upload else if (dst.location == .cpu) .download else .local;
-        const run = CopyRun.init(out, in, scope.cuda != null);
+        const dense_cuda_dst = dst.location == .cuda and out.isContiguous();
         // Materialize leading broadcast axes by doubling a packed prefix.
         // A scalar fill then needs only logarithmically many CUDA copies.
         var count = in.len();
-        if (dst.location == .cuda and out.isContiguous() and std.mem.eql(isize, out.dims(), in.dims())) {
+        if (dense_cuda_dst and std.mem.eql(isize, out.dims(), in.dims())) {
             for (in.dims(), in.steps()) |dim, stride| {
                 if (dim > 1 and stride != 0) break;
                 count /= @intCast(dim);
             }
         }
+        const run = CopyRun.init(out, in, scope.cuda != null, dense_cuda_dst, count);
         var i: usize = 0;
         while (i < count) : (i += run.items) {
             const dest = to + @as(usize, @intCast(out.position(i)));
@@ -137,18 +161,14 @@ pub const Device = struct {
                 } else {
                     try active.copyBytes(dest, source, run.bytes, direction);
                 }
+                if (run.repeats > 1) try repeatRows(active, dest, run.bytes, run.bytes * run.repeats, run.rows);
             } else {
                 @memcpy(dest[0..run.bytes], source[0..run.bytes]);
             }
         }
         if (scope.cuda) |active| {
             const start = to + @as(usize, @intCast(out.offset));
-            var filled = count * out.dtype.width();
-            while (filled < out.nbytes()) {
-                const amount = @min(filled, out.nbytes() - filled);
-                try active.copyBytes(start + filled, start, amount, .local);
-                filled += amount;
-            }
+            if (count < in.len()) try repeatRows(active, start, count * out.dtype.width(), out.nbytes(), 1);
             try active.synchronizeDefault();
         }
     }

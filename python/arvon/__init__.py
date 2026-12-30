@@ -5,6 +5,7 @@ from ._native import (
     Tensor,
     abs,
     add,
+    broadcast_shapes,
     configure_cuda_libraries,
     cuda_available,
     cuda_libraries,
@@ -29,6 +30,7 @@ from ._native import (
 )
 from .abstract import AbstractValue
 from .batching import batch, vmap
+from .broadcasting import broadcast_arrays, broadcast_tensors, broadcast_to
 from .custom import (
     CustomPrimitive,
     CustomSchema,
@@ -51,6 +53,10 @@ __all__ = [
     "add",
     "autocast",
     "batch",
+    "broadcast_arrays",
+    "broadcast_shapes",
+    "broadcast_tensors",
+    "broadcast_to",
     "configure_cuda_libraries",
     "cuda_available",
     "cuda_libraries",

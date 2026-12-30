@@ -303,12 +303,11 @@ pub const Layout = extern struct {
 
     pub fn broadcastTo(self: Layout, target: []const isize, extra: ?*Spill) ?Layout {
         if (target.len > Shape.inline_rank and extra == null) return null;
-        if (target.len < self.shape.rank or Shape.count(target, self.dtype.width()) == null) return null;
+        if (!Shape.canBroadcastTo(self.dims(), target) or Shape.count(target, self.dtype.width()) == null) return null;
         const pad = target.len - self.shape.rank;
         var strides: Shape.Axes = undefined;
         for (target, 0..) |d, i| {
             const from = if (i < pad) 1 else self.dims()[i - pad];
-            if (from != d and from != 1) return null;
             strides[i] = if (i < pad or from != d) 0 else self.steps()[i - pad];
         }
         return fromSlices(self.dtype, target, strides[0..target.len], self.offset, extra);

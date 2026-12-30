@@ -159,6 +159,9 @@ class _Series(Tracer):
     def reshape(self, *dims):
         return self._map(lambda x: x.reshape(*dims))
 
+    def broadcast_to(self, shape):
+        return self._map(lambda x: x.broadcast_to(shape))
+
     def expand(self, *dims):
         return self._map(lambda x: x.expand(*dims))
 
@@ -317,6 +320,9 @@ class _Reverse(Tracer):
         return self._record(
             self.data.reshape(*dims), (self,), lambda g: (g.reshape(shape),)
         )
+
+    def broadcast_to(self, shape):
+        return self._record(self.data.broadcast_to(shape), (self,), lambda g: (g,))
 
     def expand(self, *dims):
         return self._record(self.data.expand(*dims), (self,), lambda g: (g,))

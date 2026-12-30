@@ -10,6 +10,7 @@ const transforms = @import("bindings/transforms.zig");
 const core = @import("arvon");
 const ops = tensor.Ops.methods(true);
 const methods = ops[0..ops.len].* ++ [_]py.PyMethodDef{
+    .{ .ml_name = "broadcast_shapes", .ml_meth = @import("dimensions.zig").broadcastShapes, .ml_flags = py.METH_VARARGS, .ml_doc = "Return the common shape of zero or more shapes without allocating tensors." },
     pyz.unaryMethod("_normalize_aval", binding.normalizeAbstract, "Validate a logical shape and normalize dtype."),
     pyz.noArgs("_new_registry", custom.create, "Create an isolated runtime operator registry."),
     .{ .ml_name = "_check_custom_result", .ml_meth = custom.checkResult, .ml_flags = py.METH_VARARGS },

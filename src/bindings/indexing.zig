@@ -64,6 +64,25 @@ pub fn Api(comptime T: type) type {
             for (dims, 0..) |*d, i| {
                 if (d.* == -1 and i + v.shape.rank >= dims.len) d.* = v.dims()[i + v.shape.rank - dims.len];
             }
+            return broadcastView(obj, dims, false);
+        }
+
+        fn expandAs(obj: Object, other: Object) callconv(.c) Object {
+            if (!T.isTensor(other)) return pyz.fail(py.PyExc_TypeError, "expand_as expects a Tensor");
+            return broadcastView(obj, T.header(other).layout.dims(), false);
+        }
+
+        fn broadcastTo(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
+            const names = pyz.keywordNames(&.{"shape"});
+            var shape: Object = null;
+            if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "O:broadcast_to", &names, &shape) == 0) return null;
+            var buf: core.Shape.Axes = undefined;
+            const dims = nd.shapeArg(shape, &buf) orelse return null;
+            return broadcastView(obj, dims, true);
+        }
+
+        fn broadcastView(obj: Object, dims: []const isize, readonly: bool) Object {
+            const v = T.header(obj).layout;
             var spill: Layout.Spill = undefined;
             const result = v.broadcastTo(dims, &spill) orelse return pyz.fail(py.PyExc_ValueError, "invalid expansion shape");
             const expanded = if (T.header(obj).node == null) T.shareRaw(obj, result) else blk: {
@@ -72,7 +91,7 @@ pub fn Api(comptime T: type) type {
                 break :blk T.trackedSlice(obj, result, logical.broadcastTo(dims, &axes).?);
             };
             // An expanded axis stays read-only even when another axis is empty.
-            if (expanded != null and T.header(expanded).writable and result.hasBroadcastAxis()) T.header(expanded).makeReadOnly();
+            if (expanded != null and (readonly or result.hasBroadcastAxis())) T.header(expanded).makeReadOnly();
             return expanded;
         }
 
@@ -220,6 +239,8 @@ pub fn Api(comptime T: type) type {
 
         pub const methods = [_]py.PyMethodDef{
             .{ .ml_name = "reshape", .ml_meth = reshape, .ml_flags = py.METH_VARARGS, .ml_doc = "Reshape in logical order, copying only if necessary." },
+            pyz.unaryMethod("expand_as", expandAs, "Expand to the shape of another Tensor."),
+            pyz.keywords("broadcast_to", broadcastTo, 0, "Return a read-only broadcast view with the requested shape."),
             .{ .ml_name = "expand", .ml_meth = expand, .ml_flags = py.METH_VARARGS, .ml_doc = "Broadcast singleton dimensions without copying." },
             .{ .ml_name = "permute", .ml_meth = permute, .ml_flags = py.METH_VARARGS, .ml_doc = "Reorder axes without copying." },
             pyz.keywords("transpose", transpose, 0, "Swap two dimensions."),

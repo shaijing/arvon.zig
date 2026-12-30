@@ -113,9 +113,27 @@ assert (x @ x.transpose(-2, -1)).shape == (2, 3, 3)
 assert (Tensor([1, 2]) @ Tensor([3, 4])).item() == 11
 ```
 
-从末尾对齐各轴，大小相同或其中一方为 1 时可以广播。原地操作和赋值不能扩大目标
-形状。`expand()` 通过零步长共享内存，多位置指向同一元素时视图只读。
-要独立修改每个位置，先调用 `copy()`。
+广播从末尾对齐各轴，缺失的前导轴按 1 处理。每个轴的长度必须相等或有一方为 1。
+例如 `(0, 1)` 和 `(1, 3)` 得到 `(0, 3)`。原地操作和赋值不能扩大目标形状。
+
+```python
+import arvon as z
+
+x = z.Tensor([[1], [2]])
+y = z.Tensor([10, 20, 30])
+assert z.broadcast_shapes(x.shape, y.shape, ()) == (2, 3)
+a, b = z.broadcast_tensors(x, y)
+assert (a + b).tolist() == [[11, 21, 31], [12, 22, 32]]
+assert x.expand_as(b).shape == x.expand(-1, 3).shape
+assert not z.broadcast_to(y, (2, 3)).writable
+```
+
+- `broadcast_shapes(*shapes)` 只推导形状，支持整数、形状序列和标量形状 `()`。
+- `broadcast_tensors(*tensors)` 返回同形状的张量元组，保留各自的设备和 dtype。
+  已经符合目标形状的张量直接复用，扩展轴采用零步长，共享位置的视图只读。
+- `expand_as(other)` 使用另一个张量的形状。`expand` 中的 `-1` 保留已有轴的长度，不能用于新增的前导轴。
+- `broadcast_to(x, shape)` 和 `x.broadcast_to(shape)` 返回只读视图，目标形状必须非负。
+  `broadcast_arrays(*arrays)` 也接受数值和列表，返回同形状的只读视图元组。需要独立写入时调用 `.copy()`。
 
 `sum`、`sum_squares`、`mean`、`min` 和 `max` 在 CUDA 上无参数调用时返回同设备的零维张量。
 结果可直接参与后续 GPU 运算，调用 `.item()` 可取回 Python 标量。CPU 在未跟踪梯度时仍返回 Python 标量。

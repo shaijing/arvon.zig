@@ -127,6 +127,13 @@ class Tracer:
         params = {"dim": dim, "keepdim": bool(keep)} if op.kind == "reduction" else {}
         return _dispatch(args, "_process", op, params)
 
+    def expand_as(self, other):
+        from ._native import Tensor
+
+        if not isinstance(other, (Tensor, Tracer)):
+            raise TypeError("expand_as expects a Tensor")
+        return self.expand(other.shape)
+
     def __getattr__(self, name):
         from .transforms import primitives
 

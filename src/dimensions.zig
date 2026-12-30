@@ -45,6 +45,18 @@ pub fn parse(args: Object, buf: *Shape.Axes) ?[]isize {
         const arg = py.PyTuple_GetItem(args, 0);
         if (sequence(arg)) seq = arg;
     }
+    return parseSequence(seq, buf);
+}
+
+pub fn shapeArg(arg: Object, buf: *Shape.Axes) ?[]isize {
+    if (py.PyIndex_Check(arg) != 0) {
+        buf[0] = integer(arg) orelse return null;
+        return buf[0..1];
+    }
+    return parseSequence(arg, buf);
+}
+
+fn parseSequence(seq: Object, buf: *Shape.Axes) ?[]isize {
     const n = py.PyObject_Size(seq);
     if (n < 0) return null;
     if (n > Shape.max_rank) {
@@ -58,6 +70,23 @@ pub fn parse(args: Object, buf: *Shape.Axes) ?[]isize {
         buf[i] = integer(item) orelse return null;
     }
     return buf[0..@intCast(n)];
+}
+
+/// Fold shape metadata only. Shape.broadcast computes into a local array
+/// before replacing the previous result, so high ranks can reuse one spill.
+pub fn broadcastShapes(_: Object, args: Object) callconv(.c) Object {
+    var result: Shape = .{};
+    var spill: Shape.Axes = undefined;
+    var buf: Shape.Axes = undefined;
+    for (0..@intCast(py.PyTuple_Size(args))) |i| {
+        const dims = shapeArg(py.PyTuple_GetItem(args, @intCast(i)), &buf) orelse return null;
+        for (dims) |d| if (d < 0) return pyz.fail(py.PyExc_ValueError, "broadcast dimensions must be nonnegative");
+        result = Shape.broadcast(result.dims(), dims, &spill) catch |err| switch (err) {
+            error.IncompatibleShape => return pyz.fail(py.PyExc_ValueError, "incompatible broadcast shapes"),
+            error.Overflow => return pyz.overflow("broadcast shape is too large"),
+        };
+    }
+    return tuple(result.dims());
 }
 
 pub fn infer(shape: []isize, view: Layout) bool {

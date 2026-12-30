@@ -4,7 +4,7 @@ from functools import wraps
 from math import prod
 from operator import index
 
-from ._native import Tensor
+from ._native import Tensor, broadcast_shapes
 from .tracing import Tracer, at_level, is_tracer, require_rule, trace, validate_result
 
 
@@ -137,8 +137,15 @@ class _Batch(Tracer):
                 raise ValueError("incompatible logical shape")
         return self._wrap(self.data.reshape(self.data.shape[0], *shape))
 
+    def broadcast_to(self, shape):
+        shape = broadcast_shapes(shape)
+        data = _align(self, len(shape), self.frame)
+        return self._wrap(data.broadcast_to((self.data.shape[0], *shape)))
+
     def expand(self, *shape):
         shape = _dims(shape)
+        if len(shape) > self.ndim and -1 in shape[: len(shape) - self.ndim]:
+            raise ValueError("cannot infer a new leading dimension in expand")
         return self._wrap(
             _align(self, len(shape), self.frame).expand(self.data.shape[0], *shape)
         )
