@@ -36,7 +36,6 @@ pub const emptyScratchCache = @import("kernels/cpu/parallel.zig").emptyCache;
 pub const TensorIterator = @import("core/iterator.zig").TensorIterator;
 pub const ReductionPlan = @import("ops/reduction.zig").Plan;
 pub const MatmulPlan = @import("ops/matmul.zig").Plan;
-pub const GradNode = @import("dispatch/autograd.zig").Node;
 pub const memory = @import("allocator.zig");
 pub const storage_cache = @import("core/storage_cache.zig");
 pub const Storage = @import("core/storage.zig").Storage;
@@ -49,7 +48,6 @@ test {
     _ = @import("dispatch/abstract.zig");
     _ = @import("core/layout.zig");
     _ = @import("core/view.zig");
-    _ = dispatch.context;
     _ = dispatch.placement;
     _ = dispatch.promotion;
     _ = dispatch.autocast;
@@ -67,7 +65,6 @@ test {
     _ = @import("kernels/cpu/matmul.zig");
     _ = @import("ops/reduction.zig");
     _ = @import("ops/matmul.zig");
-    _ = @import("dispatch/autograd.zig");
     _ = @import("core/storage.zig");
     _ = storage_cache;
     _ = memory;

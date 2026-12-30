@@ -89,7 +89,7 @@ pub fn Api(comptime T: type) type {
         }
 
         pub fn copyTensor(obj: Object, _: Object) callconv(.c) Object {
-            return T.recordCopy(obj, transfer(obj, T.location(obj), true));
+            return transfer(obj, T.location(obj), true);
         }
 
         fn transferData(dst: Object, src: Object) !void {
@@ -117,7 +117,6 @@ pub fn Api(comptime T: type) type {
             const h = T.header(obj);
             const from = T.location(obj);
             if (from == .cpu and target == .cpu) return copyHost(obj.*.ob_type, h.view(), shape);
-            if (h.node != null) return pyz.fail(py.PyExc_RuntimeError, "detach() before transferring a tensor that requires gradients");
             if (from != .cpu and target != .cpu and !from.eql(target))
                 return pyz.fail(py.PyExc_ValueError, "transfer through cpu() before switching accelerators");
             const result = T.allocateAt(obj.*.ob_type, shape, h.layout.dtype, target);
@@ -144,7 +143,6 @@ pub fn Api(comptime T: type) type {
             var force: c_int = 0;
             if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "|O$p:to", &names, &arg, &force) == 0) return null;
             const target = if (arg == &py._Py_NoneStruct) T.location(obj) else parse(arg) orelse return null;
-            if (target == .cpu and T.location(obj) == .cpu and force != 0) return copyTensor(obj, null);
             return transfer(obj, target, force != 0);
         }
 

@@ -36,7 +36,6 @@ class CustomSchema:
 
     arity: int
     version: int = 1
-    linear: bool = False
 
     def __post_init__(self):
         if (
@@ -44,7 +43,6 @@ class CustomSchema:
             or self.arity < 1
             or type(self.version) is not int
             or self.version != 1
-            or type(self.linear) is not bool
         ):
             raise ValueError("expected positive arity and schema version 1")
 
@@ -123,10 +121,6 @@ class CustomPrimitive:
             x.device != device for x in args
         ):
             raise ValueError("custom operator device mismatch")
-        if any(x.requires_grad for x in args):
-            raise TypeError(
-                "differentiate the custom primitive directly or wrap its caller with arvon.traceable"
-            )
         _lease = self._command("acquire", target, len(args))
         # Snapshot callbacks before running user code. Unregistering during
         # inference invalidates future calls without aborting this execution.
@@ -185,9 +179,9 @@ def register_kernel(
 
 
 def register_rule(primitive, transform, rule):
-    """Attach a local jvp, transpose, batch or jet rule."""
-    if transform not in ("jvp", "transpose", "batch", "jet") or not callable(rule):
-        raise ValueError("expected a callable jvp, transpose, batch or jet rule")
+    """Attach a batching rule."""
+    if transform != "batch" or not callable(rule):
+        raise ValueError("expected a callable batch rule")
     primitive._command("rule", transform)
     primitive._rules[transform] = rule
 

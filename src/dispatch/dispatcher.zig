@@ -3,7 +3,6 @@
 const std = @import("std");
 const allocator = @import("../allocator.zig").allocator;
 const Shape = @import("../core/shape.zig").Shape;
-const GradNode = @import("autograd.zig").Node;
 const DType = @import("../dtype.zig").DType;
 const Buffer = @import("../core/view.zig").Buffer;
 const DeviceLocation = @import("../core/resource.zig").DeviceLocation;
@@ -14,7 +13,6 @@ const View = @import("../core/view.zig").View(.cpu);
 const ids = @import("primitive.zig");
 const inference = @import("../ops/infer.zig");
 const api = @import("kernel_api.zig");
-const Recording = @import("autograd.zig").Recording;
 pub const Operator = ids.Operator;
 pub const DispatchKey = ids.DispatchKey;
 pub const Backend = ids.Backend;
@@ -22,7 +20,6 @@ pub const Mode = ids.Mode;
 pub const registry = @import("registry.zig");
 pub const kernels = @import("kernel_registry.zig");
 pub const custom = @import("custom.zig");
-pub const context = @import("context.zig");
 pub const promotion = @import("promotion.zig");
 pub const placement = @import("placement.zig");
 pub const autocast = @import("autocast.zig");
@@ -50,46 +47,17 @@ pub inline fn infer(comptime op: Operator, a: AbstractValue, b: ?AbstractValue, 
     return P.infer(inputs, attrs, .{ .mode = options.mode, .precision = options.precision, .spill = axes });
 }
 
-pub const Gradients = struct {
-    parents: [2]?*GradNode = @splat(null),
-    destination: ?*GradNode = null,
-};
-
-/// Only Python owns explicit transformation frames. Each native policy
-/// consumes one key before redispatch to the remaining policies.
-pub inline fn bind(comptime op: Operator, a: AbstractValue, b: ?AbstractValue, options: Options, gradients: Gradients) !Call(op) {
+pub inline fn bind(comptime op: Operator, a: AbstractValue, b: ?AbstractValue, options: Options) !Call(op) {
     const target = try placement.resolve(options.lhs, options.rhs, options.dst, options.backend);
-    const grad = options.backend != .meta and (gradients.parents[0] != null or gradients.parents[1] != null or gradients.destination != null);
-    const cast = registry.get(op).autocast != .none and options.precision != null;
     const rank = @max(a.shape.rank, if (b) |rhs| rhs.shape.rank else 0);
     const extra = if (rank > Shape.inline_rank) try allocator.create(Call(op).Spill) else null;
     errdefer if (extra) |s| allocator.destroy(s);
     const axes = if (extra) |s| &s.output else null;
-    var call = if (!grad and !cast)
-        try Call(op).start(try infer(op, a, b, options, axes), options, target)
-    else
-        try redispatch(op, context.Cursor.init(cast, grad), a, b, options, target, gradients, axes);
+    const inferred = try infer(op, a, b, options, axes);
+    if (target.resident() and registry.get(op).autocast != .none and options.precision != null and inferred.types.lhs != a.dtype)
+        return error.UnsupportedDeviceCast;
+    var call = try Call(op).start(inferred, options, target);
     call.spill = extra;
-    return call;
-}
-
-fn redispatch(comptime op: Operator, cursor: context.Cursor, a: AbstractValue, b: ?AbstractValue, options: Options, target: placement.Placement, gradients: Gradients, axes: ?*Shape.Axes) !Call(op) {
-    var recording = Recording{ .parents = @splat(null) };
-    errdefer recording.deinit();
-    var inferred: ?inference.Result = null;
-    var remaining = cursor;
-    while (remaining.next()) |key| switch (key) {
-        .autocast => {
-            inferred = try infer(op, a, b, options, axes);
-            if (target.resident() and inferred.?.types.lhs != a.dtype) return error.UnsupportedDeviceCast;
-        },
-        .autograd => {
-            if (target.resident()) return error.UnsupportedGradient;
-            recording = try Recording.init(gradients.parents, options.mode != .functional, gradients.destination);
-        },
-    };
-    var call = try Call(op).start(inferred orelse try infer(op, a, b, options, axes), options, target);
-    call.recording = recording;
     return call;
 }
 
@@ -133,7 +101,6 @@ pub fn Call(comptime op: Operator) type {
         meta: bool,
         target: placement.Placement,
         attrs: if (reduction) inference.ReductionAttrs else void,
-        recording: Recording = .{ .parents = @splat(null) },
         casts: if (casts_inputs) autocast.Buffers else void = if (casts_inputs) .{} else {},
         a: *const Layout = undefined,
         b: ?*const Layout = undefined,
@@ -153,13 +120,12 @@ pub fn Call(comptime op: Operator) type {
         }
 
         pub fn deinit(self: *Self) void {
-            self.recording.deinit();
             if (casts_inputs) self.casts.deinit();
             if (self.spill) |s| allocator.destroy(s);
         }
 
         pub fn init(a: *const Layout, b: ?*const Layout, options: Options) !Self {
-            var call = try bind(op, a.abstractify(), if (b) |rhs| rhs.abstractify() else null, options, .{});
+            var call = try bind(op, a.abstractify(), if (b) |rhs| rhs.abstractify() else null, options);
             errdefer call.deinit();
             try call.prepare(a, b);
             return call;
@@ -191,10 +157,6 @@ pub fn Call(comptime op: Operator) type {
                 a.* = try self.casts.convert(0, a.*.?, self.left());
                 b.* = try self.casts.convert(1, b.*.?, self.right().?);
             }
-        }
-
-        pub fn record(self: *const Self, a: View, b: ?View, result: View) !?*GradNode {
-            return self.recording.record(op, a, b, result, if (reduction) self.attrs.axes else @splat(false), if (reduction) self.attrs.keep else false);
         }
 
         pub inline fn left(self: *const Self) *const Layout {

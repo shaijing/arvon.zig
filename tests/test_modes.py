@@ -43,13 +43,15 @@ class DispatchModeTests(unittest.TestCase):
         with self.assertRaises(ValueError), arvon.autocast("int32"):
             pass
 
-    def test_autocast_grad(self):
-        x = Tensor([1, 2], "float32", requires_grad=True)
-        with arvon.autocast():
-            loss = x @ x
-        loss.backward()
-        self.assertEqual(x.grad.dtype, "float32")
-        self.assertEqual(x.grad.tolist(), [2, 4])
+    def test_tensor_has_no_gradient_api(self):
+        with self.assertRaises(TypeError):
+            Tensor([1.0], requires_grad=True)
+        x = Tensor([1.0])
+        for name in ("grad", "requires_grad", "requires_grad_", "backward", "zero_grad", "detach"):
+            self.assertFalse(hasattr(x, name))
+        for name in ("jvp", "vjp", "jet", "trans", "linear_transpose", "traceable"):
+            self.assertFalse(hasattr(arvon, name))
+        self.assertIsInstance((x * x).sum(), float)
 
     def test_cuda_never_moves_host_inputs(self):
         x = Tensor([[1, 2], [3, 4]], "float32")
@@ -89,14 +91,3 @@ class DispatchModeTests(unittest.TestCase):
         z = Tensor([3 + 4j], "complex64")
         self.assertEqual(abs(z).dtype, "float32")
         self.assertEqual(abs(z).tolist(), [5])
-
-    def test_gradient_for_identical_broadcast_axes(self):
-        for permute in (lambda x: x.T, lambda x: x.transpose(1, 0), lambda x: x.permute(1, 0)):
-            x = Tensor([[5.0]], requires_grad=True)
-            grid = x.expand(2, 2)
-            permute(grid)[0, 1].backward()
-            self.assertEqual(grid.grad.tolist(), [[0, 0], [1, 0]])
-            self.assertEqual(x.grad.item(), 1)
-        row = Tensor([1.0, 2.0], requires_grad=True)
-        row[::-1][0].backward()
-        self.assertEqual(row.grad.tolist(), [0, 1])

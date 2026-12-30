@@ -6,11 +6,11 @@
 
 | 层次 | 注册或查询的内容 | 以 `matmul` 为例 |
 |---|---|---|
-| 前端定义 · Primitive Registry | 按 `Operator` 注册签名、Schema、抽象求值和变换规则 | 定义 K 维匹配、批次广播、类型提升、`out=` 语义和求导规则 |
+| 前端定义 · Primitive Registry | 按 `Operator` 注册签名、Schema、抽象求值和变换规则 | 定义 K 维匹配、批次广播、类型提升、`out=` 语义 |
 | 调度 · Dispatcher | 解释变换，生成执行要求，确定设备，向后端请求实现 | 把推导出的 M、N、K、类型计划、布局和输出要求交给选定后端 |
 | 后端实现 · Kernel Registry | 按 `(Operator, Backend)` 汇总实现，检查前端声明的覆盖情况，选择适用内核 | CPU 注册 `cpu.matmul`，CUDA 注册 `cuda.cublas.resident`，Metal 注册 `metal.mps`。各后端分别验证对同一份声明的支持 |
 
-Zig 在编译期用同一份原语目录检查各后端的注册关系，生成类型明确的调用入口。运行时只在选定的后端内匹配候选。普通 CPU 调用保留直接调用路径。第 3.1 节定义张量与抽象值的边界，第 6.1 节说明如何验证后端覆盖，九项工作的优先级见[迁移顺序与验收](#9-迁移顺序与验收)。
+Zig 在编译期用同一份原语目录检查各后端的注册关系，生成类型明确的调用入口。运行时只在选定的后端内匹配候选。普通 CPU 调用保留直接调用路径。第 3.1 节定义张量与抽象值的边界，第 6.1 节说明如何验证后端覆盖，各项工作的优先级见[迁移顺序与验收](#9-迁移顺序与验收)。
 
 ## 1. 当前实现与迁移边界
 
@@ -18,22 +18,22 @@ Zig 在编译期用同一份原语目录检查各后端的注册关系，生成�
 |---|---|
 | [primitive.zig](../src/dispatch/primitive.zig)、[primitives.zig](../src/ops/primitives.zig)、[registry.zig](../src/dispatch/registry.zig) | 声明算子，校验稳定 ID、名称、效果、别名和数字槽，生成类型化的 `definition(op)` |
 | [infer.zig](../src/ops/infer.zig)、[promotion.zig](../src/dispatch/promotion.zig) | 使用无地址的抽象值做形状推导、弱类型提升、精度规划和写入模式检查 |
-| [dispatcher.zig](../src/dispatch/dispatcher.zig)、[context.zig](../src/dispatch/context.zig) | `bind` 解析位置与策略，`redispatch` 逐层处理，`Call(op)` 管理布局、写回与内核调用 |
+| [dispatcher.zig](../src/dispatch/dispatcher.zig) | `bind` 解析位置和精度策略，`Call(op)` 管理布局、写回与内核调用 |
 | [kernel_registry.zig](../src/dispatch/kernel_registry.zig)、[kernel_api.zig](../src/dispatch/kernel_api.zig) | 编译期检查各后端的覆盖，按优先级查询和执行，同一套候选用于 `explain` |
 | [tensor.zig](../src/tensor.zig)、[core/storage.zig](../src/core/storage.zig) | Tensor 持有布局和根引用，Storage 区分 CPU、CUDA 和 Metal 资源 |
-| [bindings/dispatch.zig](../src/bindings/dispatch.zig)、[autograd.zig](../src/dispatch/autograd.zig)、[autocast.zig](../src/dispatch/autocast.zig) | 绑定层生成方法与数字槽，核心层处理记录、残差、类型转换和资源清理 |
-| [tracing.py](../python/arvon/tracing.py)、[linearize.py](../python/arvon/linearize.py)、[transforms/](../src/transforms/) | 显式变换支持重复 batch、基础算子的嵌套求导及 Jet，原生图执行数值规则 |
+| [bindings/dispatch.zig](../src/bindings/dispatch.zig)、[autocast.zig](../src/dispatch/autocast.zig) | 绑定层提供方法与数字槽，核心层处理类型转换和资源清理 |
+| [tracing.py](../python/arvon/tracing.py)、[batching.py](../python/arvon/batching.py) | 解析批处理层级，调整映射轴，支持嵌套 batch |
 | [custom.zig](../src/dispatch/custom.zig)、[custom.py](../python/arvon/custom.py) | 解释器内动态注册、候选筛选、变换规则和句柄生命周期 |
 
-`arvon.add(a, b)`、`a.add(b)` 和 `a + b` 共用原生实现。`arvon.sum is arvon._native.sum` 等入口身份保持不变。设备计算采用同步提交。通用高阶变换、异步任务、第三方二进制 ABI 和 JIT 均不在当前接口范围内。
+`arvon.add(a, b)`、`a.add(b)` 和 `a + b` 共用原生实现。`arvon.sum is arvon._native.sum` 等入口身份保持不变。设备计算采用同步提交。异步任务、第三方二进制 ABI 和 JIT 均不在当前接口范围内。
 
 ## 2. 三种设计各负责什么
 
-- **JAX** 的 [Primitive.bind 与 Trace.process_primitive](https://github.com/jax-ml/jax/blob/907b63dcc5171b2d2c88ea857a337794878d137a/jax/_src/core.py#L641-L740) 将算子调用交给当前解释器。Arvon 借用这一边界，让 eager、形状推导、求导和批量映射共享入口。
-- **PyTorch** 分开管理[算子声明](https://github.com/pytorch/pytorch/blob/baee9fdf968b24ba0c29f1c3cdd4741af43af78e/aten/src/ATen/native/native_functions.yaml#L3786-L3797)和[内核实现选择](https://github.com/pytorch/pytorch/blob/baee9fdf968b24ba0c29f1c3cdd4741af43af78e/aten/src/ATen/core/dispatch/OperatorEntry.cpp#L342-L400)。Arvon 借用后端注册、候选优先级和 [redispatch](https://github.com/pytorch/pytorch/blob/baee9fdf968b24ba0c29f1c3cdd4741af43af78e/aten/src/ATen/core/dispatch/Dispatcher.h#L839-L858)，让已处理的层可以继续向下分发。
+- **JAX** 的 [Primitive.bind 与 Trace.process_primitive](https://github.com/jax-ml/jax/blob/907b63dcc5171b2d2c88ea857a337794878d137a/jax/_src/core.py#L641-L740) 将算子调用交给当前解释器。Arvon 借用这一边界，让 eager、形状推导和批量映射共享入口。
+- **PyTorch** 分开管理[算子声明](https://github.com/pytorch/pytorch/blob/baee9fdf968b24ba0c29f1c3cdd4741af43af78e/aten/src/ATen/native/native_functions.yaml#L3786-L3797)和[内核实现选择](https://github.com/pytorch/pytorch/blob/baee9fdf968b24ba0c29f1c3cdd4741af43af78e/aten/src/ATen/core/dispatch/OperatorEntry.cpp#L342-L400)。Arvon 按后端注册候选，再按适用条件和优先级选择实现。
 - **Zig** 的 `comptime` 负责固定算子身份、签名检查、表生成和有限的类型特化。每次调用的形状、步长、别名、CPU 可用线程数与设备可用性留给运行时。
 
-最重要的区别是**变换有顺序和重复次数，内核有适用条件和优先级**。一个位集合无法区分两层 batch，也无法区分先映射再求导与先求导再映射。因此变换使用有序栈，后端使用静态候选表。位集合只用于快速判断哪些能力处于激活状态。
+嵌套批量映射通过有序栈区分每一层的映射轴。内核注册表按后端和算子分组，在组内按优先级选择候选。
 
 ## 3. 前端定义与 Primitive Registry
 
@@ -44,7 +44,6 @@ Zig 在编译期用同一份原语目录检查各后端的注册关系，生成�
 | 身份与签名 | `id`、`name`、`Inputs`、`Attrs`、`Result` | 根据操作数数量生成输入类型，推导返回一个抽象值和类型计划 |
 | Python 暴露 | 模块名、方法名、数字槽、原地别名 | 一个 ID 对应多个调用入口，别名需要显式声明 |
 | 语义 | `infer`、`promotion`、`effects`、`alias` | 抽象求值只读元数据。声明结果是否为视图、哪些输入允许被写入 |
-| 变换 | `rule` | 选择线性化、转置、批量及 Jet 规则族，或显式标记不支持 |
 | 实现约束 | 后端单独注册候选并声明覆盖范围 | 每个实现都必须遵守同一份输出与副作用约定 |
 
 [原语目录](../src/ops/primitives.zig) 用 `op(15, "matmul", .matmul, .standard, .bilinear, .matrix_multiply)` 声明矩阵乘法。公开名称默认与枚举标签相同，可用 `.named("sum_squares")` 等声明指定名称。`Primitive.define` 补齐写入模式、别名与精度策略。`registry.definition` 用该规格生成带类型的推导入口。
@@ -84,8 +83,8 @@ std.debug.assert(aval.shape.rank == 2 and host.read(f32, 4) == 5);
 | [`Layout`](../src/core/layout.zig) | 保存 `shape`、`dtype`、有符号字节步长和字节偏移 `offset`，通过 `dims()`、`steps()` 读取有效维度和步长。切片、轴变换、广播、零拷贝变形和 dtype 重解释都可独立于存储计算 |
 | [`View(backend)`](../src/core/view.zig) | 同步执行期间借用 `*const Layout`、数据和有效写权限。`CpuView` 是 `View(.cpu)` 的别名。复制视图不会延长布局或存储的寿命 |
 | [`Storage`](../src/core/storage.zig) | 按设备负责资源保活、释放和存储写权限上限。同一块内存可由不同 dtype 的布局解释 |
-| [`Tensor`](../src/tensor.zig) | 持有 Storage 或根对象引用，保存本对象的布局、写权限上限、当前标记及可选梯度节点 |
-| `Tracer` | 表示某层变换中的值，携带层级与该层数据，并能给出 aval。例如 batch 保存下一层的值和映射轴，JVP 保存原值与切向量。普通 Tensor 无需预留这些字段 |
+| [`Tensor`](../src/tensor.zig) | 持有 Storage 或根对象引用，保存本对象的布局、写权限上限、当前标记 |
+| `Tracer` | 保存当前批处理层级和下一层的数据，提供隐藏映射轴后的逻辑形状和类型 |
 
 这里沿用 [PyTorch TensorImpl 的存储与步长分工](https://github.com/pytorch/pytorch/blob/baee9fdf968b24ba0c29f1c3cdd4741af43af78e/c10/core/TensorImpl.h#L3016-L3053)，抽象求值参考 JAX 的 [ShapedArray](https://github.com/jax-ml/jax/blob/907b63dcc5171b2d2c88ea857a337794878d137a/jax/_src/core.py#L2434-L2450) 和 [BatchTracer](https://github.com/jax-ml/jax/blob/907b63dcc5171b2d2c88ea857a337794878d137a/jax/_src/interpreters/batching.py#L131-L164)。Arvon 首版只覆盖具体形状的稠密步长张量。以后需要符号维度时为推导层增加维度表达式，执行层继续使用已解析的整数尺寸。
 
@@ -126,7 +125,7 @@ assert z.batch(lambda row: row.sum())(x).shape == (2,)
 
 **生命周期与寻址**　`Layout` 使用有符号字节步长。非空视图地址为 `origin + offset + Σ(index[i] * strides[i])`。导入负步长缓冲区时，原点取可达范围的最低地址。检查地址运算溢出，空张量跳过解引用。[外部存储](../src/core/storage.zig)可能只保证指定元素可访问，不能把逻辑字节数当成连续分配容量。导出的 Python buffer 始终引用被保活对象内的稳定元数据，内核通过指针借用布局。异步任务需要另外保活布局和存储，直到设备完成读取。
 
-**存储共享与梯度**　Python 视图通过根对象保活，反向图保存直接父节点和逻辑索引映射。比如 `x[:1].expand(4, 3)` 的步长为 `(0, 4)`，禁止重叠写入，反向传播需要沿广播轴累加四行贡献。`detach()` 共享内存并断开求导关系。保留 [reindex 和必要的数值快照](../src/dispatch/autograd.zig)，未来即使给共享 Storage 增加写入版本号，也无法靠它检测所有外部写入。
+**存储共享**　Python 视图通过根对象保活。广播视图可能让多个逻辑位置指向同一地址，这些视图禁止重叠写入。需要独立写入时使用 `copy()`。
 
 #### 按设备拆分 Storage
 
@@ -176,7 +175,7 @@ pub fn definition(comptime op: Operator) type {
 
 ### 3.3 Schema 驱动的类型提升
 
-[promotion.resolve](../src/dispatch/promotion.zig) 根据 Schema、输入 aval 和精度策略生成 `TypePlan`。Meta、真实执行、求导和 `out=` 校验共享同一份类型规则。绑定层在完成推导后，才将弱标量按计划物化。
+[promotion.resolve](../src/dispatch/promotion.zig) 根据 Schema、输入 aval 和精度策略生成 `TypePlan`。Meta、真实执行和 `out=` 校验共享同一份类型规则。绑定层在完成推导后，才将弱标量按计划物化。
 
 | 决策 | 规则 |
 |---|---|
@@ -206,12 +205,12 @@ flowchart TD
     C -->|无| E{只请求元数据吗}
     E -->|是| F[按 Schema 推导形状和 dtype 并返回]
     E -->|否| G[bind 解析设备与执行后端]
-    G --> H[处理精度和求导策略，复用推导结果]
+    G --> H[根据精度策略推导形状与类型]
     H --> I[prepare 计算布局，检查输出与别名]
     I --> J[在选定后端内匹配候选]
     J -->|explain| M[返回候选和写回方案]
     J -->|执行| K[转换输入、准备输出和工作区]
-    K --> L[执行成功后记录梯度节点或提交写回]
+    K --> L[执行内核并按需写回]
 ```
 
 ### 4.1 一次调用的计划与资源
@@ -222,7 +221,7 @@ flowchart TD
 |---|---|---|---|
 | `infer` | `AbstractValue`、属性和精度策略 | `TypePlan` 和输出 aval | 与实际地址、步长及数据值无关 |
 | `prepare` 与候选选择 | 推导结果、输入布局、写入模式、上下文 | 广播或转换后的布局、内核选择、临时输出需求和工作区大小 | 单次调用 |
-| `materialize` 与 `execute` | 已选定的计划、输入输出和工作区 | 必要的输入转换和数值结果 | 同步计算与梯度记录完成后释放临时资源 |
+| `materialize` 与 `execute` | 已选定的计划、输入输出和工作区 | 必要的输入转换和数值结果 | 同步计算完成后释放临时资源 |
 
 `backend="meta"` 保留兼容入口，内部作为推导请求处理。Meta 不分配结果 Storage、不加载 CUDA、不触发调优、不读取 Tensor 数据。抽象求值可发现维度不匹配，无法发现取决于实际数值的除零。
 
@@ -232,78 +231,24 @@ flowchart TD
 
 ### 4.2 写入、别名与异常
 
-- `functional` 默认产生新存储。Schema 区分 `fresh`、`must_alias(input)` 和 `may_alias(input)`。例如 `view` 必须共享，`reshape` 允许复制。执行计划确定实际共享关系，求导规则单独记录逻辑索引映射。
+- `functional` 默认产生新存储。Schema 区分 `fresh`、`must_alias(input)` 和 `may_alias(input)`。例如 `view` 必须共享，`reshape` 允许复制。执行计划确定实际共享关系。
 - `out` 和 `inplace` 是调用模式。先检查支持能力、形状、dtype、可写性和内部重叠，再决定是否需要中间结果。
 - 有效写权限受限于 Storage、创建视图时继承的权限上限及对象当前写入标记。不同 Storage 也可能分别借用同一外部缓冲区。对相同地址空间中的实际可达范围保守检查重叠。
 - 逐元素计算只在内核允许且输入输出布局相同时直接覆盖。错位切片、矩阵乘法有效输入与输出重叠、非连续输出以及可能失败的窄化转换按需暂存。若自动精度转换已为两个输入安排独立缓冲区，原输入和输出共享内存也能安全计算。
 - `OutputMode` 分为 `allocate`、`direct`、`temporary`。常驻 CUDA 与 Metal 矩阵乘法共用同一套检查。连续、按元素对齐、类型匹配且与输入无重叠的目标可直接写入。其余合法目标在临时设备存储上计算，成功后由 `Device.copy` 写回一次。直接写入的内核若在提交后发生设备错误，目标可能已被部分修改。
 - 涉及可失败转换时，先完成校验和转换再提交，不能在失败后只更新一部分用户输出。已经开始写入的内核失败后禁止盲目重试。
-- 第一阶段保留当前求导期间禁止原地写入及 `out=` 的约束。未来若引入 functionalization，需要先定义视图别名、写入顺序和版本检查。
 
-## 5. 函数变换与重新分发
+## 5. 批量映射与混合精度
 
-[Python 变换栈](../python/arvon/tracing.py) 使用 `ContextVar` 管理每个显式变换的 level。最内层 tracer 应用规则后把新调用交给父层。只剩普通张量时，将位置、精度和梯度句柄传入 Zig。线程池接收已选定的内核和不可变执行参数，工作线程不读取 Python 上下文。
+### 5.1 批量映射
 
-| 上下文信息 | 表示方式 | 用途 |
-|---|---|---|
-| 变换顺序 | `TraceFrame[]`，每层有独立 level 与父层 | 区分嵌套 batch、JVP、Jet 和记录求导图的作用域 |
-| 快速检查 | `DispatchKeySet` | 记录尚未处理的 Autocast 和 Autograd 策略 |
-| 精度与执行 | autocast 策略、后端请求、线程上限 | 推导前确定有效输入精度，执行时遵守设备策略 |
-| 资源 | allocator、临时工作区、诊断钩子 | 统一资源管理，诊断默认关闭 |
+`batch` 和 `vmap` 使用 [tracing.py](../python/arvon/tracing.py) 中的上下文栈维护映射层级。每次调用都创建独立的帧，退出或抛出异常时恢复父层。逃逸出对应作用域的 tracer 不能继续参与计算。
 
-### 5.1 DispatchKeySet 与优先级
+[batching.py](../python/arvon/batching.py) 将映射轴移动到首位。二元运算在映射轴之后补齐广播维度，归约只处理函数可见的轴。矩阵乘法先处理向量升维，保留映射轴作为批次维。嵌套时每层只解释自己的轴，并将操作交给父层或原生算子。
 
-`DispatchKeySet` 是 `std.EnumSet(context.Key)`。只有精度策略或梯度记录激活时才构造原生游标，显式变换的层级与重复次数由 Python 的 `ContextVar` 保存。`placement.resolve` 独立检查设备冲突，执行时由已确定的后端选择内核。
+### 5.2 混合精度
 
-| 优先次序 | 处理层 | 下一步 |
-|---|---|---|
-| 1 | 显式变换栈 | 先处理最内层活动 frame。具体次序和重复次数由用户嵌套决定 |
-| 2 | Autocast | 根据 Schema 和上下文确定有效精度策略，传给统一的 `infer`。只请求 Meta 时在推导完成后返回 |
-| 3 | Autograd | 普通 eager 求导检查写入限制和残差需求，包住下层调用。成功后挂接节点 |
-| 4 | 设备后端 | 解析出唯一执行后端，再由 Kernel Registry 在该后端内部选择候选 |
-
-`out`、`inplace` 属于调用模式，`meta` 属于求值请求。AVX2、AVX512、连续布局等属于内核匹配条件。它们均无需占用变换层的 key。仅有 CPU 后端且无活动层时直接进入共享的推导和执行路径。
-
-### 5.2 Redispatch 机制
-
-`bind` 在没有活动策略时直接推导。否则 `redispatch` 按值接收 `context.Cursor`，依次消费 `autocast`、`autograd`。精度策略产生的推导结果会直接复用。分支各自持有剩余策略，出错时无需恢复全局状态。
-
-- **按层递交**　处理一个 batch frame 后只移动一层。遇到 `batch(batch(f))` 时，下一层 batch 仍然有效。单个 batch 位无法表达这个差异。
-- **按策略递交**　Autocast 传递精度策略并排除本次已处理的 Autocast。Autograd 排除本次记录层，调用下层一次。已经通过的层不能从输入或全局上下文重新激活。
-- **规则生成新原语**　JVP 将 matmul 展开为乘法和加法时，新原语从同一父层进入，各自按所选 Schema 解析类型、参数和设备。内核分解在已处理的策略之下执行，防止重复转换或重复记录梯度。
-
-### 5.3 将 Autograd 和 Autocast 移出 Python 绑定
-
-[绑定层](../src/bindings/dispatch.zig) 和核心模块按下表分工。Python 上下文仍可以提供作用域，核心分发器只接受 Zig 值。
-
-| 模块 | 职责 |
-|---|---|
-| Python 绑定 | 解析参数、读取当前上下文、借用输入和保活 Python 对象，向核心传入视图及可选节点句柄。按分配请求建立结果对象，接收返回的梯度节点，处理装箱与异常 |
-| Autocast | 决定哪些输入符合策略。首版只对两个 float32 输入的 matmul 开启低精度转换。`prepare` 根据 `TypePlan` 推导转换后的布局，`materialize` 在候选选定后执行转换。Meta 和 `explain` 都无需分配转换缓冲区 |
-| Autograd | 管理父节点引用、写入禁令、所需残差与图记录。保存有效输入和原始输入类型之间的转换关系，反向传播将梯度返回原始输入类型。失败时释放临时资源 |
-| 内核 | 读取已验证视图和精度约束，执行数值计算。无须访问 Python 对象或求导图 |
-
-普通 `requires_grad` 用现有反向图记录一次。显式 `vjp` 负责自己的私有叶节点与图生命周期，避免隐式求导重复记录。在 `autocast("bf16")` 内，两个 float32 输入做 matmul 时，Meta 和 eager 都应得到 bfloat16，原始叶节点的梯度仍为 float32。退出嵌套作用域或发生异常时恢复原有精度策略。
-
-### 5.4 五类变换共用哪些规则
-
-| 变换 | 原语规则 | 核心约束 |
-|---|---|---|
-| JVP | 局部线性化向前应用 | 未参与求导的输入使用零切向量，可延迟物化 |
-| VJP | 保存线性化所需残差，反向应用局部转置 | 汇总所有下游贡献，反广播到输入形状，不写入用户 `.grad` |
-| trans | 对线性函数应用转置 | 区分活动输入和常量，拒绝非线性依赖和非零截距 |
-| batch | 轴映射、提升、广播和重排 | 归约不能误消除映射轴，向量点积须先提升维度 |
-| Jet | 正阶幂级数系数递推 | 一阶与 JVP 一致，双线性算子使用卷积，边界处统一阶乘缩放 |
-
-以 `C = A @ B` 为例，以下公式针对实数矩阵。向量先按 matmul 语义补齐矩阵轴，计算后恢复原秩。
-
-- JVP 为 `dC = dA @ B + A @ dB`。
-- VJP 接收 `G`，分别计算 `G @ Bᵀ` 和 `Aᵀ @ G`，随后沿广播轴求和并恢复对应输入形状。这里的转置只交换最后两个轴。
-- 固定 `B` 时，`A ↦ A @ B` 是线性映射，其转置返回 `G @ Bᵀ` 并撤销广播。若两个输入都活动，完整乘法是双线性运算，应先在给定点线性化。
-- Batch 将映射轴与矩阵内部批次轴分开处理。对于形状为 `[B,K]` 的两个按行映射的输入，每个样本是向量，目标输出为 `[B]`。
-- Jet 采用普通幂级数系数时，`C[k] = sum(A[i] @ B[k-i], i=0..k)`，其中第零项是原值。
-
-原生图用 Zig 规则计算数值结果。嵌套求导和 `@arvon.traceable` 函数走可组合规则，向父层分发基础原语。`add/mul/sum/matmul` 等规则支持组合。尚未覆盖的嵌套规则会明确报错，例如在嵌套求导中使用 `exp`。具体验收用例见 [test_transform_composition.py](../tests/test_transform_composition.py)。
+`autocast` 在 Python 上下文中保存目标精度。`bind` 通过类型推导生成输入转换计划，内核选择成功后才转换 CPU 输入。转换缓冲区随调用释放。设备张量需要转换时，当前实现会在分配输出前报错。
 
 ## 6. 后端实现与 Kernel Registry
 
@@ -455,10 +400,10 @@ fn Bucket(comptime op: Operator, comptime backend: Backend) type {
 |---|---|
 | `register_primitive("ns::name", CustomSchema(arity), infer)` | 版本 1 接受位置参数 Tensor 和关键字属性。`infer` 接收抽象值，返回一个强类型 `AbstractValue` 或含 shape 和 dtype 的字典 |
 | `register_kernel(op, backend, fn, name=..., priority=..., supports=...)` | 同组名称和优先级唯一。`supports` 接收抽象输入。执行后检查设备、结果规格和存储，结果可以是新分配张量的视图，禁止复用输入存储 |
-| `register_rule(op, transform, fn)` | `jvp(xs, ds)` 返回值和切向量，`transpose(g, *xs)` 返回各输入余切，`batch(xs, axes)` 返回结果和映射轴，`jet(xs, rows)` 处理归一化的 Taylor 系数。规则接收算子关键字属性 |
-| `unregister(op)` | 移除名称，已有句柄失效。正在执行的调用和已构建的拉回函数继续保有引用，再次注册同名原语会获得新的 ID |
+| `register_rule(op, "batch", fn)` | `fn(xs, axes, **params)` 接收输入、映射轴和算子属性，返回结果与输出映射轴 |
+| `unregister(op)` | 移除名称，已有句柄失效。正在执行的调用继续保有引用，再次注册同名原语会获得新的 ID |
 
-自定义原语使用函数式变换，组合函数加 `@arvon.traceable`。线性原语声明 `CustomSchema(arity, linear=True)` 后可用 `trans`。未声明的变换会报错。注册、冲突、卸载和回调中的注销见 [test_registry.py](../tests/test_registry.py)。
+未注册批处理规则的自定义原语在批量映射中会报错。注册、冲突、卸载和回调中的注销见 [test_registry.py](../tests/test_registry.py)。
 
 ### 6.5 缓存与可观测性
 
@@ -470,7 +415,7 @@ fn Bucket(comptime op: Operator, comptime backend: Backend) type {
 
 ## 7. 完整示例
 
-以下示例覆盖抽象求值、原生调用、JVP 和重叠写回。
+以下示例覆盖抽象求值、原生调用、批量映射和重叠写回。
 
 ```python
 import arvon as z
@@ -482,8 +427,8 @@ p = z.primitives["matmul"]
 assert p.abstract_eval(a, b) == {"shape": (2, 2), "dtype": "float32"}
 assert (a @ b).tolist() == [[4., 6.], [10., 12.]]
 
-_, tangent = z.jvp(lambda x: x @ b, (a,), (a,))
-assert tangent.tolist() == (a @ b).tolist()
+mapped = z.vmap(lambda row: row @ b)
+assert mapped(a).tolist() == (a @ b).tolist()
 
 # 输出覆盖了左输入，必须在完成计算后再写回。
 assert z.matmul(a, b, out=a) is a
@@ -494,7 +439,7 @@ assert a.tolist() == [[4., 6.], [10., 12.]]
 |---|---|---|
 | `p.abstract_eval(a, b)` | 解析 matmul 签名，验证 K，生成输出规格后返回 | 无需数值内核 |
 | `a @ b` | 数字槽绑定静态 ID，直接进入 CPU 计划 | 该示例只有两列，具体算法由 CPU 内核选择 |
-| `jvp(lambda x: x @ b, ...)` | 将 `b` 视为常量，应用左输入的线性化规则 | 无需显式构造完整 Jacobian |
+| `mapped(a)` | 逐行解释矩阵乘法，右输入由各行共享 | 保持输出行顺序 |
 | `matmul(a, b, out=a)` | 发现别名，分配独立输出，完成后写回 | 返回原对象，保留输入直到计算结束 |
 
 对于连续的 `[1024,1024]` float32 输入，前端调用相同。注册表选择 `cpu.matmul`，它内部尝试 GEMM，后续由 [schedule.zig](../src/kernels/cpu/schedule.zig)、[cache.zig](../src/kernels/cpu/cache.zig) 和 [tune.zig](../src/kernels/cpu/tune.zig) 决定分区与分块。原语层不应再保存一份矩阵尺寸阈值。
@@ -522,17 +467,14 @@ src/
     kernel_registry.zig 后端 Kernel Registry、覆盖检查与候选匹配
     promotion.zig       Schema 驱动的 TypePlan 与转换规则
     abstract.zig        AbstractValue、弱标量与逻辑类型比较
-    dispatcher.zig      bind、redispatch、Call(op) 与输出规划
-    context.zig         原生策略集合与分发游标
+    dispatcher.zig      bind、Call(op) 与输出规划
     placement.zig       设备一致性检查与后端解析
     autocast.zig        精度策略与输入转换请求
-    autograd.zig        图拓扑、残差生命周期和梯度累积
     custom.zig          运行时扩展句柄与动态注册表
   ops/                  原语定义、抽象求值、矩阵和归约计划
   runtime/              CUDA 与 Metal 运行时接口
-  transforms/           局部线性化、转置、批量和 Jet 规则
   kernels/{cpu,cuda,metal}/  各后端候选列表、实现及回退规则
-  bindings/             构造、索引、写入、属性、设备、求导、分发与槽位生成
+  bindings/             构造、索引、写入、属性、设备、分发与槽位生成
   root.zig              公共接口导出与测试入口
   python.zig            通用 CPython API 封装
 python/arvon/             公开函数、高阶函数入口及上下文适配
@@ -555,22 +497,21 @@ python/arvon/             公开函数、高阶函数入口及上下文适配
 | P0 | 独立 Kernel Registry | 3.2、6.1 | 从前端原语目录生成逐后端覆盖表。重名、签名错误和 CPU 覆盖不完整触发编译错误。新增同后端内核无需修改公共分发器 |
 | P0 | 统一 Schema 驱动的类型提升 | 3.1、3.3、4.1 | 无需真实 Tensor 即可推导。弱标量、零维强类型、复数绝对值、整数归约和半精度 matmul 的 Meta 与实际结果约定一致 |
 | P0 | 自动生成 CPython 运算符 Slot | 3.4 | 现有全部数字槽由声明生成，模块、方法、运算符、反向和原地调用有一致的数值与异常行为，验证外部类型的反向接管 |
-| P1 | DispatchKeySet 与优先级 | 5.1 | 使用显式优先级，普通 CPU 调用不遍历变换栈。重复 batch 保留两个 level，并能区分求导与映射的嵌套次序 |
-| P1 | Redispatch 机制 | 5.2、5.4 | 用基础原语验证嵌套、JVP/VJP 对偶性、Jet 一阶一致性。避免当前层重入，兄弟分支相互独立，异常后恢复上下文 |
-| P1 | Autograd 和 Autocast 移出 Python Binding | 5.3 | 纯 Zig 测试可验证转换、图记录与失败清理。Python 端验证混合精度梯度、私有求导图隔离及写入禁令 |
+| P1 | 批量映射 | 5.1 | 验证嵌套层级、映射轴、异常恢复与逐样本结果 |
+| P1 | 混合精度 | 5.2 | 验证类型转换、输出写回与失败清理 |
 | P2 | Backend Fallback | 6.3 | 模拟所有候选拒绝、仅末位回退可用与内核执行失败。仅在执行前允许回退，显式 CUDA 请求无隐式 CPU 回退 |
 | P2 | 自定义算子注册接口 | 6.4 | 注册样例算子并运行 Meta、CPU 和已声明的变换。覆盖冲突、卸载、在途引用与缓存失效，内置算子不查询动态表 |
 | P2 | Device 自动识别 | 3.1、6.2 | 先以 CpuStorage 验证零拷贝、负步长和外部资源只释放一次。加入常驻设备后验证同设备连续计算无主机往返、设备冲突、同步调用期间的资源保活、标量与 `out=` 归属以及显式传输 |
 
 ### 新增算子与接入后端
 
-1. **新增前端原语**　以未来的 `sin` 为例，注册 ID、签名、浮点提升、逐元素形状推导和批量规则，提供各后端共用的验收用例。线性化可保存或重算 `cos(x)`，转置复用同一局部斜率。Jet 需要独立递推或经过验证的分解。
+1. **新增前端原语**　以未来的 `sin` 为例，注册 ID、签名、浮点提升、逐元素形状推导和批量规则，提供各后端共用的验收用例。
 2. **补齐现有后端**　原语目录增加 `sin` 后，逐个后端注册实现或验证等价分解，运行共用测试。新增 CPU 内核只完成 CPU 一列。CUDA 和 Metal 暂未实现时无需修改它们的注册表。
 3. **接入新后端**　从现有 Primitive Registry 取得完整清单，给覆盖表增加一列。逐项实现、验证并报告支持范围。新增后端无需复制前端 Schema、变换规则或 Python 入口。
 
 ### 回归与性能验证
 
 - 使用 [test_dispatch.py](../tests/test_dispatch.py) 验证标量提升、广播、负步长、零长度、别名和原生 API 一致性。用 [test_modes.py](../tests/test_modes.py) 验证 Meta、混合精度和异常恢复。补充显式设备失败与异常时输出保持不变的测试。
-- 使用 [test_transforms.py](../tests/test_transforms.py) 验证 `〈Jv,w〉 = 〈v,Jᵀw〉`、线性转置、Jet 阶乘缩放、批量结果与逐样本参考。使用 [test_autograd.py](../tests/test_autograd.py) 验证共享子图、视图和重复反传。
+- 使用 [test_transforms.py](../tests/test_transforms.py) 和 [test_transform_composition.py](../tests/test_transform_composition.py) 验证映射轴、逐样本结果和嵌套作用域。
 - 对照 [bench_dispatch.py](../benchmarks/bench_dispatch.py) 分别测量标量与小张量的调用开销。用 [bench_matmul.py](../benchmarks/bench_matmul.py) 记录独立进程的单线程和多线程结果，区分首次调优与稳定运行。跟踪 ReleaseFast 扩展大小与编译时间，防止过度特化。
 - 第一阶段的完成标志是移植一个新算子时只修改原语定义、实现、规则及测试，普通 eager 路径仍可静态直达现有内核。

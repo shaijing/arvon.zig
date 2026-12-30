@@ -61,12 +61,7 @@ pub fn Api(comptime T: type) type {
                 const n = Buffer.rangeLength(@intCast(original.nbytes()), dtype, count, offset) orelse return null;
                 var view = core.Layout.vector(dtype, @intCast(n));
                 view.offset = original.offset + offset;
-                if (T.header(source).node != null and dtype == original.dtype) {
-                    var logical = view;
-                    logical.offset = offset;
-                    return T.trackedSlice(source, view, logical);
-                }
-                return T.shareRaw(source, view);
+                return T.share(source, view);
             }
             var spill: core.Layout.Spill = undefined;
             const borrowed = Storage.borrow(source, raw, count, offset, &spill) orelse return null;
@@ -107,7 +102,7 @@ pub fn Api(comptime T: type) type {
                 if (dtype == T.header(obj).layout.dtype) return T.copyTensor(obj, null);
                 return pyz.fail(py.PyExc_TypeError, "device dtype conversion is unavailable; use cpu().astype(dtype)");
             }
-            return T.recordCopy(obj, convert(obj.*.ob_type, T.header(obj).view(), dtype));
+            return convert(obj.*.ob_type, T.header(obj).view(), dtype);
         }
 
         fn inferSequence(source: Object, n: Count) ?DType {
@@ -144,15 +139,13 @@ pub fn Api(comptime T: type) type {
         }
 
         pub fn construct(t: Type, args: Object, kwargs: Object) callconv(.c) Object {
-            const names = pyz.keywordNames(&.{ "iterable", "dtype", "requires_grad", "device" });
+            const names = pyz.keywordNames(&.{ "iterable", "dtype", "device" });
             var source: Object = null;
             var arg: Object = &py._Py_NoneStruct;
-            var track: c_int = 0;
             var device: Object = &py._Py_NoneStruct;
-            if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "|OO$pO:Tensor", &names, &source, &arg, &track, &device) == 0) return null;
+            if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "|OO$O:Tensor", &names, &source, &arg, &device) == 0) return null;
             const dtype: ?DType = if (arg == &py._Py_NoneStruct) null else scalar.dtype(arg) orelse return null;
             const target = if (device == &py._Py_NoneStruct) T.location(source) else T.Devices.parse(device) orelse return null;
-            if (target != .cpu and track != 0) return pyz.fail(py.PyExc_RuntimeError, "resident device autograd is unavailable");
             var obj = if (source == null) T.allocateShape(t, &.{0}, dtype orelse .int64) else if (T.location(source) != .cpu) blk: {
                 const item = T.Devices.transfer(source, target, true);
                 if (item == null) return null;
@@ -165,12 +158,6 @@ pub fn Api(comptime T: type) type {
                 defer pyz.decref(host);
                 obj = T.Devices.transfer(host, target, false);
             }
-            if (obj == null or track == 0) return obj;
-            const h = T.header(obj);
-            h.node = core.GradNode.leaf(h.view()) catch |err| {
-                pyz.decref(obj);
-                return binding.failure(err);
-            };
             return obj;
         }
 

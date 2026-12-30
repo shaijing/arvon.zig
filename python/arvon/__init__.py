@@ -40,8 +40,7 @@ from .custom import (
     register_rule,
     unregister,
 )
-from .tracing import traceable
-from .transforms import Primitive, jet, jvp, linear_transpose, primitives, trans, vjp
+from .transforms import Primitive, primitives
 
 __all__ = [
     "AbstractValue",
@@ -66,9 +65,6 @@ __all__ = [
     "exp",
     "explain",
     "floor_divide",
-    "jet",
-    "jvp",
-    "linear_transpose",
     "log",
     "matmul",
     "max",
@@ -86,10 +82,7 @@ __all__ = [
     "sub",
     "sum",
     "sum_squares",
-    "traceable",
-    "trans",
     "unregister",
-    "vjp",
     "vmap",
 ]
 

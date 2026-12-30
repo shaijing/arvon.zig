@@ -45,10 +45,6 @@ pub fn Api(comptime T: type) type {
         }
 
         pub fn checkWritable(obj: Object) bool {
-            if (T.header(obj).node != null) {
-                py.PyErr_SetString(py.PyExc_RuntimeError, "detach() before modifying a tensor that requires gradients");
-                return false;
-            }
             if (T.header(obj).writable) return true;
             py.PyErr_SetString(py.PyExc_ValueError, "Tensor is read-only");
             return false;
@@ -133,8 +129,8 @@ pub fn Api(comptime T: type) type {
                 return -1;
             }
             var spill: Layout.Spill = undefined;
-            const dst = nd.selected(T.header(obj).layout, key, &spill, null) orelse return -1;
-            return if (assign(obj, dst.view, value, dst.view.shape.rank == 0)) 0 else -1;
+            const dst = nd.selected(T.header(obj).layout, key, &spill) orelse return -1;
+            return if (assign(obj, dst, value, dst.shape.rank == 0)) 0 else -1;
         }
 
         fn fillInPlace(obj: Object, value: Object) callconv(.c) Object {

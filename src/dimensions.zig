@@ -143,9 +143,7 @@ fn keyAt(key: Object, i: isize) Object {
     return if (key.*.ob_type == &py.PyTuple_Type) py.PyTuple_GetItem(key, i) else key;
 }
 
-// Normalize each index once. Autograd mirrors it on a dense logical layout,
-// whose axes must survive independently of the transformed physical view.
-pub fn selected(src: Layout, key: Object, spill: *Layout.Spill, logical_spill: ?*Layout.Spill) ?struct { view: Layout, logical: ?Layout } {
+pub fn selected(src: Layout, key: Object, spill: *Layout.Spill) ?Layout {
     const n = if (key.*.ob_type == &py.PyTuple_Type) py.PyTuple_Size(key) else 1;
     var consumed: usize = 0;
     var ellipsis = false;
@@ -164,7 +162,6 @@ pub fn selected(src: Layout, key: Object, spill: *Layout.Spill, logical_spill: ?
         return null;
     }
     var v = src;
-    var logical: ?Layout = if (logical_spill) |axes| Layout.dense(src.dtype, src.dims(), axes) else null;
     var dim: usize = 0;
     for (0..@intCast(n)) |i| {
         const k = keyAt(key, @intCast(i));
@@ -175,7 +172,6 @@ pub fn selected(src: Layout, key: Object, spill: *Layout.Spill, logical_spill: ?
                 py.PyErr_SetString(py.PyExc_IndexError, "too many dimensions");
                 return null;
             };
-            if (logical) |*l| l.* = l.unsqueeze(dim, logical_spill).?;
             dim += 1;
         } else if (k.*.ob_type == &py.PySlice_Type) {
             var start: isize = undefined;
@@ -184,7 +180,6 @@ pub fn selected(src: Layout, key: Object, spill: *Layout.Spill, logical_spill: ?
             if (py.PySlice_Unpack(k, &start, &stop, &step) != 0) return null;
             const size = py.PySlice_AdjustIndices(v.dims()[dim], &start, &stop, step);
             v = v.sliceAxis(dim, start, size, step, spill);
-            if (logical) |*l| l.* = l.sliceAxis(dim, start, size, step, logical_spill);
             dim += 1;
         } else {
             var pos = py.PyNumber_AsSsize_t(k, py.PyExc_IndexError);
@@ -195,8 +190,7 @@ pub fn selected(src: Layout, key: Object, spill: *Layout.Spill, logical_spill: ?
                 return null;
             }
             v = v.select(dim, pos, spill);
-            if (logical) |*l| l.* = l.select(dim, pos, logical_spill);
         }
     }
-    return .{ .view = v, .logical = logical };
+    return v;
 }

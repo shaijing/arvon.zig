@@ -38,8 +38,6 @@ class DeviceTests(unittest.TestCase):
         if sys.platform != "darwin":
             with self.assertRaises(RuntimeError):
                 x.to("metal")
-        with self.assertRaises(RuntimeError):
-            z.Tensor([1.0], requires_grad=True).to("cuda")
 
 
 class DeviceChecks:
@@ -125,8 +123,6 @@ class DeviceChecks:
             memoryview(x)
         with self.assertRaises(BufferError):
             z.Tensor.from_buffer(x)
-        with self.assertRaises(RuntimeError):
-            x.requires_grad_()
         with self.assertRaises((ValueError, TypeError)):
             x @ x.cpu()
         with self.assertRaises((ValueError, TypeError)):

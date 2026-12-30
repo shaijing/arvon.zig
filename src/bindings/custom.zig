@@ -64,7 +64,7 @@ pub fn command(_: Obj, args: Obj) callconv(.c) Obj {
             return result;
         },
         .kernel => table.registerKernel(key, id, std.meta.stringToEnum(D.Backend, arg) orelse return fail(error.UnsupportedBackend)) catch |err| return fail(err),
-        .rule => table.registerRule(key, id, std.meta.stringToEnum(D.context.Transform, arg) orelse return fail(error.UnsupportedRule)) catch |err| return fail(err),
+        .rule => table.registerRule(key, id, std.meta.stringToEnum(D.custom.Transform, arg) orelse return fail(error.UnsupportedRule)) catch |err| return fail(err),
         .unregister => table.unregister(key, id) catch |err| return fail(err),
         .acquire => {
             const backend: ?D.Backend = if (arg.len == 0) null else std.meta.stringToEnum(D.Backend, arg) orelse return fail(error.UnsupportedBackend);

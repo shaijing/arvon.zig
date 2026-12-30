@@ -1,4 +1,4 @@
-//! Basic indexing and axis operations on physical and logical layouts.
+//! Basic indexing and axis operations on tensor layouts.
 const py = @import("py");
 const pyz = @import("../python.zig");
 const core = @import("arvon");
@@ -49,7 +49,7 @@ pub fn Api(comptime T: type) type {
             var spill: Layout.Spill = undefined;
             if (src.reshaped(dims, &spill)) |v| return T.share(obj, v);
             if (!allow_copy) return pyz.fail(py.PyExc_ValueError, "incompatible strides for view; use reshape()");
-            return T.recordCopy(obj, T.Devices.copyTo(obj, T.location(obj), dims));
+            return T.Devices.copyTo(obj, T.location(obj), dims);
         }
 
         fn reshape(obj: Object, args: Object) callconv(.c) Object {
@@ -85,11 +85,7 @@ pub fn Api(comptime T: type) type {
             const v = T.header(obj).layout;
             var spill: Layout.Spill = undefined;
             const result = v.broadcastTo(dims, &spill) orelse return pyz.fail(py.PyExc_ValueError, "invalid expansion shape");
-            const expanded = if (T.header(obj).node == null) T.shareRaw(obj, result) else blk: {
-                var axes: Layout.Spill = undefined;
-                const logical = logicalView(v, &axes);
-                break :blk T.trackedSlice(obj, result, logical.broadcastTo(dims, &axes).?);
-            };
+            const expanded = T.share(obj, result);
             // An expanded axis stays read-only even when another axis is empty.
             if (expanded != null and (readonly or result.hasBroadcastAxis())) T.header(expanded).makeReadOnly();
             return expanded;
@@ -105,20 +101,14 @@ pub fn Api(comptime T: type) type {
             const j = nd.axis(b, src.shape.rank) orelse return null;
             var spill: Layout.Spill = undefined;
             const result = src.transpose(i, j, &spill);
-            if (T.header(obj).node == null) return T.shareRaw(obj, result);
-            var axes: Layout.Spill = undefined;
-            const logical = logicalView(src.*, &axes);
-            return T.trackedSlice(obj, result, logical.transpose(i, j, &axes));
+            return T.share(obj, result);
         }
 
         pub fn reversedAxes(obj: Object) Object {
             const src = &T.header(obj).layout;
             var spill: Layout.Spill = undefined;
             const result = src.reverseAxes(&spill);
-            if (T.header(obj).node == null) return T.shareRaw(obj, result);
-            var axes: Layout.Spill = undefined;
-            const logical = logicalView(src.*, &axes);
-            return T.trackedSlice(obj, result, logical.reverseAxes(&axes));
+            return T.share(obj, result);
         }
 
         fn permute(obj: Object, args: Object) callconv(.c) Object {
@@ -131,10 +121,7 @@ pub fn Api(comptime T: type) type {
             const indices = normalized[0..order.len];
             var spill: Layout.Spill = undefined;
             const result = src.permute(indices, &spill) orelse return pyz.fail(py.PyExc_ValueError, "duplicate dimension");
-            if (T.header(obj).node == null) return T.shareRaw(obj, result);
-            var mapping: Layout.Spill = undefined;
-            const logical = logicalView(src.*, &mapping);
-            return T.trackedSlice(obj, result, logical.permute(indices, &mapping).?);
+            return T.share(obj, result);
         }
 
         fn flatten(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
@@ -196,11 +183,6 @@ pub fn Api(comptime T: type) type {
             if (index < 0 or index >= length(obj)) return pyz.fail(py.PyExc_IndexError, "Tensor index out of range");
             const view = T.header(obj).layout;
             var spill: Layout.Spill = undefined;
-            if (T.header(obj).node != null) {
-                var axes: Layout.Spill = undefined;
-                const logical = logicalView(view, &axes);
-                return T.trackedSlice(obj, view.select(0, index, &spill), logical.select(0, index, &axes));
-            }
             if (view.shape.rank > 1) return T.share(obj, view.select(0, index, &spill));
             return readAt(obj, view, @intCast(index));
         }
@@ -222,19 +204,9 @@ pub fn Api(comptime T: type) type {
         pub fn subscript(obj: Object, key: Object) callconv(.c) Object {
             const h = T.header(obj);
             var spill: Layout.Spill = undefined;
-            var axes: Layout.Spill = undefined;
-            const index = nd.selected(h.layout, key, &spill, if (h.node != null) &axes else null) orelse return null;
-            const view = index.view;
-            if (index.logical) |logical| {
-                if (h.node != null) return T.trackedSlice(obj, view, logical);
-            }
+            const view = nd.selected(h.layout, key, &spill) orelse return null;
             if (view.shape.rank > 0 or key == &py._Py_EllipsisObject) return T.share(obj, view);
             return readAt(obj, view, 0);
-        }
-
-        // Preserve the exact axis transformation even when several axes have stride zero.
-        fn logicalView(src: Layout, spill: *Layout.Spill) Layout {
-            return Layout.dense(src.dtype, src.dims(), spill);
         }
 
         pub const methods = [_]py.PyMethodDef{

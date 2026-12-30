@@ -205,22 +205,13 @@ class CustomTests(unittest.TestCase):
         z.register_kernel(nested, "cpu", lambda x: x * 2, name="double", priority=1)
         self.assertEqual(op(x).tolist(), [4.0])
 
-    def test_custom_transforms(self):
-        op = self.register(linear=True)
+    def test_custom_batch_rule(self):
+        op = self.register()
         z.register_kernel(op, "cpu", lambda x: x * 2)
         x = T([2.0, 3.0])
         with self.assertRaises(NotImplementedError):
-            z.jvp(op, (x,), (x,))
-        z.register_rule(op, "jvp", lambda xs, ds: (op(*xs), ds[0] * 2))
+            z.batch(op)(x)
+        with self.assertRaises(ValueError):
+            z.register_rule(op, "jvp", lambda x: x)
         z.register_rule(op, "batch", lambda xs, axes: (op(*xs), axes[0]))
-        z.register_rule(op, "transpose", lambda g, x: (g * 2,))
-        z.register_rule(
-            op, "jet", lambda xs, rows: (op(*xs), tuple(2 * y for y in rows[0]))
-        )
-        self.assertEqual(z.jvp(op, (x,), (x,))[1].tolist(), [4.0, 6.0])
         self.assertEqual(z.batch(op)(x).tolist(), [4.0, 6.0])
-        self.assertEqual(z.trans(op, x)(x)[0].tolist(), [4.0, 6.0])
-        self.assertEqual(z.jet(op, (x,), ((x, x),))[1][1].tolist(), [4.0, 6.0])
-        _, pull = z.vjp(op, x)
-        z.unregister(op)
-        self.assertEqual(pull(x)[0].tolist(), [4.0, 6.0])

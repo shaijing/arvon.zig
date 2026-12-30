@@ -17,7 +17,6 @@ pub const Constructor = @import("bindings/constructor.zig").Api(@This());
 pub const Devices = @import("bindings/device.zig").Api(@This());
 pub const Indexing = @import("bindings/indexing.zig").Api(@This());
 pub const Mutation = @import("bindings/mutation.zig").Api(@This());
-const Autograd = @import("bindings/autograd.zig").Api(@This());
 const Properties = @import("bindings/properties.zig").Api(@This());
 
 pub const convert = Constructor.convert;
@@ -34,7 +33,6 @@ const Header = extern struct {
     owner: Object,
     // A view created read-only cannot gain write access through a flag change.
     may_write: bool,
-    node: ?*core.GradNode,
 
     /// Only borrow a CPU address after dispatch has established placement.
     pub fn view(self: *const Header) Host {
@@ -78,7 +76,6 @@ fn create(t: Type, storage: *Storage, layout: Layout, source: Object) Object {
     const h = header(obj);
     h.layout = layout.clone(spill);
     h.storage = storage;
-    h.node = null;
     if (source != null) {
         const src = header(source);
         h.owner = retain(if (src.owner != null) src.owner else source);
@@ -146,7 +143,6 @@ fn dealloc(obj: Object) callconv(.c) void {
     const t = obj.*.ob_type;
     py.PyObject_GC_UnTrack(obj);
     const h = header(obj);
-    if (h.node) |node| node.release();
     if (h.layout.spill()) |axes| core.memory.allocator.destroy(axes);
     if (h.owner != null) pyz.decref(h.owner) else h.storage.destroy();
     py.PyObject_GC_Del(obj);
@@ -166,38 +162,7 @@ pub fn retain(obj: Object) Object {
     return obj;
 }
 
-pub fn recordCopy(obj: Object, result: Object) Object {
-    if (result == null) return null;
-    const parent = header(obj).node orelse return result;
-    const h = header(result);
-    if (!h.layout.dtype.isFloat()) return result;
-    h.node = core.GradNode.record(.copy, header(obj).view(), null, h.view(), .{ parent, null }, @splat(false), false) catch |err| {
-        pyz.decref(result);
-        return binding.failure(err);
-    };
-    return result;
-}
-
-pub fn trackedSlice(obj: Object, view: Layout, logical: Layout) Object {
-    const parent = header(obj).node.?.retain();
-    defer parent.release();
-    const result = shareRaw(obj, view);
-    if (result == null) return null;
-    header(result).node = core.GradNode.reindex(parent, header(result).view(), &logical) catch |err| {
-        pyz.decref(result);
-        return binding.failure(err);
-    };
-    return result;
-}
-
-// Only for views that preserve logical element order.
 pub fn share(obj: Object, view: Layout) Object {
-    const result = shareRaw(obj, view);
-    if (header(obj).layout.dtype != view.dtype) return result;
-    return recordCopy(obj, result);
-}
-
-pub fn shareRaw(obj: Object, view: Layout) Object {
     return create(obj.*.ob_type, header(obj).storage, view, obj);
 }
 
@@ -220,21 +185,13 @@ pub fn isTensor(obj: Object) bool {
     return py.PyType_GetSlot(obj.*.ob_type, py.Py_tp_new) == @as(*const anyopaque, @ptrCast(&Constructor.construct));
 }
 
-/// CPU data access only. A resident object must use buffer() for access.
-pub fn cpuView(obj: Object) ?Host {
-    if (obj == null or !isTensor(obj) or header(obj).storage.backing != .cpu) return null;
-    return header(obj).view();
-}
-
 const numeric_methods = Ops.methods(false);
 var methods = numeric_methods[0..numeric_methods.len].* ++
-    Devices.methods ++ Autograd.methods ++ Indexing.methods ++
+    Devices.methods ++ Indexing.methods ++
     Properties.methods ++ Mutation.methods ++ Constructor.methods ++
     [_]py.PyMethodDef{.{}};
 var properties = [_]py.PyGetSetDef{
     .{ .name = "device", .get = Devices.get },
-    .{ .name = "grad", .get = Autograd.getGrad },
-    .{ .name = "requires_grad", .get = Autograd.getRequiresGrad },
     .{ .name = "writable", .get = Mutation.getWritable, .set = Mutation.setWritable },
     .{ .name = "writeable", .get = Mutation.getWritable, .set = Mutation.setWritable },
 } ++ Properties.fields ++ [_]py.PyGetSetDef{.{}};

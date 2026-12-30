@@ -14,7 +14,6 @@ const Obj = pyz.Object;
 pub fn failure(err: anyerror) Obj {
     return switch (err) {
         error.UnsupportedDeviceCast => pyz.fail(py.PyExc_TypeError, "resident autocast requires a device conversion kernel"),
-        error.TrackedMutation => pyz.fail(py.PyExc_RuntimeError, "in-place and out= are disabled while tracking gradients"),
         error.DeviceMismatch => pyz.fail(py.PyExc_ValueError, "tensor devices and backend must match; use .to(device) to move tensors explicitly"),
         error.MetalUnavailable => pyz.fail(py.PyExc_RuntimeError, "Metal or requested GPU unavailable"),
         error.MetalFailure => pyz.fail(py.PyExc_RuntimeError, "Metal execution failed"),
@@ -32,9 +31,6 @@ pub fn failure(err: anyerror) Obj {
         error.CudaUnavailable => pyz.fail(py.PyExc_RuntimeError, "CUDA runtime, cuBLAS or GPU unavailable"),
         error.CudaFailure => pyz.fail(py.PyExc_RuntimeError, "CUDA execution failed"),
         error.UnsupportedBackend => pyz.fail(py.PyExc_ValueError, "backend does not support this operation"),
-        error.UnsupportedGradient => pyz.fail(py.PyExc_TypeError, "gradient unsupported for this operation or dtype"),
-        error.Nonlinear => pyz.fail(py.PyExc_ValueError, "trans requires a linear function"),
-        error.InvalidGradient => pyz.fail(py.PyExc_ValueError, "gradient must match the output shape; non-scalar outputs require a seed"),
         else => pyz.fail(py.PyExc_RuntimeError, "operator execution failed"),
     };
 }
@@ -237,10 +233,7 @@ pub fn Api(comptime T: type) type {
             if (lhs) options.lhs = T.header(p.left).storage.backing.location();
             if (rhs) options.rhs = T.header(p.right).storage.backing.location();
             if (out != null) options.dst = T.header(out).storage.backing.location();
-            var call = D.bind(op, av.?, bv, options, .{
-                .parents = .{ if (lhs) T.header(p.left).node else null, if (rhs) T.header(p.right).node else null },
-                .destination = if (out != null) T.header(out).node else null,
-            }) catch |err| return failure(err);
+            var call = D.bind(op, av.?, bv, options) catch |err| return failure(err);
             defer call.deinit();
             var a: ?View = null;
             var b: ?View = null;
@@ -259,7 +252,7 @@ pub fn Api(comptime T: type) type {
             const left = if (resident and lhs) &T.header(p.left).layout else a.?.layout;
             const right = if (resident and rhs) &T.header(p.right).layout else if (b) |v| v.layout else null;
             call.prepare(left, right) catch |err| return failure(err);
-            if (kind == .reduction and !resident and !p.explain and (p.dim == null or p.dim == &py._Py_NoneStruct) and !options.keep and out == null and !call.recording.tracking()) {
+            if (kind == .reduction and !resident and !p.explain and (p.dim == null or p.dim == &py._Py_NoneStruct) and !options.keep and out == null) {
                 const value = call.scalar(a.?) catch |err| return failure(err);
                 return switch (value) {
                     inline else => |x| scalar.box(x),
@@ -334,10 +327,6 @@ pub fn Api(comptime T: type) type {
                 dev.copy(device_out.?, &T.header(out).layout, T.buffer(result).?, &h.layout) catch |err| return failure(err);
                 return T.retain(out);
             }
-            if (call.recording.tracking()) h.node = call.record(a.?, b, h.view()) catch |err| {
-                pyz.decref(result);
-                return failure(err);
-            };
             return result;
         }
 

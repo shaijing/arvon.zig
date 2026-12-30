@@ -6,7 +6,7 @@ const binding = @import("bindings/dispatch.zig");
 const cuda = @import("bindings/cuda.zig");
 const custom = @import("bindings/custom.zig");
 const memory = @import("bindings/memory.zig");
-const transforms = @import("bindings/transforms.zig");
+const primitives = @import("bindings/primitives.zig");
 const core = @import("arvon");
 const ops = tensor.Ops.methods(true);
 const methods = ops[0..ops.len].* ++ [_]py.PyMethodDef{
@@ -16,8 +16,7 @@ const methods = ops[0..ops.len].* ++ [_]py.PyMethodDef{
     .{ .ml_name = "_check_custom_result", .ml_meth = custom.checkResult, .ml_flags = py.METH_VARARGS },
     .{ .ml_name = "_custom", .ml_meth = custom.command, .ml_flags = py.METH_VARARGS },
     pyz.keywords("explain", tensor.Ops.explain, 0, "Inspect operator and kernel selection without executing."),
-    pyz.noArgs("_primitives", transforms.primitives, "Return the native primitive descriptors."),
-    .{ .ml_name = "_transform", .ml_meth = transforms.transform, .ml_flags = py.METH_VARARGS },
+    pyz.noArgs("_primitives", primitives.primitives, "Return the native primitive descriptors."),
     .{ .ml_name = "cuda_libraries", .ml_meth = cuda.libraries, .ml_flags = py.METH_VARARGS, .ml_doc = "Probe named CUDA libraries, or all registered components if no names are given." },
     pyz.keywords("configure_cuda_libraries", cuda.configure, 0, "Override automatic CUDA wheel discovery before the first user-space probe."),
     pyz.noArgs("cuda_available", binding.cudaAvailable, "Check availability of the optional CUDA matmul backend."),

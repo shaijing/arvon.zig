@@ -136,7 +136,7 @@ assert not z.broadcast_to(y, (2, 3)).writable
   `broadcast_arrays(*arrays)` 也接受数值和列表，返回同形状的只读视图元组。需要独立写入时调用 `.copy()`。
 
 `sum`、`sum_squares`、`mean`、`min` 和 `max` 在 CUDA 上无参数调用时返回同设备的零维张量。
-结果可直接参与后续 GPU 运算，调用 `.item()` 可取回 Python 标量。CPU 在未跟踪梯度时仍返回 Python 标量。
+结果可直接参与后续 GPU 运算，调用 `.item()` 可取回 Python 标量。CPU 全量归约默认返回 Python 标量。
 指定 `dim` 或 `keepdim=True` 时返回张量。`dim` 可以是负数或多个轴的元组。
 `min` 和 `max` 只返回值。整数求和使用 64 位输出，整数均值返回 float64。
 
@@ -202,7 +202,7 @@ ARVON_NUM_THREADS=8 .venv/bin/python benchmarks/bench_dispatch.py
 CPU 和 CUDA 都注册了 18 个原语。CUDA 的逐元素运算、归约和矩阵乘法支持
 float16、bfloat16、float32 和 float64，包括混合浮点输入。整数和复数计算请使用 CPU。
 CUDA 的 `fill_` 和同类型 `copy_` 也支持非浮点张量。Metal 使用默认设备上的
-MPS 执行 float32 矩阵乘法。设备张量支持视图和写入，求导和自动精度转换限于 CPU 张量。
+MPS 执行 float32 矩阵乘法。设备张量支持视图和写入，自动精度转换限于 CPU 张量。
 
 ```python
 import arvon as z
@@ -232,31 +232,7 @@ assert op.abstract_eval(a, b) == {"shape": (4, 2, 5), "dtype": "float32"}
 assert op.coverage["cpu"] == "full"
 ```
 
-## 自动求导与混合精度
-
-```python
-import arvon
-
-x = arvon.Tensor([2, 3], "float32", requires_grad=True)
-loss = (x * x + x).sum()
-loss.backward()
-assert x.grad.tolist() == [5, 7]
-x.zero_grad()
-with arvon.autocast("bfloat16"):
-    dot = x @ x
-assert dot.dtype == "bfloat16"
-dot.backward()
-assert x.grad.tolist() == [4, 6]
-```
-
-实浮点张量可通过构造参数或 `requires_grad_()` 开启一阶反向求导。跟踪时，
-全量归约和单元素索引返回零维张量，可用 `item()` 提取 Python 数值。
-非标量输出调用 `backward(seed)` 时传入同形状张量。多次反向会累积梯度，
-`grad` 返回当前梯度的副本。极值并列时均分梯度。整除和复数运算不支持求导。
-
-跟踪梯度的算子禁止原地修改和 `out=`。`detach()` 共享存储并断开计算图，
-需要独立存储时可再调用 `copy()`。计算图在主机上保存反向所需的值和索引，
-大张量求导会增加内存开销。
+## 混合精度
 
 `arvon.autocast()` 仅影响两个输入都是 float32 的矩阵乘法，默认转换为
 bfloat16，也可以指定 `"float16"`。两者都用 float32 累加。上下文可嵌套，
@@ -265,7 +241,7 @@ bfloat16，也可以指定 `"float16"`。两者都用 float32 累加。上下文
 ## Primitive 与函数变换
 
 `arvon.primitives` 是从 Zig 静态注册表生成的只读映射。每条记录包含公开名称、
-算子类别 `kind` 和微分规则 `rule`。函数式算子可通过 `bind` 执行，通过
+算子类别 `kind`、类型提升策略 `promotion` 和后端覆盖情况 `coverage`。函数式算子可通过 `bind` 执行，通过
 `abstract_eval` 推断形状和类型。原地写入算子仅提供描述信息。
 普通的模块函数、Tensor 方法和运算符仍调用原生扩展。
 
@@ -278,55 +254,15 @@ mul = z.primitives["mul"]
 assert mul.bind(x, v).tolist() == [2, 6]
 assert mul.abstract_eval(x, v) == {"shape": (2,), "dtype": "float64"}
 
-def f(t):
-    return (t * t).sum()
-
-value, tangent = z.jvp(f, (x,), (v,))
-assert (value.item(), tangent.item()) == (13, 16)
-value, pullback = z.vjp(f, x)
-assert pullback(z.Tensor(1.0))[0].tolist() == [4, 6]
-assert pullback(z.Tensor(2.0))[0].tolist() == [8, 12]
-assert x.grad is None
-```
-
-| 接口 | 结果 |
-|---|---|
-| `jvp(f, primals, tangents)` | 函数值和沿给定方向的导数 `Jv` |
-| `vjp(f, *primals)` | 函数值和可重复调用的 `pullback(w)`，返回每个输入的 `Jᵀw` |
-| `trans(f, *examples)` 或 `linear_transpose` | 线性函数的转置，使用示例输入的形状和 dtype，返回可调用对象 |
-| `batch(f, in_axes=0, out_axes=0)` 或 `vmap` | 沿指定轴映射的函数 |
-| `jet(f, primals, series, factorial_scaled=True)` | 函数值和逐阶 Taylor 项 |
-
-```python
 w = z.Tensor([[1.0, 2.0], [3.0, 4.0]])
-transpose = z.trans(lambda t: w @ t, x)
-assert transpose(v)[0].tolist() == [7, 10]
-
-# 只映射第一个输入，第二个输入由所有样本共享。
 mapped = z.batch(lambda row, weight: row @ weight, in_axes=(0, None))
 assert mapped(w, v).tolist() == [5, 11]
-
-# t(s) = 2 + s，计算 t(s)³ 在 s=0 处的一至三阶导数。
-one, zero = z.Tensor(1.0), z.Tensor(0.0)
-value, terms = z.jet(lambda t: t*t*t, (z.Tensor(2.0),), ((one, zero, zero),))
-assert value.item() == 8
-assert [t.item() for t in terms] == [12, 12, 6]
 ```
 
-- JVP、VJP、转置和 Jet 接受实浮点 Tensor，函数可返回单个 Tensor 或一层
-  tuple/list。每个种子的形状须与对应输入或输出一致。使用独立的求导叶节点，
-  保留原有 `.grad`。返回的值与导数已脱离求导图。请使用纯函数，避免修改输入和 `out=`。
-- Jet 的每个输入都需提供等长的非空序列。默认按各阶导数输入和输出，最高 170 阶。
-  设 `factorial_scaled=False` 时输入输出均为除以阶乘的幂级数系数。
-  内部按 float64 递推，最终转换回相应 Tensor 的 dtype。整除不支持求导。
-  分段函数沿用原生求导约定，绝对值在零点取零斜率，极值并列时均分。
-- `trans` 在零输入上执行一次函数，检查零截距，并在应用转置时检查依赖输入的运算。
-  只适用于线性函数。求非线性函数在指定点的雅可比转置乘积请用 `vjp`。
-- `batch` 的 Python 解释器将映射轴移到首位，在执行原生算子时调整广播、归约轴和
-  向量乘法。函数只调用一次。输入轴可以是整数或逐参数序列，`None` 表示共享。
-  支持负轴以及逐输出指定轴。可对 `batch(f)` 使用 JVP、VJP 和 Jet。
-  CPU 支持嵌套 `batch` 和基于加法、乘法、归约、矩阵乘法等基础原语的嵌套求导。
-  嵌套规则未覆盖的算子会报错。追踪期间不能按 Tensor 值执行 Python 分支。
+`batch(f, in_axes=0, out_axes=0)` 和 `vmap` 沿指定轴批量执行函数。
+映射轴移到首位后，解释器调整广播、归约和矩阵乘法的轴，函数只调用一次。
+输入轴可以是整数或逐参数序列，`None` 表示共享输入。支持负轴、嵌套映射和逐输出指定轴。
+追踪期间不能按 Tensor 值执行 Python 分支。
 
 ### 注册自定义原语
 
@@ -337,20 +273,17 @@ Tensor 和关键字属性，返回一个使用独立存储的 Tensor。内核按
 ```python
 import arvon as z
 
-twice = z.register_primitive("demo::twice", z.CustomSchema(1, linear=True), lambda x: x)
+twice = z.register_primitive("demo::twice", z.CustomSchema(1), lambda x: x)
 try:
     z.register_kernel(twice, "cpu", lambda x: x * 2)
-    z.register_rule(twice, "jvp", lambda xs, ds: (twice(*xs), ds[0] * 2))
-    z.register_rule(twice, "transpose", lambda g, x: (g * 2,))
+    z.register_rule(twice, "batch", lambda xs, axes: (twice(*xs), axes[0]))
     x = z.Tensor([2.0, 3.0])
-    assert z.jvp(twice, (x,), (x,))[1].tolist() == [4, 6]
-    assert z.vjp(twice, x)[1](x)[0].tolist() == [4, 6]
+    assert z.vmap(twice)(x).tolist() == [4, 6]
 finally:
     z.unregister(twice)
 ```
 
-可以直接变换已注册的原语。组合函数包含自定义原语时，在函数上添加 `@z.traceable`。
-`batch` 和 `jet` 需要分别注册对应规则。更多细节见[算子设计](docs/op.md)。
+在 `batch` 或 `vmap` 中调用自定义原语需要注册批处理规则。更多细节见[算子设计](docs/op.md)。
 
 ## 修改张量与写权限
 
@@ -638,7 +571,7 @@ arvon.empty_cache()
 ```
 
 `memory_stats()` 返回进程内自有 CPU Tensor 数据的快照。根存储只计一次。
-统计范围不包括外部数据、对象元数据、自动求导节点、GEMM 工作区和显存。
+统计范围不包括外部数据、对象元数据、GEMM 工作区和显存。
 
 | 字段 | 含义 |
 |---|---|
@@ -886,10 +819,10 @@ uv run --isolated --no-project --python 3.14 --with "$wheel" \
 - `src/dispatch/abstract.zig` 定义原语推导使用的逻辑类型。
 - `src/dimensions.zig` 解析嵌套序列、维度参数和多维索引。
 - `src/tensor.zig` 管理张量对象、布局、根引用、视图权限和槽位组装。
-- `src/bindings/` 分别处理构造、索引、写入、属性、设备操作和求导等 Python 接口。
+- `src/bindings/` 分别处理构造、索引、写入、属性和设备操作等 Python 接口。
 - `src/bindings/dispatch.zig` 生成 Python 方法表和数值槽，处理参数、结果分配和写回。
-- `src/dispatch/` 管理前后端注册表、类型提升、设备选择、执行计划和求导图。
-- `src/transforms/` 定义线性化、转置、批量和 Taylor 规则。
+- `src/dispatch/` 管理前后端注册表、类型提升、设备选择和执行计划。
+- `python/arvon/batching.py` 实现批量映射和轴变换。
 - `src/ops/` 声明内置原语并完成抽象求值。
 - `src/core/iterator.zig` 合并可连续遍历的轴，为二元内核生成带步长的区间。
 - `src/kernels/cpu/` 实现 CPU 数值内核、SIMD 和并行分段。

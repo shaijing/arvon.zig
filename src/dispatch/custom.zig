@@ -3,7 +3,7 @@
 const std = @import("std");
 const frontend = @import("registry.zig");
 const Backend = @import("primitive.zig").Backend;
-const Transform = @import("context.zig").Transform;
+pub const Transform = enum { batch };
 const Allocator = std.mem.Allocator;
 pub const api_version = 1;
 pub const Schema = struct {
@@ -113,8 +113,8 @@ test "removing an extension invalidates old handles but retains in-flight calls"
     defer reg.deinit();
     const id = try reg.registerPrimitive("test::square", .{ .arity = 1 }, .{ .count = &count });
     try reg.registerKernel("test::square", id, .cpu);
-    try reg.registerRule("test::square", id, .jvp);
-    var lease = try reg.acquire("test::square", id, 1, .cpu, .jvp);
+    try reg.registerRule("test::square", id, .batch);
+    var lease = try reg.acquire("test::square", id, 1, .cpu, .batch);
     try reg.unregister("test::square", id);
     _ = try reg.registerPrimitive("test::square", .{ .arity = 1 }, .{ .count = &count });
     try std.testing.expectError(error.Unregistered, reg.acquire("test::square", id, 1, .cpu, null));

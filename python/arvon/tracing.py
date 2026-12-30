@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import partial, wraps
+from functools import partial
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -29,17 +29,6 @@ def trace(kind):
 def current_transform():
     stack = _stack.get()
     return stack[-1].kind if stack else None
-
-
-def traceable(fun):
-    """Use primitive-level rules for composed functions containing custom ops."""
-
-    @wraps(fun)
-    def traced(*args, **kwargs):
-        return fun(*args, **kwargs)
-
-    traced.__arvon_traceable__ = True
-    return traced
 
 
 def is_tracer(x):

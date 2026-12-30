@@ -1,5 +1,5 @@
 //! Autocast chooses effective input types before inference. Temporary host
-//! conversions live for exactly one call, including any residual snapshot.
+//! conversions live for exactly one call.
 const std = @import("std");
 const Layout = @import("../core/layout.zig").Layout;
 const storage_cache = @import("../core/storage_cache.zig");

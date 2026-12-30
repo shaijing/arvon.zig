@@ -69,18 +69,10 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual((a + b + c).tolist(), [[6, 7, 8], [7, 8, 9]])
         self.assertEqual((x + T([]).reshape(1, 0)).shape, (2, 0))
 
-    def test_gradient_and_batch(self):
-        x = T([[1.0], [2.0]], requires_grad=True)
-        y = T([3.0, 4.0, 5.0], requires_grad=True)
-        a, b = z.broadcast_tensors(x, y)
-        (a * b).sum().backward()
-        self.assertEqual(x.grad.tolist(), [[12], [12]])
-        self.assertEqual(y.grad.tolist(), [3, 3, 3])
+    def test_batch(self):
         rows = T([[1.0, 2.0], [3.0, 4.0]])
         result = z.vmap(lambda row: row.broadcast_to((3, 2)))(rows)
         self.assertEqual(result.tolist(), [[[1, 2]] * 3, [[3, 4]] * 3])
-        _, tangent = z.jvp(lambda v: z.broadcast_to(v, (3, 2, 2)), (rows,), (rows,))
-        self.assertEqual(tangent.tolist(), [rows.tolist()] * 3)
 
     def test_numpy_shapes(self):
         try:

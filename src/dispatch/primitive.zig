@@ -24,7 +24,6 @@ pub const Backend = @import("../core/resource.zig").Backend;
 
 pub const Kind = catalog.Kind;
 pub const Promotion = catalog.Promotion;
-pub const Rule = catalog.Rule;
 pub const Effects = enum { pure, write_lhs };
 pub const Alias = enum { fresh, must_alias, may_alias };
 pub const Autocast = enum { none, matmul_fp32_pair };
@@ -39,7 +38,6 @@ pub const Primitive = struct {
     name: [:0]const u8,
     kind: Kind,
     promotion: Promotion,
-    rule: Rule,
     supports_inplace: bool,
     supports_out: bool,
     effects: Effects = .pure,
@@ -78,7 +76,6 @@ pub const Primitive = struct {
             .name = row.name,
             .kind = kind,
             .promotion = row.promotion,
-            .rule = row.rule,
             .supports_inplace = kind == .binary or kind == .mutation or kind == .unary,
             .supports_out = kind != .mutation,
             .effects = if (kind == .mutation) .write_lhs else .pure,
