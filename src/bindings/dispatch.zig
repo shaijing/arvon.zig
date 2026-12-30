@@ -53,7 +53,7 @@ fn backend(arg: Obj) ?D.DispatchKey {
     return null;
 }
 
-fn axesFor(rank: usize, arg: Obj, options: *D.Options) bool {
+pub fn axesFor(rank: usize, arg: Obj, options: *D.Options) bool {
     if (arg == null or arg == &py._Py_NoneStruct) return true;
     const seq = nd.sequence(arg);
     const n = if (seq) py.PyObject_Size(arg) else 1;

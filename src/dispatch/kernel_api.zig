@@ -31,6 +31,7 @@ pub const KernelError = error{
 
 pub fn Detail(comptime op: Operator) type {
     return switch (registry.get(op).kind) {
+        .binary => Inputs(op, u32), // One physical broadcast mask per input.
         .matmul => MatmulPlan,
         .reduction => ReductionPlan,
         else => void,

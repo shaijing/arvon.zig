@@ -1,10 +1,10 @@
 //! Pack strided inputs and convert dtypes on the selected CUDA device.
-//! Scalar divisors are validated before acquiring device resources.
 const CudaView = @import("../../core/view.zig").View(.cuda);
 const std = @import("std");
 const cuda = @import("../../runtime/cuda.zig");
 const device = @import("../../core/device.zig");
 const Shape = @import("../../core/shape.zig").Shape;
+const axisBit = @import("../../core/broadcast.zig").bit;
 const Layout = @import("../../core/layout.zig").Layout;
 const DType = @import("../../dtype.zig").DType;
 const api = @import("../../dispatch/kernel_api.zig");
@@ -58,6 +58,7 @@ pub const Scratch = struct {
             break :blk ptr;
         };
         if (layout.dtype == dtype) return raw;
+        if (!layout.dtype.isFloat()) return numeric.widen(self, raw, layout, dtype);
         const cast = try self.alloc(dtype, n);
         try (try self.handle()).convert(raw, layout.dtype, cast, dtype, n);
         return cast;
@@ -114,74 +115,116 @@ fn grouped(plan: *const Plan, spill: *Layout.Spill) Layout {
     return Layout.fromSlices(plan.inner.dtype, sizes[0..rank], steps[0..rank], plan.inner.offset, spill);
 }
 
-fn checkDivisor(s: *Scratch, dtype: DType, n: usize, y: Ptr) Error!void {
-    // The Python contract raises before writing out=, including for -0.
-    if (cuda.isCapturing()) return error.InvalidOperation;
-    const smallest = if (n == 1) y else blk: {
-        const absolute = try s.alloc(dtype, n);
-        try pointwise.absolute(s.scope, dtype, n, y, absolute);
-        const result = try s.alloc(dtype, 1);
-        try (try s.handle()).reduce(.min, dtype, 1, n, absolute, result, false);
-        break :blk result;
-    };
-    inline for (.{ f32, f64 }) |F| {
-        if (@sizeOf(F) == dtype.width()) {
-            var value: F = undefined;
-            try s.scope.copyBytes(&value, smallest, @sizeOf(F), .download);
-            if (value == 0) return error.DivisionByZero;
-        }
-    }
-}
+// cuDNN needs one full input. cuTENSOR can omit modes from either input.
+// NPP reads two dense arrays, so reuse a repeated leading block
+// across calls instead of allocating a full-size copy of that input.
+const Strategy = union(enum) {
+    dense,
+    materialize,
+    cudnn: Dnn.Broadcast,
+    cutensor: pointwise.Broadcast,
+    npp: struct { block: usize, inputs: [2]Period },
 
-// cuDNN broadcasts the second input only. Collapse runs of equally
-// broadcast axes so high rank vectors and scalars still fit a 4D descriptor.
-fn compactBroadcast(layout: *const Layout, swapped: bool, compact: *Layout, spill: *Layout.Spill) ?Dnn.Broadcast {
-    if (!layout.hasBroadcastAxis()) return null;
-    var result = Dnn.Broadcast{ .swapped = swapped };
-    var axis: usize = 0;
-    var previous: ?bool = null;
-    for (layout.dims(), layout.steps()) |size, step| {
-        const repeated = step == 0;
-        if (size == 1) continue;
-        if (previous) |last| {
-            if (repeated != last) axis += 1;
-        }
-        if (axis == result.full.len) return null;
-        previous = repeated;
-        result.full[axis] *= @intCast(size);
-        if (!repeated) result.compact[axis] *= @intCast(size);
-    }
-    compact.* = compactLayout(layout, spill);
-    return result;
-}
+    const Period = struct { prefix: usize = 0, len: usize };
 
-fn compactLayout(layout: *const Layout, spill: *Layout.Spill) Layout {
+    fn select(op: api.Operator, dtype: DType, a: *const Layout, masks: [2]u32) Strategy {
+        if (dtype.isComplex() or op == .div or op == .floor_div) {
+            const n = a.len();
+            var inputs: [2]Period = @splat(.{ .len = n });
+            var unit: usize = 0;
+            for (masks, &inputs) |mask, *period| {
+                if (mask == 0) continue;
+                for (a.dims(), 0..) |d, i| {
+                    if (d == 1) continue;
+                    if (mask & axisBit(i) == 0) break;
+                    period.prefix = i + 1;
+                    period.len /= @intCast(d);
+                }
+                if (period.prefix != 0) unit = @max(unit, period.len);
+            }
+            // Periods are products of trailing dimensions. A block aligned
+            // to the larger period also starts at the smaller period's origin.
+            const target = 1024 * 1024 / dtype.width();
+            const block = if (unit == 0)
+                n
+            else if (n / unit <= 8)
+                unit
+            else
+                @min(n, @max(1, target / unit) * unit);
+            return .{ .npp = .{ .block = block, .inputs = inputs } };
+        }
+        if (masks[0] | masks[1] == 0) return .dense;
+        var buf: [Shape.max_rank]pointwise.Axis = undefined;
+        const axes = pointwise.Axis.packedAxes(a.dims(), masks, &buf);
+        if (axes.len <= 4 and (masks[0] == 0 or masks[1] == 0)) {
+            const swapped = masks[0] != 0;
+            var spec = Dnn.Broadcast{ .swapped = swapped };
+            for (axes, 0..) |axis, i| {
+                const pos = axes.len - 1 - i;
+                spec.full[pos] = @intCast(axis.len);
+                if (axis.step[@intFromBool(!swapped)] != 0) spec.compact[pos] = @intCast(axis.len);
+            }
+            return .{ .cudnn = spec };
+        }
+        if (pointwise.supportsBroadcast()) return .{ .cutensor = pointwise.Broadcast.init(op, dtype, axes) };
+        return .materialize;
+    }
+};
+
+fn nppInput(s: *Scratch, view: CudaView, dtype: DType, block: usize, period: Strategy.Period) Error!Ptr {
+    if (period.prefix == 0 or block == view.len()) return s.input(view, view.layout, dtype);
+    const layout = view.layout;
     var dims: Shape.Axes = undefined;
-    for (layout.dims(), layout.steps(), 0..) |dim, step, i| dims[i] = if (step == 0) 1 else dim;
-    return Layout.fromSlices(layout.dtype, dims[0..layout.dims().len], layout.steps(), layout.offset, spill);
+    var steps: Shape.Axes = undefined;
+    const start = period.prefix;
+    // Replace the entire repeated prefix with one zero-stride dimension.
+    const rank = layout.shape.rank - start + 1;
+    @memcpy(dims[1..rank], layout.dims()[start..]);
+    @memcpy(steps[1..rank], layout.steps()[start..]);
+    dims[0] = @intCast(@divExact(block, period.len));
+    steps[0] = 0;
+    var spill: Layout.Spill = undefined;
+    const tile = Layout.fromSlices(layout.dtype, dims[0..rank], steps[0..rank], layout.offset, &spill);
+    return s.input(view, &tile, dtype);
 }
 
-fn binary(s: *Scratch, op: api.Operator, a: CudaView, b: CudaView, dtype: DType, out: Ptr) Error!void {
+fn binary(s: *Scratch, op: api.Operator, a: CudaView, b: CudaView, masks: [2]u32, dtype: DType, out: Ptr) Error!void {
     var spill: Layout.Spill = undefined;
-    var compact: Layout = undefined;
-    const broadcast = compactBroadcast(b.layout, false, &compact, &spill) orelse compactBroadcast(a.layout, true, &compact, &spill);
-    // cuDNN needs one full input. When both repeat, or adjacent axis
-    // coalescing exceeds its descriptor, pack only distinct values.
-    const left = a.layout.hasBroadcastAxis();
-    const right = b.layout.hasBroadcastAxis();
-    if (((left and right) or (broadcast == null and (left or right))) and pointwise.supportsBroadcast()) {
-        const spec = pointwise.Broadcast.init(op, dtype, a.layout, b.layout);
-        var second: Layout.Spill = undefined;
-        const x = try s.input(a, &compactLayout(a.layout, &spill), dtype);
-        const y = try s.input(b, &compactLayout(b.layout, &second), dtype);
-        return pointwise.broadcast(s.scope, &s.cutensor, spec, op == .sub, x, y, out);
+    const n = a.len();
+    switch (Strategy.select(op, dtype, a.layout, masks)) {
+        .npp => |plan| {
+            const x = try nppInput(s, a, dtype, plan.block, plan.inputs[0]);
+            const y = try nppInput(s, b, dtype, plan.block, plan.inputs[1]);
+            const result = if (op == .floor_div) try s.alloc(dtype, n) else out;
+            const npp = cuda.bindings.get(.npps) catch return error.NppUnavailable;
+            const ctx = try pointwise.context(s.scope);
+            var i: usize = 0;
+            while (i < n) : (i += plan.block) {
+                const offset = i * dtype.width();
+                const lhs = if (plan.inputs[0].prefix != 0) x else x + offset;
+                const rhs = if (plan.inputs[1].prefix != 0) y else y + offset;
+                try numeric.nppBinary(npp, ctx, op, dtype, @min(n - i, plan.block), lhs, rhs, result + offset);
+            }
+            if (op == .floor_div) try pointwise.unary(s.scope, &s.cutensor, .floor, dtype, n, result, out);
+        },
+        .cutensor => |spec| {
+            const x = try s.input(a, &a.layout.compactMasked(masks[0], &spill), dtype);
+            const y = try s.input(b, &b.layout.compactMasked(masks[1], &spill), dtype);
+            try pointwise.broadcast(s.scope, &s.cutensor, spec, op == .sub, x, y, out);
+        },
+        .cudnn => |spec| {
+            const full = if (spec.swapped) b else a;
+            const rhs = if (spec.swapped) a else b;
+            const x = try s.input(full, full.layout, dtype);
+            const y = try s.input(rhs, &rhs.layout.compactMasked(masks[@intFromBool(!spec.swapped)], &spill), dtype);
+            try (try s.handle()).binary(op, dtype, n, x, y, out, spec);
+        },
+        .dense, .materialize => {
+            const x = try s.input(a, a.layout, dtype);
+            const y = try s.input(b, b.layout, dtype);
+            try (try s.handle()).binary(op, dtype, n, x, y, out, null);
+        },
     }
-    const swapped = if (broadcast) |plan| plan.swapped else false;
-    const full = if (swapped) b else a;
-    const rhs = if (swapped) a else b;
-    const x = try s.input(full, full.layout, dtype);
-    const y = try s.input(rhs, if (broadcast != null) &compact else rhs.layout, dtype);
-    try (try s.handle()).binary(op, dtype, a.len(), x, y, out, broadcast);
 }
 
 fn compute(comptime op: api.Operator, s: *Scratch, args: anytype, dtype: DType, out: Ptr) Error!void {
@@ -200,23 +243,13 @@ fn compute(comptime op: api.Operator, s: *Scratch, args: anytype, dtype: DType, 
             if (op == .floor_div) try pointwise.unary(s.scope, &s.cutensor, .floor, dtype, n, result, out);
             return;
         }
+        return binary(s, op, args.inputs[0], args.inputs[1], args.detail.*, dtype, out);
     }
-    if (kind == .binary and op != .div and op != .floor_div)
-        return binary(s, op, args.inputs[0], args.inputs[1], dtype, out);
     var spill: Layout.Spill = undefined;
     const layout = if (kind == .reduction) grouped(args.detail, &spill) else args.inputs[0].layout.*;
     const x = try s.input(args.inputs[0], &layout, dtype);
     switch (kind) {
         .unary => if (op == .abs) try pointwise.absolute(s.scope, dtype, n, x, out) else try pointwise.unary(s.scope, &s.cutensor, @field(pointwise.Unary, @tagName(op)), dtype, n, x, out),
-        .binary => {
-            const y = try s.input(args.inputs[1], args.inputs[1].layout, dtype);
-            // A device scalar repeated over the whole result only needs one check.
-            const repeated = args.inputs[1].layout.hasBroadcastAxis() and compactLayout(args.inputs[1].layout, &spill).len() == 1;
-            try checkDivisor(s, dtype, if (repeated) 1 else n, y);
-            const quotient = if (op == .floor_div) try s.alloc(dtype, n) else out;
-            try pointwise.divide(s.scope, dtype, n, x, y, quotient);
-            if (op == .floor_div) try pointwise.unary(s.scope, &s.cutensor, .floor, dtype, n, quotient, out);
-        },
         .reduction => {
             const dnn = try s.handle();
             const values = if (op == .squares) blk: {
@@ -259,9 +292,6 @@ pub fn Kernel(comptime id: api.Operator) type {
 
         pub fn run(args: *const api.Prepared(op, backend)) Error!void {
             if (args.output.len() == 0) return;
-            if ((op == .div or op == .floor_div) and args.weak == 1) {
-                if (try pointwise.weakValue(f64, args.inputs[1]) == 0) return error.DivisionByZero;
-            }
             const scope = args.context.scope;
             var s = Scratch{ .scope = scope };
             defer s.deinit();
@@ -276,18 +306,23 @@ pub fn Kernel(comptime id: api.Operator) type {
             const enqueue = try scope.canEnqueue(&contexts);
             if (cuda.isCapturing() and !enqueue) return error.InvalidOperation;
             const out = address(dst);
-            if (!args.inputs[0].layout.dtype.isFloat()) {
+            const input = args.inputs[0].layout.dtype;
+            if (kind != .binary and !input.isFloat()) {
                 var spill: Layout.Spill = undefined;
                 const layout = if (kind == .reduction) grouped(args.detail, &spill) else args.inputs[0].layout.*;
                 try numeric.run(op, &s, args, &layout, out);
-                if (!enqueue) try stream.synchronize();
-                s.completed = true;
-                return;
+            } else {
+                // Let the broadcast plan select compact layouts before widening.
+                const integer = !input.isFloat() and !input.isComplex();
+                const dtype: DType = if (integer) (if (input == .int32) .float64 else .float32) else args.compute.dtype;
+                const temp = if (dtype == dst.layout.dtype) out else try s.alloc(dtype, n);
+                try compute(op, &s, args, dtype, temp);
+                if (integer) {
+                    try numeric.writeInteger(&s, dtype, temp, n, dst.layout.dtype, out, true);
+                } else if (dtype != dst.layout.dtype) {
+                    try (try s.handle()).convert(temp, dtype, out, dst.layout.dtype, n);
+                }
             }
-            const dtype = args.compute.dtype;
-            const temp = if (dtype == dst.layout.dtype) out else try s.alloc(dtype, n);
-            try compute(op, &s, args, dtype, temp);
-            if (dtype != dst.layout.dtype) try (try s.handle()).convert(temp, dtype, out, dst.layout.dtype, n);
             if (!enqueue) try stream.synchronize();
             s.completed = true;
         }
@@ -297,14 +332,14 @@ pub fn Kernel(comptime id: api.Operator) type {
 test "cuDNN broadcast packs only distinct values and preserves offsets" {
     var spill: Layout.Spill = undefined;
     var source: Layout.Spill = undefined;
-    var compact: Layout = undefined;
     const input = Layout.fromSlices(.float32, &.{ 32, 16, 3, 4, 5 }, &.{ 0, 0, -16, 4, 0 }, 32, &source);
-    const plan = compactBroadcast(&input, true, &compact, &spill).?;
+    const compact = input.compactBroadcast(&spill);
+    const plan = Strategy.select(.add, .float32, &input, .{ input.broadcastMask(), 0 }).cudnn;
     try std.testing.expectEqual([4]c_int{ 512, 12, 5, 1 }, plan.full);
     try std.testing.expectEqual([4]c_int{ 1, 12, 1, 1 }, plan.compact);
     try std.testing.expectEqual(12, compact.len());
     try std.testing.expectEqual(32, compact.offset);
     try std.testing.expectEqual(-16, compact.steps()[2]);
     const alternating = Layout.fromSlices(.float32, &.{ 2, 2, 2, 2, 2 }, &.{ 0, 8, 0, 4, 0 }, 0, &source);
-    try std.testing.expect(compactBroadcast(&alternating, false, &compact, &spill) == null);
+    try std.testing.expect(Strategy.select(.mul, .float32, &alternating, .{ alternating.broadcastMask(), 0 }) != .cudnn);
 }

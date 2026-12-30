@@ -18,6 +18,9 @@ pub const Key = struct {
     ldb: c_int,
     dtype: cuda.bindings.DataType,
     compute: cuda.bindings.Compute,
+    batch: c_int = 1,
+    stride_a: i64 = 0,
+    stride_b: i64 = 0,
 };
 
 // Match the observed cuBLAS search budget on Ada. Allocate only the bytes
@@ -52,9 +55,18 @@ const Plan = struct {
         return null;
     }
 
-    fn layout(api: *const Api, key: Key, rows: c_int, cols: c_int, ld: c_int, trans: c_int) !Handle {
+    fn layout(api: *const Api, key: Key, rows: c_int, cols: c_int, ld: c_int, trans: c_int, stride: i64) !Handle {
         var matrix: Handle = undefined;
         if (api.cublasLtMatrixLayoutCreate(&matrix, @backingInt(key.dtype), @intCast(if (trans == 0) rows else cols), @intCast(if (trans == 0) cols else rows), ld) != 0) return error.Unsupported;
+        errdefer _ = api.cublasLtMatrixLayoutDestroy(matrix);
+        if (key.batch > 1) {
+            // cuBLASLt accepts a shared input with zero batch offset.
+            const set = api.cublasLtMatrixLayoutSetAttribute orelse return error.Unsupported;
+            const batch_count = 5;
+            const strided_batch_offset = 6;
+            if (set(matrix, batch_count, &key.batch, @sizeOf(c_int)) != 0 or
+                set(matrix, strided_batch_offset, &stride, @sizeOf(i64)) != 0) return error.Unsupported;
+        }
         return matrix;
     }
     fn create(api: *const Api, handle: Handle, key: Key) !*Plan {
@@ -64,11 +76,11 @@ const Plan = struct {
         if (api.cublasLtMatmulDescCreate(&plan.desc, @backingInt(key.compute), @backingInt(scale)) != 0) return error.Unsupported;
         errdefer _ = api.cublasLtMatmulDescDestroy(plan.desc);
         if (api.cublasLtMatmulDescSetAttribute(plan.desc, 3, &key.ta, @sizeOf(c_int)) != 0 or api.cublasLtMatmulDescSetAttribute(plan.desc, 4, &key.tb, @sizeOf(c_int)) != 0) return error.Unsupported;
-        plan.a = try layout(api, key, key.m, key.k, key.lda, key.ta);
+        plan.a = try layout(api, key, key.m, key.k, key.lda, key.ta, key.stride_a);
         errdefer _ = api.cublasLtMatrixLayoutDestroy(plan.a);
-        plan.b = try layout(api, key, key.k, key.n, key.ldb, key.tb);
+        plan.b = try layout(api, key, key.k, key.n, key.ldb, key.tb, key.stride_b);
         errdefer _ = api.cublasLtMatrixLayoutDestroy(plan.b);
-        plan.c = try layout(api, key, key.m, key.n, key.m, 0);
+        plan.c = try layout(api, key, key.m, key.n, key.m, 0, @as(i64, key.m) * key.n);
         errdefer _ = api.cublasLtMatrixLayoutDestroy(plan.c);
         var pref: Handle = undefined;
         if (api.cublasLtMatmulPreferenceCreate(&pref) != 0) return error.Unsupported;

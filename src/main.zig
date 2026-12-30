@@ -7,11 +7,15 @@ const cuda = @import("bindings/cuda.zig");
 const custom = @import("bindings/custom.zig");
 const memory = @import("bindings/memory.zig");
 const primitives = @import("bindings/primitives.zig");
+const views = @import("bindings/view.zig");
 const core = @import("arvon");
 const ops = tensor.Ops.methods(true);
 const methods = ops[0..ops.len].* ++ @import("bindings/cuda_control.zig").methods ++ [_]py.PyMethodDef{
     .{ .ml_name = "broadcast_shapes", .ml_meth = @import("dimensions.zig").broadcastShapes, .ml_flags = py.METH_VARARGS, .ml_doc = "Return the common shape of zero or more shapes without allocating tensors." },
     .{ .ml_name = "_view", .ml_meth = tensor.Indexing.traced, .ml_flags = py.METH_VARARGS },
+    .{ .ml_name = "_batch_reduction", .ml_meth = views.batchReduction, .ml_flags = py.METH_VARARGS },
+    .{ .ml_name = "_batch_empty", .ml_meth = tensor.Indexing.batchEmpty, .ml_flags = py.METH_VARARGS },
+    .{ .ml_name = "_batch_matmul", .ml_meth = views.batchMatmul, .ml_flags = py.METH_VARARGS },
     pyz.unaryMethod("_normalize_aval", binding.normalizeAbstract, "Validate a logical shape and normalize dtype."),
     .{ .ml_name = "_check_custom_result", .ml_meth = custom.checkResult, .ml_flags = py.METH_VARARGS },
     pyz.keywords("explain", tensor.Ops.explain, 0, "Inspect operator and kernel selection without executing."),

@@ -27,6 +27,10 @@ def trace(kind):
         _stack.reset(token)
 
 
+def transform_frame(kind):
+    return next((frame for frame in reversed(_stack.get()) if frame.kind == kind), None)
+
+
 def current_transform():
     stack = _stack.get()
     return stack[-1].kind if stack else None

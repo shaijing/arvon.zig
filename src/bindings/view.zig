@@ -3,12 +3,82 @@ const std = @import("std");
 const py = @import("py");
 const pyz = @import("../python.zig");
 const core = @import("arvon");
+const binding = @import("dispatch.zig");
 const nd = @import("../dimensions.zig");
 const scalar = @import("../scalar.zig");
 const Object = pyz.Object;
 const Layout = core.Layout;
 
-pub const Kind = enum { reshape, view, flatten, expand, broadcast_to, transpose, permute, squeeze, unsqueeze, reverse, index };
+pub const Kind = enum { reshape, view, flatten, expand, broadcast_to, transpose, permute, squeeze, unsqueeze, reverse, index, pad };
+
+/// The hidden prefix belongs to outer transforms. Logical dimensions may
+/// only move within the visible suffix, including during nested mapping.
+const AxisMap = struct {
+    hidden: usize = 0,
+
+    fn physical(self: AxisMap, logical: usize) usize {
+        return self.hidden + logical;
+    }
+
+    fn visible(self: AxisMap, full: Layout, spill: *Layout.Spill) Layout {
+        if (self.hidden == 0) return full;
+        const offset = if (full.len() == 0) 0 else full.offset;
+        return Layout.fromSlices(full.dtype, full.dims()[self.hidden..], full.steps()[self.hidden..], offset, spill);
+    }
+
+    fn restore(self: AxisMap, full: Layout, v: Layout, spill: *Layout.Spill) ?Layout {
+        if (self.hidden == 0) return v;
+        const rank = self.physical(v.shape.rank);
+        if (rank > core.Shape.max_rank) {
+            _ = pyz.fail(py.PyExc_ValueError, "too many dimensions");
+            return null;
+        }
+        var sizes: core.Shape.Axes = undefined;
+        var steps: core.Shape.Axes = undefined;
+        @memcpy(sizes[0..self.hidden], full.dims()[0..self.hidden]);
+        @memcpy(sizes[self.hidden..rank], v.dims());
+        @memcpy(steps[0..self.hidden], full.steps()[0..self.hidden]);
+        @memcpy(steps[self.hidden..rank], v.steps());
+        _ = core.Shape.count(sizes[0..rank], v.dtype.width()) orelse {
+            _ = pyz.overflow("mapped view is too large");
+            return null;
+        };
+        const offset = if (full.len() == 0) full.offset else v.offset;
+        return Layout.fromSlices(v.dtype, sizes[0..rank], steps[0..rank], offset, spill);
+    }
+};
+
+/// Physical reduction axes for a single mapping level. Its parent will
+/// translate the result again if there are more hidden dimensions.
+pub fn batchReduction(_: Object, args: Object) callconv(.c) Object {
+    var rank: isize = 0;
+    var dim: Object = null;
+    if (py.PyArg_ParseTuple(args, "nO:_batch_reduction", &rank, &dim) == 0) return null;
+    if (rank < 0 or rank >= core.Shape.max_rank) return pyz.fail(py.PyExc_ValueError, "invalid mapped rank");
+    const axes = AxisMap{ .hidden = 1 };
+    const logical: usize = @intCast(@max(1, rank));
+    var options = core.dispatch.Options{};
+    if (!binding.axesFor(logical, dim, &options)) return null;
+    var dims: core.Shape.Axes = undefined;
+    var count: usize = 0;
+    for (options.axes[0..logical], 0..) |reduce, i| {
+        if (reduce) {
+            dims[count] = @intCast(axes.physical(i));
+            count += 1;
+        }
+    }
+    return nd.tuple(dims[0..count]);
+}
+
+pub fn batchMatmul(_: Object, args: Object) callconv(.c) Object {
+    var a: Object = null;
+    var b: Object = null;
+    if (py.PyArg_ParseTuple(args, "OO:_batch_matmul", &a, &b) == 0) return null;
+    var lhs: core.Shape.Axes = undefined;
+    var rhs: core.Shape.Axes = undefined;
+    const spec = core.MatmulSpec.init(nd.shapeArg(a, &lhs) orelse return null, nd.shapeArg(b, &rhs) orelse return null) catch |err| return binding.failure(err);
+    return py.Py_BuildValue("(iii)", @as(c_int, @intCast(spec.batch_rank + 2)), @as(c_int, @intFromBool(spec.lhs_vector)), @as(c_int, @intFromBool(spec.rhs_vector)));
+}
 
 /// Parse a logical view once, preserving any leading axes hidden by batch.
 /// Layout methods only operate on the visible suffix. The same result can
@@ -19,29 +89,15 @@ pub fn Api(comptime T: type) type {
         obj: Object,
         src: Layout,
         full: Layout,
-        hidden: usize,
+        axes: AxisMap = .{},
 
         fn finish(self: ViewOp, v: Layout) Object {
             return self.emit(v, .share);
         }
 
         fn emit(self: ViewOp, v: Layout, mode: enum { share, readonly, copy }) Object {
-            const n = self.hidden;
-            const rank = n + v.shape.rank;
-            if (rank > core.Shape.max_rank) return pyz.fail(py.PyExc_ValueError, "too many dimensions");
             var spill: Layout.Spill = undefined;
-            var result = v;
-            if (n != 0) {
-                var sizes: core.Shape.Axes = undefined;
-                var steps: core.Shape.Axes = undefined;
-                @memcpy(sizes[0..n], self.full.dims()[0..n]);
-                @memcpy(sizes[n..rank], v.dims());
-                @memcpy(steps[0..n], self.full.steps()[0..n]);
-                @memcpy(steps[n..rank], v.steps());
-                _ = core.Shape.count(sizes[0..rank], v.dtype.width()) orelse return pyz.overflow("mapped view is too large");
-                const offset = if (self.full.len() == 0) self.full.offset else v.offset;
-                result = Layout.fromSlices(v.dtype, sizes[0..rank], steps[0..rank], offset, &spill);
-            }
+            const result = self.axes.restore(self.full, v, &spill) orelse return null;
             if (self.obj == null) {
                 const shape = nd.tuple(result.dims());
                 if (shape == null) return null;
@@ -60,7 +116,7 @@ pub fn Api(comptime T: type) type {
 
         pub fn eager(obj: Object) ViewOp {
             const layout = T.header(obj).layout;
-            return .{ .src = layout, .full = layout, .obj = obj, .hidden = 0 };
+            return .{ .src = layout, .full = layout, .obj = obj };
         }
 
         // Abstract traces preserve byte strides only within a chain of views.
@@ -112,16 +168,12 @@ pub fn Api(comptime T: type) type {
                 self = eager(input);
             } else {
                 const full = abstractLayout(input, &original) orelse return null;
-                self = .{ .src = full, .full = full, .obj = null, .hidden = 0 };
+                self = .{ .src = full, .full = full, .obj = null };
             }
             if (hidden < 0 or hidden > self.full.shape.rank) return pyz.fail(py.PyExc_ValueError, "invalid hidden rank");
             var visible: Layout.Spill = undefined;
-            if (hidden != 0) {
-                const n: usize = @intCast(hidden);
-                self.hidden = n;
-                const offset = if (self.full.len() == 0) 0 else self.full.offset;
-                self.src = Layout.fromSlices(self.full.dtype, self.full.dims()[n..], self.full.steps()[n..], offset, &visible);
-            }
+            self.axes = .{ .hidden = @intCast(hidden) };
+            self.src = self.axes.visible(self.full, &visible);
             // A zero-length batch can hide nonempty logical dimensions.
             if ((self.obj == null or self.full.len() == 0) and !validSpan(self.src)) return pyz.overflow("invalid view strides");
             return self.apply(op, args, if (py.PyDict_Size(kw) == 0) null else kw);
@@ -134,7 +186,7 @@ pub fn Api(comptime T: type) type {
                     return self.select(py.PyTuple_GetItem(args, 0));
                 },
                 .reverse => return self.reverse(),
-                inline .reshape, .expand, .permute => |kind| {
+                inline .reshape, .expand, .permute, .pad => |kind| {
                     if (kwargs != null) return pyz.fail(py.PyExc_TypeError, "expected positional dimensions");
                     return @field(ViewOp, @tagName(kind))(self, args);
                 },
@@ -145,7 +197,7 @@ pub fn Api(comptime T: type) type {
         pub fn select(self: ViewOp, key: Object) Object {
             var spill: Layout.Spill = undefined;
             const layout = nd.selected(self.src, key, &spill) orelse return null;
-            if (layout.shape.rank == 0 and self.hidden == 0 and self.obj != null and key != &py._Py_EllipsisObject)
+            if (layout.shape.rank == 0 and self.axes.hidden == 0 and self.obj != null and key != &py._Py_EllipsisObject)
                 return T.Indexing.readAt(self.obj, layout, 0);
             return self.finish(layout);
         }
@@ -168,7 +220,7 @@ pub fn Api(comptime T: type) type {
             var spill: Layout.Spill = undefined;
             const v = self.src.reinterpret(dtype, &spill) orelse return pyz.fail(py.PyExc_ValueError, "changing itemsize requires contiguous data and a whole number of elements");
             if (dtype.width() != self.src.dtype.width()) {
-                for (self.full.steps()[0..self.hidden]) |stride| {
+                for (self.full.steps()[0..self.axes.hidden]) |stride| {
                     if (@rem(stride, @as(isize, @intCast(dtype.width()))) != 0) return pyz.fail(py.PyExc_ValueError, "incompatible mapped strides");
                 }
             }
@@ -182,6 +234,27 @@ pub fn Api(comptime T: type) type {
             if (src.reshaped(dims, &spill)) |v| return self.finish(v);
             if (!allow_copy) return pyz.fail(py.PyExc_ValueError, "incompatible strides for view; use reshape()");
             return self.emit(Layout.dense(src.dtype, dims, &spill), .copy);
+        }
+
+        /// Insert leading singleton axes and optionally a column axis in
+        /// one metadata-only view, preserving negative and zero strides.
+        fn pad(self: ViewOp, args: Object) Object {
+            var target: isize = 0;
+            var column: c_int = 0;
+            if (py.PyArg_ParseTuple(args, "np:pad", &target, &column) == 0) return null;
+            const src = self.src;
+            const tail = @as(usize, @intFromBool(column != 0));
+            if (target < 0 or target > core.Shape.max_rank or target < src.shape.rank + tail)
+                return pyz.fail(py.PyExc_ValueError, "invalid padded rank");
+            const rank: usize = @intCast(target);
+            const start = rank - src.shape.rank - tail;
+            var sizes: core.Shape.Axes = @splat(1);
+            var strides: core.Shape.Axes = @splat(@intCast(src.dtype.width()));
+            @memcpy(sizes[start..][0..src.shape.rank], src.dims());
+            @memcpy(strides[start..][0..src.shape.rank], src.steps());
+            if (src.shape.rank != 0) @memset(strides[0..start], std.math.mul(isize, src.dims()[0], src.steps()[0]) catch 0);
+            var spill: Layout.Spill = undefined;
+            return self.finish(Layout.fromSlices(src.dtype, sizes[0..rank], strides[0..rank], src.offset, &spill));
         }
 
         fn reshape(self: ViewOp, args: Object) Object {

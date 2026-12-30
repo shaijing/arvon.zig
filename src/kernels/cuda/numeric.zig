@@ -10,7 +10,6 @@ const pointwise = @import("pointwise.zig");
 const check = pointwise.check;
 const Error = api.KernelError;
 const Ptr = [*]u8;
-const View = @import("../../core/view.zig").View(.cuda);
 const Npp = cuda.bindings.Npps;
 const Context = cuda.bindings.NppContext;
 const Args = api.Prepared;
@@ -42,15 +41,15 @@ pub fn supports(comptime op: Operator, q: *const api.Query(op)) bool {
     };
 }
 
-fn complexBinary(npp: *const Npp, ctx: Context, comptime op: Operator, d: DType, n: usize, a: Ptr, b: Ptr, out: Ptr) Error!void {
-    const name = switch (op) {
-        .add => "nppsAdd",
-        .sub => "nppsSub",
-        .mul, .squares => "nppsMul",
+pub fn nppBinary(npp: *const Npp, ctx: Context, op: Operator, d: DType, n: usize, a: Ptr, b: Ptr, out: Ptr) Error!void {
+    // Both subtraction and division take their right argument first.
+    const f = switch (op) {
+        .div, .floor_div => if (d == .float64) npp.nppsDiv_64f_Ctx else npp.nppsDiv_32f_Ctx,
+        .add => if (d == .complex64) npp.nppsAdd_32fc_Ctx else npp.nppsAdd_64fc_Ctx,
+        .sub => if (d == .complex64) npp.nppsSub_32fc_Ctx else npp.nppsSub_64fc_Ctx,
+        .mul, .squares => if (d == .complex64) npp.nppsMul_32fc_Ctx else npp.nppsMul_64fc_Ctx,
         else => return error.InvalidOperation,
-    };
-    const f = (if (d == .complex64) @field(npp, name ++ "_32fc_Ctx") else @field(npp, name ++ "_64fc_Ctx")) orelse return error.NppUnavailable;
-    // NPP subtracts src1 from src2.
+    } orelse return error.NppUnavailable;
     try check(f(b, a, out, n, ctx));
 }
 
@@ -62,10 +61,6 @@ fn complex(comptime op: Operator, s: anytype, args: *const Args(op, .cuda), layo
     const ctx = try pointwise.context(s.scope);
     const component: DType = if (d == .complex64) .float32 else .float64;
     switch (op) {
-        .add, .sub, .mul => {
-            const b = try s.input(args.inputs[1], args.inputs[1].layout, d);
-            return complexBinary(npp, ctx, op, d, n, a, b, out);
-        },
         .neg => return pointwise.unary(s.scope, &s.cutensor, .neg, component, n * 2, a, out),
         .sum, .mean, .squares => {
             const dnn = try s.handle();
@@ -76,7 +71,7 @@ fn complex(comptime op: Operator, s: anytype, args: *const Args(op, .cuda), layo
             };
             const values = if (op == .squares) blk: {
                 const squared = try s.alloc(.complex128, n);
-                try complexBinary(npp, ctx, op, .complex128, n, wide, wide, squared);
+                try nppBinary(npp, ctx, op, .complex128, n, wide, wide, squared);
                 break :blk squared;
             } else wide;
             const rows = args.detail.outer.len();
@@ -88,8 +83,9 @@ fn complex(comptime op: Operator, s: anytype, args: *const Args(op, .cuda), layo
     }
 }
 
-fn widen(s: anytype, npp: *const Npp, ctx: Context, view: View, layout: *const Layout, dtype: DType) Error!Ptr {
-    const raw = try s.input(view, layout, layout.dtype);
+pub fn widen(s: anytype, raw: Ptr, layout: *const Layout, dtype: DType) Error!Ptr {
+    const npp = cuda.bindings.get(.npps) catch return error.NppUnavailable;
+    const ctx = try pointwise.context(s.scope);
     const n = layout.len();
     const natural: DType = if (layout.dtype == .int32) .float64 else .float32;
     const first = try s.alloc(natural, n);
@@ -133,21 +129,10 @@ pub fn run(comptime op: Operator, s: anytype, args: *const Args(op, .cuda), layo
     const dst = args.output;
     if (n == 0) return (try s.scope.currentStream()).zeroAsync(out, dst.nbytes());
     if (layout.dtype.isComplex()) return complex(op, s, args, layout, out);
-    const npp = cuda.bindings.get(.npps) catch return error.NppUnavailable;
-    const ctx = try pointwise.context(s.scope);
     const d: DType = if (layout.dtype == .int32 or op == .sum or op == .squares or op == .mean) .float64 else .float32;
-    const other = if (args.weak) |i| args.inputs[1 - i] else args.inputs[0];
-    const x = try widen(s, npp, ctx, other, if (args.weak == 0) other.layout else layout, d);
+    const x = try s.input(args.inputs[0], layout, d);
     const result = if (op == .mean) out else try s.alloc(d, dst.len());
     switch (op) {
-        .add, .sub, .mul => {
-            if (args.weak) |i| {
-                try pointwise.scalar(s.scope, op, i, d, n, x, args.inputs[i], result);
-            } else {
-                const y = try widen(s, npp, ctx, args.inputs[1], args.inputs[1].layout, d);
-                try (try s.handle()).binary(op, d, n, x, y, result, null);
-            }
-        },
         .neg => try pointwise.unary(s.scope, &s.cutensor, .neg, d, n, x, result),
         .abs => try pointwise.absolute(s.scope, d, n, x, result),
         .min, .max, .sum, .squares, .mean => {
@@ -163,8 +148,14 @@ pub fn run(comptime op: Operator, s: anytype, args: *const Args(op, .cuda), layo
         },
         else => return error.InvalidOperation,
     }
-    if (comptime frontend.get(op).kind != .reduction) try validate(s, d, result, n, dst.layout.dtype);
-    const narrow = switch (dst.layout.dtype) {
+    return writeInteger(s, d, result, dst.len(), dst.layout.dtype, out, frontend.get(op).kind != .reduction);
+}
+
+pub fn writeInteger(s: anytype, d: DType, result: Ptr, n: usize, target: DType, out: Ptr, checked: bool) Error!void {
+    if (checked) try validate(s, d, result, n, target);
+    const npp = cuda.bindings.get(.npps) catch return error.NppUnavailable;
+    const ctx = try pointwise.context(s.scope);
+    const narrow = switch (target) {
         .int8 => npp.nppsConvert_32f8s_Sfs_Ctx,
         .uint8 => npp.nppsConvert_32f8u_Sfs_Ctx,
         .int16 => npp.nppsConvert_32f16s_Sfs_Ctx,
@@ -172,5 +163,5 @@ pub fn run(comptime op: Operator, s: anytype, args: *const Args(op, .cuda), layo
         .int64, .uint64 => npp.nppsConvert_64f64s_Sfs_Ctx,
         else => unreachable,
     } orelse return error.NppUnavailable;
-    try check(narrow(result, out, dst.len(), 0, 0, ctx));
+    try check(narrow(result, out, n, 0, 0, ctx));
 }

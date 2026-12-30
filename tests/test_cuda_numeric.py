@@ -31,17 +31,42 @@ class CudaNumericTests(unittest.TestCase):
             self.assertEqual((x // 2).tolist(), (host // 2).tolist())
             for zero in (0, -0.0):
                 for op in (z.div, z.floor_divide):
-                    before = z.cuda_memory_stats()
-                    with self.assertRaises(ZeroDivisionError):
-                        op(x, zero, out=x)
-                    after = z.cuda_memory_stats()
-                    for key in ("cache_hits", "cache_misses"):
-                        self.assertEqual(before[key], after[key])
-                    self.assertEqual(x.tolist(), host.tolist())
+                    op(x, zero, out=out)
+                    self.assertEqual(out.tolist(), op(host, zero).tolist())
             self.assertEqual((x[:0] / 0).shape, (0,))
-            with self.assertRaises(ZeroDivisionError):
-                z.div(x, z.Tensor(0.0, dtype).cuda(), out=x)
-            self.assertEqual(x.tolist(), host.tolist())
+            z.div(x, z.Tensor(0.0, dtype).cuda(), out=x)
+            self.assertEqual(x.tolist(), [math.inf, -math.inf, math.inf, math.inf])
+
+    def test_capture_division_reads_current_divisor(self):
+        stream = z.cuda.Stream()
+        x = z.Tensor([0., -3., 4.], "float32").cuda()
+        y = z.Tensor([1., 2., 2.], "float32").cuda()
+        out = x.copy()
+        graph = z.cuda.CUDAGraph()
+        with z.cuda.stream(stream):
+            z.div(x, y, out=out)
+            with z.cuda.graph(graph, stream=stream):
+                z.div(x, y, out=out)
+            y.fill_(0)
+            graph.replay()
+            result = out.tolist()
+            self.assertTrue(math.isnan(result[0]))
+            self.assertEqual(result[1:], [-math.inf, math.inf])
+
+    def test_division_reuses_leading_broadcast_periods(self):
+        # Both operands repeat with different periods. Their leading axes
+        # must reset independently when the tile moves to the next batch.
+        a = z.Tensor([4, 8, 12], "float32").cuda().expand(5, 2, 3)
+        b = z.Tensor([[1, 2, 4], [4, 4, 2]], "float32").cuda().expand(5, 2, 3)
+        expected = [[4, 4, 3], [1, 2, 6]]
+        self.assertEqual((a / b).tolist(), [expected] * 5)
+        self.assertEqual((a // b).tolist(), [expected] * 5)
+        # 1025 rows leave a short final tile with the 1 MiB target.
+        x = z.Tensor([2, 6], "float32").cuda().expand(1025, 256, 2)
+        y = z.Tensor([2, 1], "float32").cuda()[::-1]
+        result = x / y
+        self.assertEqual(result.shape, (1025, 256, 2))
+        self.assertEqual(result[-1, -1].tolist(), [2, 3])
 
     def test_two_sided_broadcast_and_plan_reuse(self):
         # Alternate rank, sizes and the broadcast masks. More than sixteen
@@ -78,6 +103,22 @@ class CudaNumericTests(unittest.TestCase):
         self.assertEqual((x + y).tolist(), (a[::-1] + b[..., ::-1, :]).tolist())
         full = z.Tensor(range(32), "float64").reshape(2, 2, 2, 2, 2)
         self.assertEqual((x - full.cuda()).tolist(), (a[::-1] - full).tolist())
+
+    def test_broadcast_before_widening_and_complex_tiles(self):
+        for dtype in ("int8", "uint8", "int16", "int32", "complex64", "complex128"):
+            with self.subTest(dtype=dtype):
+                a = z.Tensor([[4], [6], [8]], dtype)
+                b = z.Tensor([2, 3], dtype)
+                x = a.cuda()[::-1].expand(7, 3, 1)
+                y = b.cuda().expand(7, 1, 2)
+                for op in (z.add, z.sub, z.mul):
+                    self.assertEqual(op(x, y).tolist(), [op(a[::-1], b).tolist()] * 7)
+        a = z.Tensor([[1], [127]], "int8").cuda()
+        b = z.Tensor([0, 1], "int8").cuda()
+        dst = z.Tensor([[4, 5], [6, 7]], "int8").cuda()
+        with self.assertRaises(OverflowError):
+            z.add(a, b, out=dst)
+        self.assertEqual(dst.tolist(), [[4, 5], [6, 7]])
 
     def test_checked_integers(self):
         for dtype, maximum in (

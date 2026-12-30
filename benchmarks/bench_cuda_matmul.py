@@ -41,6 +41,12 @@ def arguments():
     parser.add_argument(
         "--layout", type=str.upper, choices=("NN", "NT", "TN", "TT"), default="NN"
     )
+    parser.add_argument(
+        "--batch-mode",
+        choices=("paired", "shared-rhs", "shared-lhs", "cross"),
+        default="paired",
+        help="BxMxKxN only. Cross broadcasts (B,1,M,K) with (1,B,K,N)",
+    )
     parser.add_argument("--mode", choices=("out", "alloc"), default="out")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--warmup", type=int, default=10)
@@ -57,6 +63,8 @@ def arguments():
         parser.error("device must be nonnegative and all counts must be positive")
     if args.dtype != "float32" and args.precision != "highest":
         parser.error("--precision high only applies to float32")
+    if args.batch_mode != "paired" and any(len(d) != 4 for d in args.sizes):
+        parser.error("broadcast batch modes require explicit BxMxKxN sizes")
     return args
 
 
@@ -97,7 +105,16 @@ def bench(dims, args, torch, z):
     *batch, m, k, n = dims
     dtype = getattr(torch, args.dtype)
 
-    def operands(rows, cols, layout, scale):
+    lhs = rhs = batch
+    if args.batch_mode == "shared-rhs":
+        rhs = ()
+    elif args.batch_mode == "shared-lhs":
+        lhs = ()
+    elif args.batch_mode == "cross":
+        lhs, rhs = (*batch, 1), (1, *batch)
+        batch = batch * 2
+
+    def operands(batch, rows, cols, layout, scale):
         x = torch.randn((*batch, rows, cols), device="cuda", dtype=torch.float32)
         x = x.mul_(scale).to(dtype)
         if layout == "T":
@@ -109,8 +126,8 @@ def bench(dims, args, torch, z):
             return x.transpose(-1, -2), y.transpose(-1, -2)
         return x, y
 
-    a, x = operands(m, k, args.layout[0], 1 / math.sqrt(k))
-    b, y = operands(k, n, args.layout[1], 1)
+    a, x = operands(lhs, m, k, args.layout[0], 1 / math.sqrt(k))
+    b, y = operands(rhs, k, n, args.layout[1], 1)
     if args.mode == "out":
         t_out = torch.empty((*batch, m, n), dtype=dtype, device="cuda")
         z_out = z.matmul(x, y)
@@ -134,8 +151,8 @@ def bench(dims, args, torch, z):
 
     count, arvon_us, torch_us = measure(torch, calls, args)
     # FLOPs per microsecond divided by 1e6 gives TFLOP/s.
-    work = 2 * math.prod(dims) / 1e6
-    label = "x".join(map(str, dims))
+    work = 2 * math.prod(batch) * m * k * n / 1e6
+    label = "x".join(map(str, (*batch, m, k, n)))
     print(
         f"{label:>21} {count:6d} {arvon_us:11.3f} {torch_us:11.3f} "
         f"{work / arvon_us:11.3f} {work / torch_us:11.3f} {torch_us / arvon_us:8.3f}x",
@@ -170,7 +187,7 @@ def main():
         f"| Arvon {z.cuda_libraries('cublas')['cublas']['soname']}"
     )
     print(
-        f"{args.dtype} precision={args.precision} layout={args.layout} mode={args.mode} "
+        f"{args.dtype} precision={args.precision} layout={args.layout} mode={args.mode} batch={args.batch_mode} "
         f"warmup={args.warmup} repeat={args.repeat} | median CUDA event time"
     )
     print(

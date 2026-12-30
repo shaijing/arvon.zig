@@ -240,7 +240,7 @@ class CudaTensorTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             arvon.Tensor([1, 2], "int64").cuda().neg()
 
-    def test_division_checks_before_writing(self):
+    def test_division_by_signed_zero(self):
         for dtype in ("float32", "float64"):
             zero = abs(arvon.Tensor([-0.0], dtype).cuda()).item()
             self.assertEqual(math.copysign(1, zero), 1)
@@ -248,9 +248,15 @@ class CudaTensorTests(unittest.TestCase):
                 y = arvon.Tensor(values, dtype).cuda()
                 x = arvon.Tensor([7] * len(values), dtype).cuda()
                 for op in (arvon.div, arvon.floor_divide):
-                    with self.assertRaises(ZeroDivisionError):
-                        op(x, y, out=x)
-                    self.assertEqual(x.tolist(), [7] * len(values))
+                    out = x.copy()
+                    op(out, y, out=out)
+                    for d, actual in zip(values, out.tolist(), strict=True):
+                        if math.isnan(d):
+                            self.assertTrue(math.isnan(actual))
+                        elif d == 0:
+                            self.assertEqual(actual, math.copysign(math.inf, d))
+                        else:
+                            self.assertEqual(actual, 7)
             y = arvon.Tensor([float("nan"), 1], dtype).cuda()
             self.assertTrue(math.isnan((1 / y)[0]))
             self.assertTrue(math.isnan(y.max().item()))

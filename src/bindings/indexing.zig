@@ -1,6 +1,7 @@
 //! Basic indexing and axis operations on tensor layouts.
 const py = @import("py");
 const pyz = @import("../python.zig");
+const nd = @import("../dimensions.zig");
 const core = @import("arvon");
 const DType = core.DType;
 const binding = @import("dispatch.zig");
@@ -28,6 +29,22 @@ pub fn Api(comptime T: type) type {
         const views = @import("view.zig");
         const ViewOp = views.Api(T);
         pub const traced = ViewOp.traced;
+
+        /// Allocate the destination once. The batch interpreter fills every
+        /// slice before publishing the result, including on a non-CPU device.
+        pub fn batchEmpty(_: Object, args: Object) callconv(.c) Object {
+            var sample: Object = null;
+            var axis: isize = 0;
+            var size: isize = 0;
+            if (py.PyArg_ParseTuple(args, "Onn:_batch_empty", &sample, &axis, &size) == 0) return null;
+            if (!T.isTensor(sample)) return pyz.fail(py.PyExc_TypeError, "expected Tensor chunk");
+            const shape = T.header(sample).layout.dims();
+            const i = nd.axis(axis, shape.len) orelse return null;
+            var dims: core.Shape.Axes = undefined;
+            @memcpy(dims[0..shape.len], shape);
+            dims[i] = size;
+            return T.allocateAt(sample.*.ob_type, dims[0..shape.len], T.header(sample).layout.dtype, T.location(sample));
+        }
 
         fn method(comptime op: views.Kind, comptime doc: [:0]const u8) py.PyMethodDef {
             return pyz.keywords(@tagName(op), struct {

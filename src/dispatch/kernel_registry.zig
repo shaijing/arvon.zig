@@ -164,7 +164,7 @@ test "probe distinguishes missing implementations and unsupported dtype" {
     const mixed = explain(.matmul, .cuda, &api.Query(.matmul).init(.{ &a, &b }, &dst, &plan, .{ .dtype = .float32 }));
     try std.testing.expectEqual(null, mixed.name);
     try std.testing.expectEqual(api.RejectReason.dtype, mixed.rejection.?.reason);
-    try std.testing.expectError(error.UnsupportedBackend, select(.add, .metal, &api.Query(.add).init(.{ &a, &a }, &a, &{}, .{ .dtype = .float32 }), null));
+    try std.testing.expectError(error.UnsupportedBackend, select(.add, .metal, &api.Query(.add).init(.{ &a, &a }, &a, &.{ 0, 0 }, .{ .dtype = .float32 }), null));
 }
 
 test "resident accelerator matmul covers strided input and empty contraction" {

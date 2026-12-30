@@ -123,6 +123,7 @@ pub fn Lease(comptime lib: cuda.LibraryId) type {
                 if (cuda.Scope.current()) |scope| scope.synchronize() catch {} else |_| {}
             }
             switch (lib) {
+                .cublas => @import("cublas.zig").clearHandle(handle),
                 .cutensor => @import("pointwise.zig").clearHandle(handle),
                 .cublaslt => @import("cublaslt.zig").clearHandle(@ptrCast(handle)),
                 .cudnn => @import("cudnn.zig").clearHandle(handle),

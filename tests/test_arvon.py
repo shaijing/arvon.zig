@@ -172,8 +172,7 @@ class DTypeTests(unittest.TestCase):
         self.assertEqual((a + a.astype("uint16")).dtype, "int32")
         self.assertEqual((b + a.astype("int32")).dtype, "float64")
         self.assertEqual((a + a.astype("uint64")).dtype, "float64")
-        with self.assertRaises(ZeroDivisionError):
-            b / 0.0
+        self.assertEqual((b / 0.0).tolist(), [math.inf, math.inf])
         self.assertEqual(arvon.sum(a).item(), 3)
         self.assertEqual(arvon.sum(array("d", [1.5])).item(), 1.5)
 
@@ -248,8 +247,7 @@ class BFloat16Tests(unittest.TestCase):
         self.assertEqual(arvon.Tensor([256, 1, -256], "bf16").sum().item(), 1)
         self.assertEqual(arvon.Tensor(dtype="bf16").sum().item(), 0.0)
         self.assertTrue(math.isnan(arvon.Tensor([1, math.nan], "bf16").max().item()))
-        with self.assertRaises(ZeroDivisionError):
-            a / 0
+        self.assertEqual((a / 0).tolist(), [math.inf, -math.inf, math.inf])
 
     def test_cast_and_promotion(self):
         a = arvon.Tensor([1.5, 2], "bf16")
@@ -654,9 +652,8 @@ class MutationTests(unittest.TestCase):
                 a[:] = value
             self.assertEqual(a.tolist(), [2, 127])
         b = arvon.Tensor([1.0, 2.0])
-        with self.assertRaises(ZeroDivisionError):
-            b /= arvon.Tensor([3.0, 0.0])
-        self.assertEqual(b.tolist(), [1.0, 2.0])
+        b /= arvon.Tensor([3.0, 0.0])
+        self.assertEqual(b.tolist(), [1 / 3, math.inf])
 
     def test_unaligned_and_reinterpreted(self):
         raw = bytearray(9)

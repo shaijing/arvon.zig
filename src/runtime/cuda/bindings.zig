@@ -135,12 +135,36 @@ const Gemm = *const fn (
     c_int,
 ) callconv(.c) Status;
 
+const GemmBatched = *const fn (
+    Handle,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    *const anyopaque,
+    [*]const u8,
+    DataType,
+    c_int,
+    [*]const u8,
+    DataType,
+    c_int,
+    *const anyopaque,
+    [*]u8,
+    DataType,
+    c_int,
+    c_int,
+    Compute,
+    c_int,
+) callconv(.c) Status;
+
 pub const Cublas = struct {
     cublasCreate_v2: Create,
     cublasDestroy_v2: Destroy,
     cublasSetStream_v2: ?SetStream,
     cublasGetCudartVersion: ?VersionSize,
     cublasGemmStridedBatchedEx: Gemm,
+    cublasGemmBatchedEx: ?GemmBatched,
 };
 
 pub const CublasLt = struct {
@@ -150,6 +174,7 @@ pub const CublasLt = struct {
     cublasLtDestroy: Destroy,
     cublasLtMatrixLayoutCreate: *const fn (*Handle, c_int, u64, u64, i64) callconv(.c) Status,
     cublasLtMatrixLayoutDestroy: Destroy,
+    cublasLtMatrixLayoutSetAttribute: ?*const fn (Handle, c_int, Const, usize) callconv(.c) Status,
     cublasLtMatmulDescCreate: *const fn (*Handle, c_int, c_int) callconv(.c) Status,
     cublasLtMatmulDescDestroy: Destroy,
     cublasLtMatmulDescSetAttribute: *const fn (Handle, c_int, Const, usize) callconv(.c) Status,

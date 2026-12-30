@@ -1,6 +1,7 @@
 //! A storage-independent map from logical indices to relative byte offsets.
 const std = @import("std");
 const DType = @import("../dtype.zig").DType;
+const broadcast = @import("broadcast.zig");
 const Shape = @import("shape.zig").Shape;
 const AbstractValue = @import("../dispatch/abstract.zig").AbstractValue;
 
@@ -135,9 +136,25 @@ pub const Layout = extern struct {
         return false;
     }
 
+    /// Bit zero is logical axis zero. Singleton and empty axes never repeat.
+    pub fn broadcastMask(self: *const Layout) u32 {
+        return broadcast.mask(self.dims(), self.steps());
+    }
+
     pub fn hasBroadcastAxis(self: *const Layout) bool {
-        for (self.dims(), 0..) |d, i| if (d > 1 and self.steps()[i] == 0) return true;
-        return false;
+        return self.broadcastMask() != 0;
+    }
+
+    pub fn compactBroadcast(self: *const Layout, extra: ?*Spill) Layout {
+        return self.compactMasked(self.broadcastMask(), extra);
+    }
+
+    /// Reuse the dispatcher mask when a backend only packs distinct values.
+    pub fn compactMasked(self: *const Layout, repeated: u32, extra: ?*Spill) Layout {
+        var compact = self.clone(extra);
+        var axes = repeated;
+        while (axes != 0) : (axes &= axes - 1) compact.writableDims()[@ctz(axes)] = 1;
+        return compact;
     }
 
     // Prove non-overlap from the innermost physical dimension outward.
@@ -303,14 +320,10 @@ pub const Layout = extern struct {
 
     pub fn broadcastTo(self: Layout, target: []const isize, extra: ?*Spill) ?Layout {
         if (target.len > Shape.inline_rank and extra == null) return null;
-        if (!Shape.canBroadcastTo(self.dims(), target) or Shape.count(target, self.dtype.width()) == null) return null;
-        const pad = target.len - self.shape.rank;
-        var strides: Shape.Axes = undefined;
-        for (target, 0..) |d, i| {
-            const from = if (i < pad) 1 else self.dims()[i - pad];
-            strides[i] = if (i < pad or from != d) 0 else self.steps()[i - pad];
-        }
-        return fromSlices(self.dtype, target, strides[0..target.len], self.offset, extra);
+        if (!Shape.canBroadcastTo(self.dims(), target)) return null;
+        const shape = Shape.init(target) catch return null;
+        const plan = broadcast.BroadcastPlan(1).bindPrepared(shape, .{&self}, .{0}) catch return null;
+        return plan.apply(0, &self, extra);
     }
 
     // Merge consecutive stride-compatible runs, then split each run into

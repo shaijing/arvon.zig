@@ -28,7 +28,6 @@ pub fn arithmetic(comptime T: type, op: Operator, a: T, b: T) error{ Overflow, D
         .mul => a and b,
         else => error.InvalidOperation,
     };
-    if ((op == .floor_div or op == .div) and b == 0) return error.DivisionByZero;
     if (@typeInfo(T) == .float) return switch (op) {
         .add => a + b,
         .sub => a - b,
@@ -42,6 +41,7 @@ pub fn arithmetic(comptime T: type, op: Operator, a: T, b: T) error{ Overflow, D
         .sub => std.math.sub(T, a, b),
         .mul => std.math.mul(T, a, b),
         .floor_div => blk: {
+            if (b == 0) return error.DivisionByZero;
             if (@typeInfo(T).int.signedness == .signed and a == std.math.minInt(T) and b == -1) return error.Overflow;
             break :blk @divFloor(a, b);
         },
@@ -88,13 +88,13 @@ pub fn run(comptime op: Operator, dtype: DType, dst: View, a: View, b: View) Err
     switch (dtype) {
         inline else => |d| {
             const T = d.Type();
+            const checked = @typeInfo(T) == .int or (isComplex(T) and op == .div);
             if (a.layout.dtype != d or b.layout.dtype != d) {
                 return elementwise.ElementwiseKernel(3, Binary(T, op, true)).run(&it, .{
                     .lhs = elementwise.reader(T, a.layout.dtype),
                     .rhs = elementwise.reader(T, b.layout.dtype),
-                }, true);
+                }, checked);
             }
-            const checked = @typeInfo(T) == .int or op == .div or op == .floor_div;
             return elementwise.ElementwiseKernel(3, Binary(T, op, false)).run(&it, .{ .lhs = {}, .rhs = {} }, checked);
         },
     }
@@ -122,7 +122,7 @@ test "SIMD prefix and scalar tail preserve integer overflow atomicity" {
     }
 }
 
-test "parallel ranges, unaligned floats, and late division failure" {
+test "parallel ranges, unaligned floats, and IEEE division at the scalar tail" {
     const n = 2 * 128 * 1024 + 7;
     const raw = try std.testing.allocator.alloc(u8, 1 + n * @sizeOf(f32));
     defer std.testing.allocator.free(raw);
@@ -135,9 +135,9 @@ test "parallel ranges, unaligned floats, and late division failure" {
     try run(.div, .float32, view, view, scalar);
     for (0..n) |i| try std.testing.expectEqual(3, view.read(f32, i));
     @memset(view.mutableBytesAt(n - 1), 0);
-    try std.testing.expectError(error.DivisionByZero, run(.div, .float32, view, view, view));
-    try std.testing.expectEqual(3, view.read(f32, 0));
-    try std.testing.expectEqual(0, view.read(f32, n - 1));
+    try run(.div, .float32, view, view, view);
+    try std.testing.expectEqual(1, view.read(f32, 0));
+    try std.testing.expect(std.math.isNan(view.read(f32, n - 1)));
 }
 
 test "mixed strided inputs and transposed destination" {

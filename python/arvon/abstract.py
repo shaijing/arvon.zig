@@ -5,6 +5,7 @@ from operator import index
 
 from . import _native
 from .tracing import Tracer, trace
+from .tree import tree_map
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,23 +74,22 @@ class _Shape(Tracer):
         return _Shape(self.data, self.frame)
 
 
-def eval_shape(fn, *inputs):
-    """Infer a pure Tensor function's output descriptors without running kernels."""
+def eval_shape(fn, *inputs, **kwargs):
+    """Infer a pure Tensor function's output tree without running kernels."""
 
-    def output(x):
-        if isinstance(x, (tuple, list)):
-            return type(x)(map(output, x))
-        if isinstance(x, dict):
-            return {key: output(value) for key, value in x.items()}
-        return AbstractValue.from_value(x)
+    def lift(x):
+        return _Shape(
+            AbstractValue.from_value(x),
+            frame,
+            x.strides if isinstance(x, _native.Tensor) else None,
+        )
+
+    # Shared keyword parameters such as dim or keepdim are static.
+    def keyword(x):
+        if isinstance(x, (_native.Tensor, AbstractValue, Tracer)):
+            return lift(x)
+        return x
 
     with trace("eval_shape") as frame:
-        args = (
-            _Shape(
-                AbstractValue.from_value(x),
-                frame,
-                x.strides if isinstance(x, _native.Tensor) else None,
-            )
-            for x in inputs
-        )
-        return output(fn(*args))
+        result = fn(*tree_map(lift, inputs), **tree_map(keyword, kwargs))
+        return tree_map(AbstractValue.from_value, result)

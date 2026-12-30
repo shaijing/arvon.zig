@@ -75,16 +75,23 @@ pub const Shape = extern struct {
     }
 
     pub fn broadcast(a: []const isize, b: []const isize, storage: ?*Axes) error{ IncompatibleShape, Overflow }!Shape {
-        const rank = @max(a.len, b.len);
+        return broadcastMany(&.{ a, b }, storage);
+    }
+
+    /// Fold dimensions before copying to storage. Callers may reuse a
+    /// high-rank input buffer for the result once all inputs have been read.
+    pub fn broadcastMany(shapes: []const []const isize, storage: ?*Axes) error{ IncompatibleShape, Overflow }!Shape {
+        var rank: usize = 0;
+        for (shapes) |sizes| rank = @max(rank, sizes.len);
         if (rank > max_rank) return error.Overflow;
-        var result: Axes = undefined;
-        for (0..rank) |i| {
-            const x = if (i < a.len) a[a.len - 1 - i] else 1;
-            const y = if (i < b.len) b[b.len - 1 - i] else 1;
-            if (x != y and x != 1 and y != 1) return error.IncompatibleShape;
-            result[rank - 1 - i] = if (x == 1) y else x;
+        var common: Axes = undefined;
+        @memset(common[0..rank], 1);
+        for (shapes) |sizes| {
+            for (common[rank - sizes.len .. rank], sizes) |*d, size| {
+                if (d.* == 1) d.* = size else if (size != 1 and d.* != size) return error.IncompatibleShape;
+            }
         }
-        return initCopy(result[0..rank], storage);
+        return initCopy(common[0..rank], storage);
     }
 };
 

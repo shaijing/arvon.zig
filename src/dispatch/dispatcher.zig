@@ -2,6 +2,7 @@
 //! All backend-specific calls cross the kernel registry boundary.
 const std = @import("std");
 const allocator = @import("../allocator.zig").allocator;
+const BroadcastPlan = @import("../core/broadcast.zig").BroadcastPlan;
 const Shape = @import("../core/shape.zig").Shape;
 const DType = @import("../dtype.zig").DType;
 const Buffer = @import("../core/view.zig").Buffer;
@@ -106,11 +107,6 @@ pub fn plan(comptime op: Operator, inputs: api.Inputs(op, Operand), out: ?Operan
     var call = try ExecutionPlan(op).prepare(inputs, out, options);
     errdefer call.deinit();
     try kernels.select(op, call.target.backend(), &call.query(), null);
-    // Validate the already-promoted Python divisor before allocating any CUDA
-    // output or temporary. A zero-dimensional device tensor stays on device.
-    if ((op == .div or op == .floor_div) and call.target == .cuda and call.types.weak == 1 and call.destination.layout().len() != 0) {
-        if (try inputs[1].view().readAs(f64, 0) == 0) return error.DivisionByZero;
-    }
     return call;
 }
 
@@ -160,7 +156,8 @@ pub fn ExecutionPlan(comptime op: Operator) type {
     const schema = P.schema;
     const n = P.arity;
     const casts_inputs = schema.autocast() != .none;
-    const derives = schema.kind == .binary or schema.kind == .mutation or casts_inputs;
+    const broadcasts = schema.kind == .binary or schema.kind == .mutation;
+    const derives = broadcasts or casts_inputs;
     return struct {
         const Self = @This();
         const Spill = struct {
@@ -214,19 +211,21 @@ pub fn ExecutionPlan(comptime op: Operator) type {
 
             var derived: if (derives) [n]?Layout else void = if (derives) @splat(null) else {};
             var layouts: [n]*const Layout = undefined;
-            inline for (inputs, 0..) |v, i| {
-                layouts[i] = v.layout;
-                if (derives) {
+            inline for (inputs, 0..) |v, i| layouts[i] = v.layout;
+            const broadcast = if (broadcasts) try BroadcastPlan(n).bindPrepared(result.result.shape, layouts, @splat(0));
+            if (derives) {
+                inline for (inputs, 0..) |v, i| {
                     const axes = if (spill) |s| &s.derived[i] else null;
                     if (casts_inputs) {
                         if (!target.resident()) derived[i] = autocast.plan(v.layout, result.types.inputs[i], axes);
-                    } else if (!std.mem.eql(isize, v.layout.dims(), result.result.dims())) {
-                        derived[i] = v.layout.broadcastTo(result.result.dims(), axes) orelse return error.Overflow;
+                    } else if (broadcast.expanded[i] != 0) {
+                        derived[i] = broadcast.apply(i, v.layout, axes);
                     }
                     if (derived[i]) |*l| layouts[i] = l;
                 }
             }
             const detail = switch (schema.kind) {
+                .binary => broadcast.repeated,
                 .reduction => ReductionPlan.initPrepared(layouts[0].*, options.axes, options.keep, result.result.dtype, if (spill) |s| &s.detail else null),
                 .matmul => MatmulPlan.initPrepared(layouts[0].*, layouts[1].*, result.result.dtype, result.result.dims(), if (spill) |s| &s.detail else null),
                 else => {},
@@ -356,6 +355,16 @@ test "moving a call keeps expanded layouts local and borrows unchanged layouts" 
     try std.testing.expect(moved.layout(0) == &a);
     try std.testing.expect(moved.layout(1) == &moved.derived[1].?);
     try std.testing.expectEqual(0, moved.layout(1).steps()[0]);
+    try std.testing.expectEqual([2]u32{ 0, 1 }, moved.detail);
+}
+
+test "kernel masks include inherited and newly broadcast axes" {
+    const lhs = Layout.vector(.float32, 3).broadcastTo(&.{ 4, 3 }, null).?;
+    const rhs = Layout.dense(.float32, &.{ 4, 1 }, null);
+    var call = try plan(.add, .{ testOperand(&lhs), testOperand(&rhs) }, null, .{});
+    defer call.deinit();
+    try std.testing.expect(call.layout(0) == &lhs);
+    try std.testing.expectEqual([2]u32{ 0b01, 0b10 }, call.query().detail.*);
 }
 
 test "call storage follows the operator schema" {

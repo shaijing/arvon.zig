@@ -5,40 +5,61 @@ const DType = @import("../dtype.zig").DType;
 const Layout = @import("../core/layout.zig").Layout;
 const Shape = @import("../core/shape.zig").Shape;
 
-pub fn infer(a: []const isize, b: []const isize, spill: ?*Shape.Axes) !Shape {
-    if (a.len == 0 or b.len == 0) return error.IncompatibleShape;
-    if (a.len > Shape.max_rank or b.len > Shape.max_rank) return error.Overflow;
-    const ka = a.len - 1;
-    const kb = b.len -| 2;
-    if (a[ka] != b[kb]) return error.IncompatibleShape;
-    var shape: Shape.Axes = undefined;
-    const batch = try Shape.broadcast(a[0..a.len -| 2], b[0..kb], &shape);
-    if (batch.rank <= Shape.inline_rank) @memcpy(shape[0..batch.rank], batch.dims());
-    var rank = batch.rank;
-    if (a.len > 1) {
-        shape[rank] = a[ka - 1];
-        rank += 1;
-    }
-    if (b.len > 1) {
-        shape[rank] = b[b.len - 1];
-        rank += 1;
-    }
-    return Shape.initCopy(shape[0..rank], spill);
-}
+const Batch = @import("../core/broadcast.zig").BroadcastPlan(2);
 
-// The final matrix axes are absent from the batch iterators. Build each
-// iterator directly, so removing axes never changes how the source stores
-// its dimensions when the projected rank crosses the inline limit.
-fn batchLayout(src: *const Layout, batch: []const isize, spill: ?*Layout.Spill) Layout {
-    const rank = src.shape.rank -| 2;
-    const pad = batch.len - rank;
-    var steps: Shape.Axes = undefined;
-    @memset(steps[0..pad], 0);
-    for (src.dims()[0..rank], src.steps()[0..rank], batch[pad..], pad..) |d, step, size, i| {
-        std.debug.assert(d == size or d == 1);
-        steps[i] = if (d == size) step else 0;
+/// A vector contributes only its contraction axis. Its missing row/column
+/// has extent one during GEMM and disappears from the logical result.
+pub const MatmulSpec = struct {
+    lhs_vector: bool,
+    rhs_vector: bool,
+    batch_rank: usize,
+    rows: usize,
+    cols: usize,
+    inner: usize,
+
+    pub fn init(a: []const isize, b: []const isize) !MatmulSpec {
+        if (a.len == 0 or b.len == 0) return error.IncompatibleShape;
+        if (a.len > Shape.max_rank or b.len > Shape.max_rank) return error.Overflow;
+        const k = a[a.len - 1];
+        if (k != b[b.len -| 2]) return error.IncompatibleShape;
+        const m = if (a.len == 1) 1 else a[a.len - 2];
+        const n = if (b.len == 1) 1 else b[b.len - 1];
+        if (k < 0 or m < 0 or n < 0) return error.IncompatibleShape;
+        return .{
+            .lhs_vector = a.len == 1,
+            .rhs_vector = b.len == 1,
+            .batch_rank = @max(a.len, b.len) -| 2,
+            .rows = @intCast(m),
+            .cols = @intCast(n),
+            .inner = @intCast(k),
+        };
     }
-    return Layout.fromSlices(src.dtype, batch, steps[0..batch.len], src.offset, spill);
+
+    fn coreRanks(self: MatmulSpec) [2]usize {
+        return .{ if (self.lhs_vector) 1 else 2, if (self.rhs_vector) 1 else 2 };
+    }
+
+    fn output(self: MatmulSpec, a: []const isize, b: []const isize, spill: ?*Shape.Axes) !Shape {
+        var shape: Shape.Axes = undefined;
+        const core = self.coreRanks();
+        const batch = try Batch.infer(.{ a[0 .. a.len - core[0]], b[0 .. b.len - core[1]] }, &shape);
+        if (batch.rank <= Shape.inline_rank) @memcpy(shape[0..batch.rank], batch.dims());
+        var rank = self.batch_rank;
+        if (!self.lhs_vector) {
+            shape[rank] = @intCast(self.rows);
+            rank += 1;
+        }
+        if (!self.rhs_vector) {
+            shape[rank] = @intCast(self.cols);
+            rank += 1;
+        }
+        return Shape.initCopy(shape[0..rank], spill);
+    }
+};
+
+pub fn infer(a: []const isize, b: []const isize, spill: ?*Shape.Axes) !Shape {
+    const spec = try MatmulSpec.init(a, b);
+    return spec.output(a, b, spill);
 }
 
 pub const Plan = struct {
@@ -61,37 +82,37 @@ pub const Plan = struct {
     right_step: isize,
 
     pub fn init(a: Layout, b: Layout, spill: ?*Spill) !Plan {
-        const shape = try infer(a.dims(), b.dims(), if (spill) |s| &s.shape else null);
+        const spec = try MatmulSpec.init(a.dims(), b.dims());
+        const shape = try spec.output(a.dims(), b.dims(), if (spill) |s| &s.shape else null);
         const dtype = try @import("../dispatch/promotion.zig").matmul(a.dtype, b.dtype);
         _ = Shape.count(shape.dims(), dtype.width()) orelse return error.Overflow;
-        return makePlan(a, b, dtype, shape, spill);
+        return makePlan(spec, a, b, dtype, shape, spill);
     }
 
     /// The frontend has validated dimensions and chosen a result dtype.
     /// The two batch iterators are temporary addressing descriptors, never
     /// the source of the logical operand types.
     pub fn initPrepared(a: Layout, b: Layout, dtype: DType, dims_: []const isize, spill: ?*Spill) Plan {
+        const spec = MatmulSpec.init(a.dims(), b.dims()) catch unreachable;
         const shape = Shape.copy(dims_, if (spill) |s| &s.shape else null);
-        return makePlan(a, b, dtype, shape, spill);
+        return makePlan(spec, a, b, dtype, shape, spill);
     }
 
-    fn makePlan(a: Layout, b: Layout, dtype: DType, shape: Shape, spill: ?*Spill) Plan {
-        const m = a.shape.rank > 1;
-        const n = b.shape.rank > 1;
+    fn makePlan(spec: MatmulSpec, a: Layout, b: Layout, dtype: DType, shape: Shape, spill: ?*Spill) Plan {
+        const prefix = Shape.init(shape.dims()[0..spec.batch_rank]) catch unreachable;
+        const batch = Batch.bindPrepared(prefix, .{ &a, &b }, spec.coreRanks()) catch unreachable;
         const ka = a.shape.rank - 1;
         const kb = b.shape.rank -| 2;
-        const batch_rank = @max(a.shape.rank -| 2, kb);
-        const batch = shape.dims()[0..batch_rank];
         return .{
-            .left = batchLayout(&a, batch, if (spill) |s| &s.left else null),
-            .right = batchLayout(&b, batch, if (spill) |s| &s.right else null),
+            .left = batch.apply(0, &a, if (spill) |s| &s.left else null),
+            .right = batch.apply(1, &b, if (spill) |s| &s.right else null),
             .shape = shape,
             .dtype = dtype,
-            .rows = if (m) @intCast(a.dims()[ka - 1]) else 1,
-            .cols = if (n) @intCast(b.dims()[kb + 1]) else 1,
-            .inner = @intCast(a.dims()[ka]),
-            .row_step = if (m) a.steps()[ka - 1] else 0,
-            .col_step = if (n) b.steps()[kb + 1] else 0,
+            .rows = spec.rows,
+            .cols = spec.cols,
+            .inner = spec.inner,
+            .row_step = if (spec.lhs_vector) 0 else a.steps()[ka - 1],
+            .col_step = if (spec.rhs_vector) 0 else b.steps()[kb + 1],
             .left_step = a.steps()[ka],
             .right_step = b.steps()[kb],
         };

@@ -24,6 +24,7 @@ class Primitive:
 
     slot: str | None = None
     arity: int = 1
+    batch_rule: str = "forbidden"
 
     @property
     def coverage(self):

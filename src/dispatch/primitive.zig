@@ -1,6 +1,7 @@
 //! Built-in frontend declarations. Append new IDs without renumbering existing ones.
 //! The same schema drives runtime metadata and comptime specialization.
 pub const Kind = enum { binary, unary, reduction, matmul, mutation };
+pub const BatchRule = enum { elementwise, reduction, contraction, forbidden };
 pub const Promotion = enum { standard, floating, preserve, magnitude, reduction };
 pub const Slot = enum { add, subtract, multiply, true_divide, floor_divide, matrix_multiply, negative, absolute };
 
@@ -27,6 +28,15 @@ pub const Schema = struct {
         return switch (mode) {
             .functional, .out => self.kind != .mutation,
             .inplace => self.kind == .binary or self.kind == .mutation or self.kind == .unary,
+        };
+    }
+
+    pub fn batchRule(self: Schema) BatchRule {
+        return switch (self.kind) {
+            .unary, .binary => .elementwise,
+            .reduction => .reduction,
+            .matmul => .contraction,
+            .mutation => .forbidden,
         };
     }
 

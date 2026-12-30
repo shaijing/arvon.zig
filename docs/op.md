@@ -172,6 +172,9 @@ pub const Storage = union(enum) {
 
 [promotion.resolve](../src/dispatch/promotion.zig) 根据 Schema、输入 aval 和精度策略生成 `TypePlan(arity)`。其中 `inputs` 记录有效输入类型，`weak` 是弱标量下标或 `null`，`compute` 和 `accumulator` 描述计算及累加精度，`result` 指定结果存储类型。Meta、真实执行和 `out=` 校验共享同一份规则。
 
+[`BroadcastPlan(N)`](../src/core/broadcast.zig) 按尾轴对齐输入。形状推导只读取维度，绑定布局时再记录前导补维数和每个输入的 32 位重复轴掩码。最低位表示第一个轴，已有的零步长也参与判断。矩阵乘法通过 `MatmulSpec` 排除核心维度后复用同一计划。
+CPU 和 CUDA 共享[相邻维度合并规则](../src/core/iteration.zig)。CPU 按输出步长排列轴，CUDA 描述符按紧凑输入的逻辑顺序计算步长。只有所有输入跨轴时的地址变化都连续，才会合并维度。
+
 [DType.promote](../src/dtype.zig) 使用编译期生成的二维类型提升表。生成时检查提升的对称性和同类型提升结果。弱标量、真除法等算子规则在提升策略中单独处理。二元调用至多有一个弱标量，绑定层按计划解包它，并在 `Operand.scalar_dtype` 保存原 Python 数值类型供推导复核。
 
 | 决策 | 规则 |
@@ -255,7 +258,9 @@ flowchart TD
 
 `batch` 和 `vmap` 使用 [tracing.py](../python/arvon/tracing.py) 中的上下文栈维护映射层级。每次调用都创建独立的帧，退出或抛出异常时恢复父层。逃逸出对应作用域的 tracer 不能继续参与计算。
 
-[batching.py](../python/arvon/batching.py) 将映射轴移动到首位。二元运算在映射轴之后补齐广播维度，归约只处理函数可见的轴。矩阵乘法先处理向量升维，保留映射轴作为批次维。嵌套时每层只解释自己的轴，并将操作交给父层或原生算子。
+[batching.py](../python/arvon/batching.py) 将映射轴移动到首位。`Schema.batchRule()` 在编译期生成原语的 `batch_rule`。逐元素规则用一个视图在映射轴之后补齐所需的单例维度。归约复用原生轴解析逻辑，`AxisMap` 将函数可见的逻辑轴转换成物理轴，并在视图操作中保护隐藏的前导轴。矩阵乘法复用 `MatmulSpec` 判断向量升维，保留映射轴作为批次维。写入型原语禁止映射。嵌套时每层只解释自己的轴，并将操作交给父层或原生算子。
+
+[tree.py](../python/arvon/tree.py) 在 `eval_shape` 与 `batch` 之间共享字典、元组和列表的展开与还原。映射轴可以按叶子指定，也可以给一棵子树指定一个共同的轴。所有映射轴严格等长，`in_axes=None` 对应的输入和关键字参数在本层共享。给定正数 `chunk_size` 后，首块决定各输出叶子的形状、设备和类型，解释器分配最终输出并逐块写入，只保留当前块的中间结果。非映射输出指定 `out_axes=None` 时返回首块的共享值。空批次及抽象求值都执行一次完整映射。
 
 ### 5.2 混合精度
 
@@ -360,7 +365,7 @@ finally:
 
 ### 6.5 异步执行、缓存与可观测性
 
-同一主上下文内，自有 CUDA 张量的逐元素运算、归约、矩阵乘法和设备内复制通常在提交后返回。执行上下文选择设备与当前流，CUDA 计算库共享这条流，跨流访问由存储上的事件排序。主机传输、读取数值、除零检查、DLPack 交接和使用外部缓冲区时可能等待完成。异步错误可能在后续调用或显式同步时报告，计时前后应调用 `arvon.cuda_synchronize(device=0)`。详见[异步执行与显存缓存](cuda.md#异步执行与显存缓存)。
+同一主上下文内，自有 CUDA 张量的逐元素运算、归约、矩阵乘法和设备内复制通常在提交后返回。执行上下文选择设备与当前流，CUDA 计算库共享这条流，跨流访问由存储上的事件排序。主机传输、读取数值、整数范围检查、DLPack 交接和使用外部缓冲区时可能等待完成。异步错误可能在后续调用或显式同步时报告，计时前后应调用 `arvon.cuda_synchronize(device=0)`。详见[异步执行与显存缓存](cuda.md#异步执行与显存缓存)。
 
 - [CUDA 显存缓存](../src/runtime/cuda/memory.zig) 只复用设备、主上下文和容量等级一致的块。`arvon.cuda_memory_stats()` 汇总自有张量和临时工作区的已用、缓存字节及命中信息。`arvon.empty_cache()` 释放空闲块和句柄，仍被引用的存储继续有效。
 

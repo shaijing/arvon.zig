@@ -1,7 +1,6 @@
 //! cuTENSOR permutation/broadcast plans and NPP signal operations.
 const std = @import("std");
 const cuda = @import("../../runtime/cuda.zig");
-const Layout = @import("../../core/layout.zig").Layout;
 const Shape = @import("../../core/shape.zig").Shape;
 const DType = @import("../../dtype.zig").DType;
 const Operator = @import("../../dispatch/primitive.zig").Operator;
@@ -69,6 +68,8 @@ pub fn unary(scope: cuda.Scope, lease: *?Lease, op: Unary, dtype: DType, n: usiz
 
 // cuTENSOR assigns a mode to each output axis. Omitting the mode from
 // either input repeats its values without allocating the expanded shape.
+pub const Axis = @import("../../core/iteration.zig").Axis(2);
+
 pub const Broadcast = struct {
     dtype: DType,
     multiply: bool,
@@ -76,17 +77,13 @@ pub const Broadcast = struct {
     extents: [Shape.max_rank]i64 = @splat(0),
     mask: [2]u32 = .{ 0, 0 },
 
-    pub fn init(op: Operator, dtype: DType, a: *const Layout, b: *const Layout) Broadcast {
-        var spec = Broadcast{ .dtype = dtype, .multiply = op == .mul };
-        for (0..a.dims().len) |i| {
-            const axis = a.dims().len - 1 - i;
-            const dim = a.dims()[axis];
-            if (dim == 1) continue;
-            spec.extents[spec.rank] = dim;
-            inline for (.{ a, b }, 0..) |l, j| {
-                if (l.steps()[axis] != 0) spec.mask[j] |= @as(u32, 1) << @intCast(spec.rank);
+    pub fn init(op: Operator, dtype: DType, axes: []const Axis) Broadcast {
+        var spec = Broadcast{ .dtype = dtype, .multiply = op == .mul, .rank = axes.len };
+        for (axes, 0..) |axis, i| {
+            spec.extents[i] = @intCast(axis.len);
+            inline for (axis.step, 0..) |step, j| {
+                if (step != 0) spec.mask[j] |= @as(u32, 1) << @intCast(i);
             }
-            spec.rank += 1;
         }
         return spec;
     }
@@ -175,14 +172,6 @@ pub fn absolute(scope: cuda.Scope, dtype: DType, n: usize, x: Ptr, dst: Ptr) Err
     try check(if (dtype == .float64) api.nppsAddC_64f_I_Ctx(0, dst, n, ctx) else api.nppsAddC_32f_I_Ctx(0, dst, n, ctx));
 }
 
-pub fn divide(scope: cuda.Scope, dtype: DType, n: usize, x: Ptr, y: Ptr, dst: Ptr) Error!void {
-    const api = cuda.bindings.get(.npps) catch return error.NppUnavailable;
-    const ctx = try context(scope);
-    // NPP divides its second operand by its first.
-    const div = if (dtype == .float64) api.nppsDiv_64f_Ctx else api.nppsDiv_32f_Ctx;
-    try check(div(y, x, dst, n, ctx));
-}
-
 fn scalarOp(comptime F: type, api: *const cuda.bindings.Npps, op: Operator, index: usize) ?*const fn (*const anyopaque, F, Handle, usize, cuda.bindings.NppContext) callconv(.c) c_int {
     const suffix = if (F == f64) "_64f_Ctx" else "_32f_Ctx";
     return switch (op) {
@@ -205,7 +194,7 @@ pub fn directScalar(comptime op: Operator, dtype: DType, index: usize) bool {
 
 const View = @import("../../core/view.zig").View;
 
-pub fn weakValue(comptime T: type, host: View(.cuda)) Error!T {
+fn weakValue(comptime T: type, host: View(.cuda)) Error!T {
     std.debug.assert(host.data.location == .cpu);
     const scalar_view = View(.cpu){ .layout = host.layout, .data = @ptrCast(host.data.handle) };
     return scalar_view.readAs(T, 0);

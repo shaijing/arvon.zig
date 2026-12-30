@@ -26,7 +26,7 @@ pub fn primitives(_: Obj, _: Obj) callconv(.c) Obj {
             }
         }
         const row = py.Py_BuildValue(
-            "(ssssssOOOzi)",
+            "(ssssssOOOzis)",
             p.name.ptr,
             @tagName(p.kind).ptr,
             @tagName(p.promotion).ptr,
@@ -38,6 +38,7 @@ pub fn primitives(_: Obj, _: Obj) callconv(.c) Obj {
             support,
             if (p.slot) |slot| @as([*c]const u8, @tagName(slot).ptr) else @as([*c]const u8, null),
             @as(c_int, @intCast(p.arity())),
+            @tagName(comptime p.batchRule()).ptr,
         );
         if (row == null or py.PyTuple_SetItem(result, i, row) != 0) {
             pyz.decref(result);

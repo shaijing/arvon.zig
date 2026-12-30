@@ -55,23 +55,48 @@ const Operand = struct {
     }
 };
 
-// For irregular or broadcast batches, keep the actual byte positions and
-// issue a single GEMM per batch. Uniform strides include padded matrices.
-fn batchStride(layout: *const Layout, fallback: usize) ?usize {
-    if (layout.len() <= 1) return fallback;
-    const width: isize = @intCast(layout.dtype.width());
-    const step = layout.position(1) - layout.offset;
-    if (step <= 0 or @mod(step, width) != 0) return null;
-    var expected: i128 = step;
-    var i = layout.dims().len;
-    while (i > 0) {
-        i -= 1;
-        if (layout.dims()[i] == 1) continue;
-        if (layout.steps()[i] != expected) return null;
-        expected *= layout.dims()[i];
+// A contiguous run of rows sharing a right operand is a single larger
+// matrix. Outside that run, group the largest suffix with affine offsets
+// in both operands. Only irregular outer axes need separate submissions.
+const Batch = struct {
+    fold: usize = 1,
+    group: usize = 1,
+    stride_a: i64 = 0,
+    stride_b: i64 = 0,
+
+    fn init(plan: *const matrix.Plan, transpose: c_int, ld: c_int) Batch {
+        const dims = plan.left.dims();
+        const left = plan.left.steps();
+        const right = plan.right.steps();
+        const width: isize = @intCast(plan.dtype.width());
+        var batch = Batch{};
+        var i = dims.len;
+        while (i > 0) {
+            i -= 1;
+            const size: usize = @intCast(dims[i]);
+            if (size == 1) continue;
+            // Operand.prepare guarantees element-aligned batch strides.
+            const x = @divExact(left[i], width);
+            const y = @divExact(right[i], width);
+            if (x < 0 or y < 0) break;
+            const rows = plan.rows * batch.fold;
+            if (batch.group == 1 and y == 0 and transpose == 0 and
+                @as(i128, ld) * rows == x and
+                size <= std.math.maxInt(c_int) / rows)
+            {
+                batch.fold *= size;
+                continue;
+            }
+            if (batch.group == 1) {
+                batch.stride_a = x;
+                batch.stride_b = y;
+            } else if (x != @as(i128, batch.stride_a) * batch.group or
+                y != @as(i128, batch.stride_b) * batch.group) break;
+            batch.group *= size;
+        }
+        return batch;
     }
-    return @intCast(@divExact(step, width));
-}
+};
 
 pub fn runResident(ctx: *const cuda.ExecutionContext, dst: CudaView, a: CudaView, b: CudaView) Error!void {
     const scope = ctx.scope;
@@ -116,47 +141,113 @@ fn submit(scope: cuda.Scope, api: *const blas.Api, lease: blas.Lease, plan: *con
         .float64 => .f64,
         else => return error.InvalidOperation,
     };
-    const m = std.math.cast(c_int, plan.rows) orelse return error.Overflow;
+    const batch = Batch.init(plan, a.transpose, a.ld);
+    const m = std.math.cast(c_int, plan.rows * batch.fold) orelse return error.Overflow;
     const k = std.math.cast(c_int, plan.inner) orelse return error.Overflow;
     const n = std.math.cast(c_int, plan.cols) orelse return error.Overflow;
-    // Constant non-zero batch strides permit one launch. Broadcast axes
-    // may repeat inputs in an irregular pattern, so reuse uploaded matrices
-    // by offset for those batches instead of expanding either operand.
-    const batches = plan.left.len();
-    const step_a = batchStride(&plan.left, plan.rows * plan.inner);
-    const step_b = batchStride(&plan.right, plan.inner * plan.cols);
-    const stride_a = step_a orelse plan.rows * plan.inner;
-    const stride_b = step_b orelse plan.inner * plan.cols;
-    const stride_c = plan.rows * plan.cols;
-    const regular = step_a != null and step_b != null;
-    const group = if (regular) @min(batches, std.math.maxInt(c_int)) else 1;
-    var i: usize = 0;
-    while (i < batches) : (i += group) {
-        const count: c_int = @intCast(@min(group, batches - i));
-        const ai = a.ptr + @as(usize, @intCast(plan.left.position(i)));
-        const bi = b.ptr + @as(usize, @intCast(plan.right.position(i)));
-        const ci = dc + i * stride_c * plan.dtype.width();
-        // Row-major C = A @ B is the column-major C^T = B^T @ A^T.
-        // Half and BF16 use float32 coefficients and accumulation.
-        switch (dtype) {
-            inline else => |d| {
-                const Acc = if (d == .f64) f64 else f32;
-                const alpha: Acc = 1;
-                const beta: Acc = 0;
-                const compute: cuda.bindings.Compute = switch (d) {
-                    .f64 => .f64,
-                    .f32 => switch (cuda.precision) {
-                        .highest => .f32,
-                        .high => .fast_tf32,
-                        .medium => .fast_bf16,
-                    },
-                    else => .f32,
-                };
-                if (batches == 1 and try @import("cublaslt.zig").tryRun(scope, .{ .m = n, .n = m, .k = k, .ta = b.transpose, .tb = a.transpose, .lda = b.ld, .ldb = a.ld, .dtype = d, .compute = compute }, bi, ai, ci, &alpha, &beta)) return;
-                if (api.cublasGemmStridedBatchedEx(lease.handle, b.transpose, a.transpose, n, m, k, &alpha, bi, d, b.ld, @intCast(stride_b), ai, d, a.ld, @intCast(stride_a), &beta, ci, d, n, @intCast(stride_c), count, compute, -1) != 0) return error.CudaFailure;
-            },
+    const batches = plan.left.len() / batch.fold;
+    const stride_c = plan.rows * batch.fold * plan.cols;
+    const shared = batch.stride_a == 0 or batch.stride_b == 0;
+    const compute: cuda.bindings.Compute = switch (dtype) {
+        .f64 => .f64,
+        .f32 => switch (cuda.precision) {
+            .highest => .f32,
+            .high => .fast_tf32,
+            .medium => .fast_bf16,
+        },
+        else => .f32,
+    };
+    // Row-major C = A @ B is the column-major C^T = B^T @ A^T.
+    // Half and BF16 use float32 coefficients and accumulation.
+    const single: f32 = 1;
+    const one: f64 = 1;
+    const alpha: *const anyopaque = if (dtype == .f64) &one else &single;
+    const zero: f64 = 0;
+    const beta = &zero;
+
+    // Only stage pointers when no inner axes can be grouped. Prefer a
+    // handful of direct calls for short batches and during graph capture.
+    const irregular = batch.group == 1 and batches >= 8 and batches <= blas.PointerTable.limit;
+    if (irregular and !cuda.isCapturing()) {
+        if (api.cublasGemmBatchedEx) |gemm| {
+            const size = @sizeOf(usize) * batches;
+            const alloc = @import("../../allocator.zig").allocator;
+            const ptrs = try alloc.alloc(usize, 3 * batches);
+            defer alloc.free(ptrs);
+            for (0..batches) |i| {
+                ptrs[i] = @intFromPtr(b.ptr) + @as(usize, @intCast(plan.right.position(i * batch.fold)));
+                ptrs[batches + i] = @intFromPtr(a.ptr) + @as(usize, @intCast(plan.left.position(i * batch.fold)));
+                ptrs[2 * batches + i] = @intFromPtr(dc) + i * stride_c * plan.dtype.width();
+            }
+            if (try blas.PointerTable.acquire(scope, lease, std.mem.sliceAsBytes(ptrs))) |table| {
+                const block = try cuda.memory.Block.allocate(scope, size * 3);
+                defer block.release();
+                const ptr = block.ptr;
+                try lease.stream.copyAsync(ptr, table.host.bytes.ptr, size * 3, .upload);
+                try table.done.record(lease.stream);
+                switch (gemm(lease.handle, b.transpose, a.transpose, n, m, k, alpha, ptr, dtype, b.ld, ptr + size, dtype, a.ld, beta, ptr + 2 * size, dtype, n, @intCast(batches), compute, -1)) {
+                    0 => return,
+                    8, 15 => {}, // ARCH_MISMATCH or NOT_SUPPORTED, use classic GEMM.
+                    else => return error.CudaFailure,
+                }
+            }
         }
     }
+    var i: usize = 0;
+    while (i < batches) {
+        // Never cross a group boundary, even if the cuBLAS batch count
+        // limit splits the group or an unaligned input needs a fallback.
+        const remaining = batch.group - i % batch.group;
+        var count: c_int = @intCast(@min(remaining, std.math.maxInt(c_int)));
+        const ai = a.ptr + @as(usize, @intCast(plan.left.position(i * batch.fold)));
+        const bi = b.ptr + @as(usize, @intCast(plan.right.position(i * batch.fold)));
+        const ci = dc + i * stride_c * plan.dtype.width();
+        if (batches == 1 or (shared and count > 1)) {
+            if (try @import("cublaslt.zig").tryRun(scope, .{
+                .m = n,
+                .n = m,
+                .k = k,
+                .ta = b.transpose,
+                .tb = a.transpose,
+                .lda = b.ld,
+                .ldb = a.ld,
+                .dtype = dtype,
+                .compute = compute,
+                .batch = count,
+                .stride_a = batch.stride_b,
+                .stride_b = batch.stride_a,
+            }, bi, ai, ci, alpha, beta)) {
+                i += @intCast(count);
+                continue;
+            }
+            // Classic strided GEMM requires nonzero input strides.
+            count = 1;
+        }
+        const stride_b = if (count == 1) @as(i64, k) * n else batch.stride_b;
+        const stride_a = if (count == 1) @as(i64, m) * k else batch.stride_a;
+        if (api.cublasGemmStridedBatchedEx(lease.handle, b.transpose, a.transpose, n, m, k, alpha, bi, dtype, b.ld, stride_b, ai, dtype, a.ld, stride_a, beta, ci, dtype, n, @intCast(stride_c), count, compute, -1) != 0) return error.CudaFailure;
+        i += @intCast(count);
+    }
+}
+
+test "shared weights fold consecutive left rows before grouping outer batches" {
+    const a = Layout.dense(.float32, &.{ 4, 6, 8, 5 }, null);
+    const shared = Layout.dense(.float32, &.{ 5, 7 }, null);
+    const full = try matrix.Plan.init(a, shared, null);
+    try std.testing.expectEqual(24, Batch.init(&full, 0, 5).fold);
+
+    const b = Layout.dense(.float32, &.{ 4, 1, 5, 7 }, null);
+    const partial = try matrix.Plan.init(a, b, null);
+    const folded = Batch.init(&partial, 0, 5);
+    try std.testing.expectEqual(6, folded.fold);
+    try std.testing.expectEqual(4, folded.group);
+    try std.testing.expectEqual(240, folded.stride_a);
+    try std.testing.expectEqual(35, folded.stride_b);
+
+    const transposed = Batch.init(&partial, 1, 8);
+    try std.testing.expectEqual(1, transposed.fold);
+    try std.testing.expectEqual(6, transposed.group);
+    try std.testing.expectEqual(0, transposed.stride_b);
 }
 
 // Test fixtures explicitly transfer inputs and results around the device call.

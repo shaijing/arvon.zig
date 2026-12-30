@@ -34,9 +34,9 @@ class DispatchModeTests(unittest.TestCase):
             self.assertEqual(out.tolist(), [[5]])
             with arvon.autocast(None):
                 self.assertEqual((x @ x.T).dtype, "float32")
-            with self.assertRaises(ZeroDivisionError), arvon.autocast("float16"):
+            with self.assertRaisesRegex(RuntimeError, "exit"), arvon.autocast("float16"):
                 self.assertEqual((x @ x.T).dtype, "float16")
-                x.div(0)
+                raise RuntimeError("exit")
             self.assertEqual((x @ x.T).dtype, "bfloat16")
             self.assertEqual((x + x).dtype, "float32")
         self.assertEqual((x @ x.T).dtype, "float32")

@@ -1,8 +1,10 @@
 """Batching interpreter. Only the tracer sees a hidden leading dimension."""
 
 from functools import wraps
+from operator import index
 
-from ._native import Tensor, _view
+from . import _native
+from ._native import Tensor
 from .tracing import (
     Tracer,
     _axis,
@@ -11,8 +13,10 @@ from .tracing import (
     is_tracer,
     require_rule,
     trace,
+    transform_frame,
     validate_result,
 )
+from .tree import tree_flatten, tree_unflatten
 
 
 def _move(x, src, dst):
@@ -23,35 +27,57 @@ def _move(x, src, dst):
     return x.permute(order)
 
 
-def _align(x, rank, frame):
-    # Pad inside the hidden batch axis for normal right-aligned broadcasting.
+def _view(x, name, args, kwargs, hidden):
+    if is_tracer(x):
+        return _dispatch((x,), "_apply_view", name, (args, kwargs, hidden))
+    return _native._view(x, name, args, kwargs, hidden)
+
+
+def _align(x, rank, frame, column=False):
     if not at_level(x, frame):
         return x
-    data = x.data
-    for _ in range(rank - x.ndim):
-        data = data.unsqueeze(1)
-    return data
+    if rank == x.ndim:
+        return x.data
+    return _view(x.data, "pad", (rank, column), {}, 1)
 
 
-def _contract(op, a, b, frame):
-    # Lift vectors to one-row / one-column matrices so the mapped dimension
-    # never participates in a contraction, including vector-vector dot.
-    if not a.ndim or not b.ndim:
-        raise ValueError("matmul requires at least one logical dimension")
-    left, right = a.ndim == 1, b.ndim == 1
-    rank = max(a.ndim, b.ndim, 2)
-    a = _align(a, rank, frame)
-    b = _align(b, rank - int(right), frame)
-    if left and a.ndim == 1:
-        a = a.unsqueeze(-2)
-    if right:
-        b = b.unsqueeze(-1)
-    result = op(a, b)
+def _elementwise(op, args, frame, params):
+    rank = max(getattr(x, "ndim", 0) for x in args)
+    return op(*(_align(x, rank, frame) for x in args))
+
+
+def _contract(op, args, frame, params):
+    a, b = args
+    rank, left, right = _native._batch_matmul(a.shape, b.shape)
+    # Shared vectors need only their missing row/column, mapped operands
+    # additionally need padding between the mapping and matrix axes.
+    x = a.unsqueeze(-2) if left and not at_level(a, frame) else _align(a, rank, frame)
+    y = (
+        b.unsqueeze(-1)
+        if right and not at_level(b, frame)
+        else _align(b, rank, frame, right)
+    )
+    result = op(x, y)
     if left:
         result = result.squeeze(-2)
     if right:
         result = result.squeeze(-1)
     return result
+
+
+def _reduce(op, args, frame, params):
+    (x,) = args
+    axes = _native._batch_reduction(x.ndim, params["dim"])
+    if not x.ndim:
+        return op(x.data.unsqueeze(1), dim=axes)
+    return op(x.data, dim=axes, keepdim=params["keepdim"])
+
+
+_RULES = {
+    "elementwise": _elementwise,
+    "contraction": _contract,
+    "reduction": _reduce,
+}
 
 
 class _Batch(Tracer):
@@ -83,44 +109,14 @@ class _Batch(Tracer):
         return mapped
 
     def _process(self, op, args, params):
-        a = args[0]
-        if op.kind == "unary":
-            result = op(a.data)
-        elif op.kind == "binary":
-            rank = max(getattr(x, "ndim", 0) for x in args)
-            result = op(*(_align(x, rank, self.frame) for x in args))
-        elif op.kind == "matmul":
-            result = _contract(op, *args, self.frame)
-        elif op.kind == "reduction":
-            dim = params["dim"]
-            keep = params["keepdim"]
-            axes = (
-                dim
-                if isinstance(dim, (tuple, list))
-                else (() if dim is None else (dim,))
-            )
-            if not a.ndim:
-                for axis in axes:
-                    _axis(axis, 1)
-                if len(axes) > 1:
-                    raise ValueError("duplicate reduction dimension")
-                result = op(a.data.unsqueeze(1), dim=1)
-            else:
-                axes = tuple(_axis(i, a.ndim) + 1 for i in axes or range(a.ndim))
-                result = op(a.data, dim=axes, keepdim=bool(keep))
-        else:
-            raise TypeError("mutation cannot be batched")
-        return self._wrap(result)
+        rule = _RULES.get(op.batch_rule)
+        if rule is None:
+            raise TypeError(f"{op.name} cannot be batched")
+        return self._wrap(rule(op, args, self.frame, params))
 
     def _apply_view(self, name, _, params):
         args, kwargs, hidden = params
-        if is_tracer(self.data):
-            result = _dispatch(
-                (self.data,), "_apply_view", name, (args, kwargs, hidden + 1)
-            )
-        else:
-            result = _view(self.data, name, args, kwargs, hidden + 1)
-        return self._wrap(result)
+        return self._wrap(_view(self.data, name, args, kwargs, hidden + 1))
 
     def astype(self, dtype):
         return self._wrap(self.data.astype(dtype))
@@ -129,54 +125,132 @@ class _Batch(Tracer):
         return self._wrap(self.data.copy())
 
 
-def batch(fun, in_axes=0, out_axes=0):
-    """Map a pure Tensor function over an axis using the native batched kernels."""
+def _inputs(args, in_axes):
+    leaves, spec = tree_flatten(args)
+    if len(args) == 1 and isinstance(in_axes, dict):
+        in_axes = (in_axes,)
+    mapped = []
+    size = None
+    for i, (x, axis) in enumerate(zip(leaves, spec.axes(in_axes), strict=True)):
+        if axis is None:
+            continue
+        if not isinstance(x, (Tensor, Tracer)):
+            raise TypeError("mapped inputs must be Tensors")
+        data = _move(x, _axis(axis, x.ndim), 0)
+        if size is not None and data.shape[0] != size:
+            raise ValueError("mapped axes must have equal sizes")
+        size = data.shape[0]
+        leaves[i] = data
+        mapped.append(i)
+    if size is None:
+        raise ValueError("batch needs a mapped axis")
+    return leaves, spec, mapped, size
+
+
+def _unwrap(y, axis, frame, size):
+    if at_level(y, frame):
+        if axis is None:
+            raise ValueError("a mapped output needs an output axis")
+        return y.data
+    if axis is None:
+        return y
+    if not isinstance(y, (Tensor, Tracer)):
+        shape_frame = transform_frame("eval_shape")
+        if shape_frame is not None:
+            from .abstract import AbstractValue, _Shape
+
+            y = _Shape(AbstractValue.from_value(y), shape_frame)
+        else:
+            y = Tensor(y)
+    return y.expand(size, *y.shape)
+
+
+def _physical(y):
+    # Chunk writes bypass transforms only for private, newly allocated
+    # destinations. Any outer mappings remain on the returned value.
+    frames = []
+    while isinstance(y, _Batch):
+        frames.append(y.frame)
+        y = y.data
+    return y, frames
+
+
+def _append(dst, y, start, stop, size):
+    src, frames = _physical(y)
+    axis = len(frames)
+    if src.shape[axis] != stop - start:
+        raise ValueError("unexpected batch chunk length")
+    if dst is None:
+        out = _native._batch_empty(src, axis, size)
+        dst = out
+        for frame in reversed(frames):
+            dst = _Batch(dst, frame)
+    else:
+        out, previous = _physical(dst)
+        if (
+            frames != previous
+            or src.dtype != out.dtype
+            or src.device != out.device
+            or src.shape[:axis] != out.shape[:axis]
+            or src.shape[axis + 1 :] != out.shape[axis + 1 :]
+        ):
+            raise ValueError("inconsistent batch chunk outputs")
+    out[(slice(None),) * axis + (slice(start, stop),)] = src
+    return dst
+
+
+def batch(fun, in_axes=0, out_axes=0, *, chunk_size=None):
+    """Map a pure Tensor function over positional inputs.
+
+    Axis specifications can mirror nested tuple, list and dict inputs or
+    outputs. None marks shared leaves. Keyword arguments are passed through
+    unchanged. A positive chunk_size bounds intermediate batch lengths.
+    """
+    if chunk_size is not None:
+        chunk_size = index(chunk_size)
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
 
     @wraps(fun)
-    def mapped(*args):
-        with trace("batch") as frame:
-            return apply(frame, args)
-
-    def apply(frame, args):
-        axes = in_axes if isinstance(in_axes, (tuple, list)) else (in_axes,) * len(args)
-        size = None
-        inputs = []
-        for x, axis in zip(args, axes, strict=True):
-            if axis is None:
-                inputs.append(x)
-                continue
-            if not isinstance(x, Tensor) and not is_tracer(x):
-                raise TypeError("mapped inputs must be Tensors")
-            data = _move(x, _axis(axis, x.ndim), 0)
-            if size is not None and data.shape[0] != size:
-                raise ValueError("mapped axes must have equal sizes")
-            size = data.shape[0]
-            inputs.append(_Batch(data, frame))
-        if size is None:
-            raise ValueError("batch needs a mapped axis")
-
-        def unwrap(y, axis):
-            if at_level(y, frame):
-                if axis is None:
-                    raise ValueError("a mapped output needs an output axis")
-                data = y.data
-            elif axis is None:
-                return y
-            else:
-                if not isinstance(y, Tensor) and not is_tracer(y):
-                    y = Tensor(y)
-                data = y.unsqueeze(0).expand(size, *y.shape)
-            return _move(data, 0, _axis(axis, data.ndim))
-
-        result = fun(*inputs)
-        if isinstance(result, (tuple, list)):
-            axes = (
-                out_axes
-                if isinstance(out_axes, (tuple, list))
-                else (out_axes,) * len(result)
-            )
-            return type(result)(unwrap(y, i) for y, i in zip(result, axes, strict=True))
-        return unwrap(result, out_axes)
+    def mapped(*args, **kwargs):
+        inputs, spec, indices, size = _inputs(args, in_axes)
+        # Shape evaluation needs only one pass, including for empty inputs.
+        chunked = (
+            chunk_size is not None
+            and size > chunk_size
+            and transform_frame("eval_shape") is None
+        )
+        step = chunk_size if chunked else max(1, size)
+        output_spec = None
+        for start in range(0, max(1, size), step):
+            stop = min(size, start + step)
+            with trace("batch") as frame:
+                values = inputs.copy()
+                for i in indices:
+                    data = inputs[i][start:stop] if chunked else inputs[i]
+                    values[i] = _Batch(data, frame)
+                result, current = tree_flatten(
+                    fun(*tree_unflatten(spec, values), **kwargs)
+                )
+                if output_spec is None:
+                    output_spec = current
+                    axes = list(current.axes(out_axes))
+                    outputs = [None] * len(result)
+                elif current != output_spec:
+                    raise ValueError("inconsistent batch chunk output trees")
+                for i, axis in enumerate(axes):
+                    y = _unwrap(result[i], axis, frame, stop - start)
+                    if chunked and axis is not None:
+                        outputs[i] = _append(outputs[i], y, start, stop, size)
+                    elif not start:
+                        outputs[i] = y
+                    del y
+                del result
+        for i, axis in enumerate(axes):
+            if axis is not None:
+                y = outputs[i]
+                outputs[i] = _move(y, 0, _axis(axis, y.ndim))
+        return tree_unflatten(output_spec, outputs)
 
     return mapped
 

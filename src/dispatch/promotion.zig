@@ -70,20 +70,41 @@ pub fn unary(comptime schema: Schema, dtype: DType) !DType {
     };
 }
 
-fn binary(comptime schema: Schema, a: DType, b: DType, weak: ?u1) !DType {
-    const op = schema.operator();
-    var dtype = if (weak) |i| (if (i == 0) b else a) else a.promote(b);
+/// Promote strong operands first so a Python scalar cannot raise the
+/// precision of a floating tensor. The execution ABI has one weak slot.
+pub fn resolveElementwise(comptime n: usize, comptime schema: Schema, inputs: *const [n]AbstractValue) !TypePlan(n) {
+    const op = comptime schema.operator();
+    var types: [n]DType = undefined;
+    var strong: ?DType = null;
+    var weak: ?usize = null;
+    inline for (inputs, 0..) |*value, i| {
+        types[i] = value.dtype;
+        if (value.weak_type) {
+            if (weak != null) return error.InvalidOperation;
+            weak = i;
+        } else {
+            strong = if (strong) |d| d.promote(value.dtype) else value.dtype;
+        }
+    }
+    var dtype = strong orelse return error.InvalidOperation;
     if (weak) |i| {
-        const kind = if (i == 0) a else b;
+        const kind = types[i];
         if (dtype == .boolean) dtype = kind;
         if (kind.isComplex() and !dtype.isComplex())
             dtype = if (dtype == .bfloat16 or dtype == .float16 or dtype == .float32) .complex64 else .complex128;
         if (kind.isFloat() and !dtype.isFloat() and !dtype.isComplex()) dtype = .float64;
     }
-    if (schema.promotion == .floating and !dtype.isFloat() and !dtype.isComplex()) return .float64;
-    if (op == .floor_div and dtype == .boolean) return .int8;
+    if (schema.promotion == .floating and !dtype.isFloat() and !dtype.isComplex()) dtype = .float64;
+    if (op == .floor_div and dtype == .boolean) dtype = .int8;
     if ((op == .floor_div and dtype.isComplex()) or (op == .sub and dtype == .boolean)) return error.InvalidOperation;
-    return dtype;
+    if (weak) |i| types[i] = dtype;
+    return .{
+        .inputs = types,
+        .weak = weak,
+        .result = dtype,
+        .compute = computeType(op, types[0], dtype),
+        .accumulator = null,
+    };
 }
 
 pub fn matmul(a: DType, b: DType) !DType {
@@ -101,31 +122,27 @@ pub fn accumulator(comptime kind: @import("primitive.zig").Kind, dtype: DType) D
 }
 
 pub inline fn resolve(comptime schema: Schema, inputs: *const [schema.arity()]AbstractValue, precision: ?DType) !TypePlan(schema.arity()) {
-    const pair = comptime schema.arity() == 2;
-    const left = &inputs[0];
-    const right = if (pair) inputs[1].dtype else null;
-    const weak_right = pair and inputs[1].weak_type;
-    if ((left.weak_type or weak_right) and (schema.kind != .binary or (left.weak_type and weak_right)))
-        return error.InvalidOperation;
-
-    const cast = try autocast.policy(schema.autocast(), left.dtype, right, precision);
-    var lhs = cast orelse left.dtype;
-    var rhs: ?DType = if (cast) |d| d else right;
-    const weak: ?u1 = if (left.weak_type) 0 else if (weak_right) 1 else null;
-    const dtype = switch (schema.kind) {
-        .binary => try binary(schema, lhs, rhs.?, weak),
-        .unary => try unary(schema, lhs),
-        .matmul => try matmul(lhs, rhs.?),
-        .reduction => reductionType(lhs, schema.operator()),
-        .mutation => if (lhs != rhs.?) return error.InvalidCast else lhs,
-    };
-    if (weak) |i| {
-        if (i == 0) lhs = dtype else rhs = dtype;
+    const n = comptime schema.arity();
+    const right = if (n == 2) inputs[1].dtype else null;
+    const cast = try autocast.policy(schema.autocast(), inputs[0].dtype, right, precision);
+    if (schema.kind == .binary) return resolveElementwise(n, schema, inputs);
+    var types: [n]DType = undefined;
+    inline for (inputs, 0..) |*input, i| {
+        if (input.weak_type) return error.InvalidOperation;
+        types[i] = cast orelse input.dtype;
     }
+    const lhs = types[0];
+    const dtype = switch (schema.kind) {
+        .binary => unreachable,
+        .unary => try unary(schema, lhs),
+        .matmul => try matmul(lhs, types[1]),
+        .reduction => reductionType(lhs, schema.operator()),
+        .mutation => if (lhs != types[1]) return error.InvalidCast else lhs,
+    };
     const compute = computeType(schema.operator(), lhs, dtype);
     return .{
-        .inputs = if (pair) .{ lhs, rhs.? } else .{lhs},
-        .weak = if (weak) |i| i else null,
+        .inputs = types,
+        .weak = null,
         .result = dtype,
         .compute = compute,
         .accumulator = switch (schema.kind) {

@@ -59,7 +59,7 @@ assert not view.readonly and view.format == "q"
 
 - `+`、`-`、`*`、`/`、`//` 支持可广播张量之间的逐元素运算和双向标量运算。
   算术运算返回独立张量。`//` 向下取整，复数不支持此运算。`/` 返回浮点或复数张量。
-- 形状无法广播时抛出 ValueError，整数越界抛出 OverflowError，除零抛出 ZeroDivisionError。
+- 形状无法广播时抛出 ValueError，整数越界抛出 OverflowError。浮点真除法和浮点向下取整除法按 IEEE 754 处理正负零，非零有限数除以零得到带符号的无穷，零除以零得到 NaN。整数整除和复数除零仍抛出 ZeroDivisionError。
 - 空张量求和、平方和得到 0，求最小值、最大值或平均值抛出 ValueError。
   `mean()` 返回 Python 浮点数或复数。
 
@@ -271,10 +271,27 @@ mapped = z.batch(lambda row, weight: row @ weight, in_axes=(0, None))
 assert mapped(w, v).tolist() == [5, 11]
 ```
 
-`batch(f, in_axes=0, out_axes=0)` 和 `vmap` 沿指定轴批量执行函数。
-映射轴移到首位后，解释器调整广播、归约和矩阵乘法的轴，函数只调用一次。
-输入轴可以是整数或逐参数序列，`None` 表示共享输入。支持负轴、嵌套映射和逐输出指定轴。
-追踪期间不能按 Tensor 值执行 Python 分支。
+`batch(f, in_axes=0, out_axes=0, *, chunk_size=None)` 和 `vmap` 沿指定轴批量执行纯函数。
+每个映射轴必须等长。位置参数中的 `None` 轴表示共享输入，关键字参数始终共享。
+`in_axes` 和 `out_axes` 支持负轴、按参数指定的轴和与输入输出对应的嵌套字典、列表、元组。
+给整个子树指定一个轴时，所有叶子都沿该轴映射。只有与当前映射轴无关的输出可用 `out_axes=None`。
+
+默认一次执行整个批次。`chunk_size` 设为正整数后，每次最多处理这么多个样本，按块写入同设备输出，降低中间张量的峰值内存。
+空批次仍会调用函数一次，`eval_shape` 也只推导一次。追踪期间不能按 Tensor 值执行 Python 分支。
+
+```python
+import arvon as z
+
+def apply(item, *, scale):
+    value = item["x"] * scale + item["bias"]
+    return {"value": value, "total": value.sum()}
+
+data = {"x": z.Tensor(range(15), "float32").reshape(5, 3),
+        "bias": z.Tensor([1, 2, 3], "float32")}
+mapped = z.vmap(apply, in_axes=({"x": 0, "bias": None},), chunk_size=2)
+assert mapped(data, scale=2)["total"].shape == (5,)
+assert z.eval_shape(mapped, data, scale=2)["value"].shape == (5, 3)
+```
 
 ### 组合算子
 
@@ -366,7 +383,7 @@ a.writable = True
   `div_()`、`floor_div_()` 支持标量和可广播张量。原地运算保留目标的类型和存储，
   下划线方法返回自身。`fill_()` 填入标量，`zero_()` 清零，`copy_()` 写入新值。
 - 原地算术拒绝将浮点结果写回整数、复数结果写回实数等不兼容转换。
-  例如整数张量可用 `//=`，使用 `/=` 会抛出 TypeError。整数溢出、除零或赋值
+  例如整数张量可用 `//=`，使用 `/=` 会抛出 TypeError。整数溢出、整数整除时除数为零或赋值
   转换失败时不写入部分结果。重叠赋值按更新前的值计算，必要时使用临时副本。
 
 ## 数据类型
@@ -590,7 +607,7 @@ Linux 下按需加载 17 个 CUDA 动态库。Python 可用 `arvon.cuda_librarie
 或用 `arvon.cuda_libraries()` 查看全部组件。
 [CUDA 运行时指南](docs/cuda.md) 包含库清单、路径策略、Zig 示例与多流同步说明。
 Arvon 自有 CUDA 张量支持异步提交。矩阵乘法可直接读取兼容的转置和带行间距的矩阵。
-读取数值、主机传输、外部缓冲区交接和除零检查仍可能等待 GPU。计时前后调用
+读取数值、主机传输、外部缓冲区交接和整数范围检查仍可能等待 GPU。计时前后调用
 `arvon.cuda_synchronize(device=0)`，确保计入实际执行时间。异步错误可能在后续同步时报告。
 `arvon.cuda_memory_stats()` 返回各设备合计的显存占用、缓存容量和复用计数。
 原生显存缓存最多保留 128 个块，合计上限 128 MiB，按容量等级、设备和主上下文匹配。
@@ -828,6 +845,8 @@ PYTHONPATH=python python benchmarks/bench_cuda_matmul.py
 PYTHONPATH=python python benchmarks/bench_cuda_matmul.py --dtype float16 --sizes 1024 2048 4096
 PYTHONPATH=python python benchmarks/bench_cuda_matmul.py --precision high --layout NT --mode alloc
 PYTHONPATH=python python benchmarks/bench_cuda_matmul.py --sizes 1024x4096x1024 512x4096x1024 256x4096x2048 128x8192x512
+PYTHONPATH=python python benchmarks/bench_cuda_matmul.py --batch-mode shared-rhs --sizes 128x32x64x64
+PYTHONPATH=python python benchmarks/bench_cuda_matmul.py --batch-mode cross --sizes 16x32x64x64
 ```
 
 两边使用相同的随机输入，计时前通过 DLPack 复制到各自持有的显存并校验输出。

@@ -1,5 +1,6 @@
 """Common shape inference, zero-stride views and their consumers."""
 
+import math
 import unittest
 from itertools import product
 from math import prod
@@ -9,6 +10,19 @@ from arvon import Tensor as T
 
 
 class BroadcastTests(unittest.TestCase):
+    def test_scalar_and_row_simd_division(self):
+        # Exercise vector prefixes and tails with both broadcast directions.
+        for dtype in ("float32", "float64"):
+            x = T([[-1.0] * 67, [0.0] * 67, [1.0] * 67], dtype)
+            y = T([[-0.0], [0.0], [-0.0]], dtype)
+            for op in (z.div, z.floor_divide):
+                result = op(x, y).tolist()
+                self.assertEqual(result[0], [math.inf] * 67)
+                self.assertTrue(all(math.isnan(v) for v in result[1]))
+                self.assertEqual(result[2], [-math.inf] * 67)
+                self.assertEqual(op(2, x)[1].tolist(), [math.inf] * 67)
+                self.assertEqual(op(x, -0.0)[2].tolist(), [-math.inf] * 67)
+
     def test_common_shape(self):
         self.assertEqual(z.broadcast_shapes(), ())
         self.assertEqual(z.broadcast_shapes((), [2, 1], 3), (2, 3))

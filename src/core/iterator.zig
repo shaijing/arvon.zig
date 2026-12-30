@@ -16,17 +16,7 @@ pub fn TensorIterator(comptime operands: usize) type {
     if (operands == 0) @compileError("expected at least one output view");
     return struct {
         const Self = @This();
-        pub const Axis = struct {
-            len: usize,
-            step: [operands]isize,
-
-            fn merges(inner: Axis, outer: Axis) bool {
-                inline for (0..operands) |j| {
-                    if (@as(i128, inner.step[j]) * inner.len != outer.step[j]) return false;
-                }
-                return true;
-            }
-        };
+        pub const Axis = @import("iteration.zig").Axis(operands);
 
         pub const Span = struct {
             ptr: [operands][*]const u8,
@@ -96,15 +86,7 @@ pub fn TensorIterator(comptime operands: usize) type {
                 it.axes[pos] = axis;
                 count += 1;
             }
-            for (0..count) |i| {
-                const axis = it.axes[i];
-                if (it.rank > 0 and it.axes[it.rank - 1].merges(axis)) {
-                    it.axes[it.rank - 1].len *= axis.len;
-                } else {
-                    it.axes[it.rank] = axis;
-                    it.rank += 1;
-                }
-            }
+            it.rank = Axis.coalesce(it.axes[0..count]);
             const step = it.axes[0].step;
             if (step[0] != widths[0]) return it;
             var broadcast = false;
