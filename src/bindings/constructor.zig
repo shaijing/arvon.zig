@@ -76,33 +76,35 @@ pub fn Api(comptime T: type) type {
             return T.Indexing.reinterpret(raw, .bfloat16);
         }
 
+        fn converted(t: Type, src: core.dispatch.Operand, dtype: DType) Object {
+            const result = T.allocateAt(t, src.layout.dims(), dtype, src.buffer.location);
+            if (result == null) return null;
+            const h = T.header(result);
+            const buffer = h.resource() catch |err| {
+                pyz.decref(result);
+                return binding.failure(err);
+            };
+            core.dispatch.castInto(.{ .layout = &h.layout, .buffer = buffer }, src) catch |err| {
+                pyz.decref(result);
+                return binding.failure(err);
+            };
+            return result;
+        }
+
         pub fn convert(t: Type, view: Host, dtype: DType) Object {
-            if (view.layout.dtype == dtype) return T.Devices.copyHost(t, view, view.dims());
             if (view.layout.dtype.isComplex() and !dtype.isComplex() and dtype != .boolean) {
                 if (py.PyErr_WarnEx(py.PyExc_RuntimeWarning, "Casting complex values to real discards the imaginary part", 1) < 0) return null;
             }
-            const result = T.allocateShape(t, view.dims(), dtype);
-            if (result == null) return null;
-            switch (dtype) {
-                inline else => |d| {
-                    for (T.output(result, d.Type()), 0..) |*item, i| {
-                        item.* = view.readAs(d.Type(), i) catch {
-                            pyz.decref(result);
-                            return pyz.overflow("value outside target dtype range");
-                        };
-                    }
-                },
-            }
-            return result;
+            return converted(t, core.dispatch.Operand.host(view) catch |err| return binding.failure(err), dtype);
         }
 
         fn astype(obj: Object, arg: Object) callconv(.c) Object {
             const dtype = scalar.dtype(arg) orelse return null;
-            if (T.location(obj) != .cpu) {
-                if (dtype == T.header(obj).layout.dtype) return T.copyTensor(obj, null);
-                return pyz.fail(py.PyExc_TypeError, "device dtype conversion is unavailable; use cpu().astype(dtype)");
-            }
-            return convert(obj.*.ob_type, T.header(obj).view(), dtype);
+            const h = T.header(obj);
+            if (T.location(obj) == .cpu) return convert(obj.*.ob_type, h.view(), dtype);
+            if (dtype != h.layout.dtype and (T.location(obj) != .cuda or !dtype.isFloat() or !h.layout.dtype.isFloat()))
+                return pyz.fail(py.PyExc_TypeError, "device dtype conversion requires CUDA floating-point tensors");
+            return converted(obj.*.ob_type, .{ .layout = &h.layout, .buffer = T.buffer(obj).? }, dtype);
         }
 
         fn inferSequence(source: Object, n: Count) ?DType {

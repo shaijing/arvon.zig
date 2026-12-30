@@ -7,7 +7,7 @@ const DType = @import("../../dtype.zig").DType;
 const Layout = @import("../../core/layout.zig").Layout;
 const BFloat16 = @import("../../dtype.zig").BFloat16;
 const isComplex = @import("../../complex.zig").isComplex;
-const toType = @import("../../dtype.zig").cast;
+const elementwise = @import("elementwise.zig");
 const Iterator = @import("../../core/iterator.zig").TensorIterator(3);
 const vectorized = @import("vectorized.zig");
 const parallel = @import("parallel.zig");
@@ -62,50 +62,20 @@ test "tensor arithmetic" {
     try std.testing.expectError(error.InvalidOperation, arithmetic(i64, .sum, 3, 7));
 }
 
-// Select conversion callbacks once for mixed operands. Same-dtype spans
-// inline both loads and do not pay for dynamic casts or indirect calls.
-fn Reader(comptime T: type) type {
-    return *const fn ([*]const u8) error{Overflow}!T;
-}
-
-fn reader(comptime T: type, dtype: DType) Reader(T) {
-    return switch (dtype) {
-        inline else => |d| struct {
-            fn cast(ptr: [*]const u8) error{Overflow}!T {
-                return toType(T, Iterator.Span.load(d.Type(), ptr));
-            }
-        }.cast,
-    };
-}
-
-fn Kernel(comptime T: type, comptime op: Operator) type {
+fn Binary(comptime T: type, comptime op: Operator, comptime mixed: bool) type {
     return struct {
-        it: *const Iterator,
-        lhs: Reader(T),
-        rhs: Reader(T),
-        mixed: bool,
-        check: bool,
+        lhs: if (mixed) elementwise.Reader(T) else void,
+        rhs: if (mixed) elementwise.Reader(T) else void,
 
-        fn execute(raw: *const anyopaque, _: usize, start: usize, end: usize) Error!void {
-            const self: *const @This() = @ptrCast(@alignCast(raw));
-            var cursor = self.it.range(start, end);
-            while (cursor.next()) |s| {
-                if (self.mixed) {
-                    try self.tail(&s, 0, true);
-                } else {
-                    const done = if (self.it.pattern == .strided) 0 else try vectorized.prefix(T, op, &s, self.check);
-                    try self.tail(&s, done, false);
-                }
-            }
+        pub inline fn prefix(_: @This(), span: *const Iterator.Span, check: bool) Error!usize {
+            if (mixed) return 0;
+            return vectorized.prefix(T, op, span, check);
         }
 
-        fn tail(self: *const @This(), s: *const Iterator.Span, start: usize, comptime mixed: bool) Error!void {
-            for (start..s.len) |i| {
-                const a = if (mixed) try self.lhs(s.at(1, i)) else s.read(T, 1, i);
-                const b = if (mixed) try self.rhs(s.at(2, i)) else s.read(T, 2, i);
-                const value = try arithmetic(T, op, a, b);
-                if (!self.check) @as(*align(1) T, @ptrCast(s.output(i))).* = value;
-            }
+        pub inline fn scalar(self: @This(), span: *const Iterator.Span, i: usize) Error!T {
+            const a = if (mixed) try self.lhs(span.at(1, i)) else span.read(T, 1, i);
+            const b = if (mixed) try self.rhs(span.at(2, i)) else span.read(T, 2, i);
+            return arithmetic(T, op, a, b);
         }
     };
 }
@@ -118,21 +88,14 @@ pub fn run(comptime op: Operator, dtype: DType, dst: View, a: View, b: View) Err
     switch (dtype) {
         inline else => |d| {
             const T = d.Type();
-            const K = Kernel(T, op);
-            const mixed = a.layout.dtype != d or b.layout.dtype != d;
-            var kernel: K = .{
-                .it = &it,
-                .mixed = mixed,
-                .lhs = if (mixed) reader(T, a.layout.dtype) else undefined,
-                .rhs = if (mixed) reader(T, b.layout.dtype) else undefined,
-                .check = true,
-            };
-            // A full read-only pass ensures overflow, conversion or division
-            // failure leaves an aliased or user-provided output untouched.
-            if (mixed or @typeInfo(T) == .int or op == .div or op == .floor_div)
-                try parallel.forRange(it.len, &kernel, K.execute);
-            kernel.check = false;
-            try parallel.forRange(it.len, &kernel, K.execute);
+            if (a.layout.dtype != d or b.layout.dtype != d) {
+                return elementwise.ElementwiseKernel(3, Binary(T, op, true)).run(&it, .{
+                    .lhs = elementwise.reader(T, a.layout.dtype),
+                    .rhs = elementwise.reader(T, b.layout.dtype),
+                }, true);
+            }
+            const checked = @typeInfo(T) == .int or op == .div or op == .floor_div;
+            return elementwise.ElementwiseKernel(3, Binary(T, op, false)).run(&it, .{ .lhs = {}, .rhs = {} }, checked);
         },
     }
 }

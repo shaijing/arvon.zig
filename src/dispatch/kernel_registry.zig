@@ -13,6 +13,7 @@ const Backend = api.Backend;
 const View = @import("../core/view.zig").View(.cpu);
 const Layout = @import("../core/layout.zig").Layout;
 
+pub const cudaCastInto = cuda.castInto;
 pub const cudaAvailable = cuda.available;
 pub const clearIdleHandles = cuda.clearIdleHandles;
 const Buffer = @import("../core/view.zig").Buffer;
@@ -70,7 +71,6 @@ pub fn supports(op: Operator, backend: Backend) bool {
 
 pub inline fn select(comptime op: Operator, backend: Backend, q: *const api.Query(op), report: ?*Report) api.KernelError!void {
     if (report) |out| out.* = .{};
-    if ((comptime frontend.get(op).arity() == 2) != (q.b != null)) return error.InvalidOperation;
     switch (backend) {
         inline else => |target| {
             const K = (comptime Kernel(op, target)) orelse return error.UnsupportedBackend;
@@ -96,29 +96,29 @@ inline fn checkOutput(comptime op: Operator, dst: *const Layout, detail: *const 
     }
 }
 
-pub inline fn execute(comptime op: Operator, a: View, b: ?View, dst: View, detail: *const Detail(op)) api.KernelError!void {
+pub inline fn execute(comptime op: Operator, inputs: api.Inputs(op, View), dst: View, detail: *const Detail(op)) api.KernelError!void {
     if (!dst.writable) return error.InvalidOperation;
     try checkOutput(op, dst.layout, detail);
     const K = comptime Kernel(op, .cpu).?;
-    return K.run(&.{ .a = a, .b = b, .detail = detail, .output = dst });
+    return K.run(&.{ .inputs = inputs, .detail = detail, .output = dst, .compute = {} });
 }
 
 /// Narrow opaque buffers to the output device only after a successful probe.
-pub fn executeResident(comptime op: Operator, q: *const api.Query(op), a: Buffer, b: ?Buffer, dst: Buffer) api.KernelError!void {
+pub fn executeResident(comptime op: Operator, q: *const api.Query(op), inputs: api.Inputs(op, Buffer), dst: Buffer) api.KernelError!void {
     if (!dst.writable) return error.InvalidOperation;
     try checkOutput(op, q.dst, q.detail);
-    if (!a.location.eql(dst.location)) return error.DeviceMismatch;
-    if ((q.b != null) != (b != null)) return error.DeviceMismatch;
-    if (b) |rhs| if (!rhs.location.eql(dst.location)) return error.DeviceMismatch;
+    for (inputs) |input| if (!input.location.eql(dst.location)) return error.DeviceMismatch;
     switch (dst.location.backend()) {
         .cpu => return error.DeviceMismatch,
         inline else => |target| {
             const K = (comptime Kernel(op, target)) orelse return error.UnsupportedBackend;
             const V = DeviceView(target);
+            var views: api.Inputs(op, V) = undefined;
+            inline for (&views, q.inputs, inputs) |*v, layout, buffer| v.* = try V.device(layout, buffer, false);
             return K.run(&.{
-                .a = try V.device(q.a, a, false),
-                .b = if (b) |rhs| try V.device(q.b.?, rhs, false) else null,
+                .inputs = views,
                 .detail = q.detail,
+                .compute = q.compute,
                 .output = try V.device(q.dst, dst, true),
             });
         },
@@ -134,19 +134,18 @@ test "coverage is per frontend operator and backend" {
     }
 }
 
-test "probe distinguishes missing implementations, malformed inputs and unsupported dtype" {
+test "probe distinguishes missing implementations and unsupported dtype" {
     const a = Layout.vector(.float32, 2).slice(1, 2, -1, null);
     const plan = try MatmulPlan.init(a, a, null);
     const dst = Layout.dense(.float32, &.{}, null);
-    const gpu = explain(.matmul, .cuda, &api.Query(.matmul).init(&a, &a, &dst, &plan));
+    const gpu = explain(.matmul, .cuda, &api.Query(.matmul).init(.{ &a, &a }, &dst, &plan, .{ .dtype = .float32 }));
     try std.testing.expectEqualStrings("cuda.cublas.resident", gpu.name.?);
     try std.testing.expectEqual(null, gpu.rejection);
     const b = Layout.vector(.int64, 2);
-    const mixed = explain(.matmul, .cuda, &api.Query(.matmul).init(&a, &b, &dst, &plan));
+    const mixed = explain(.matmul, .cuda, &api.Query(.matmul).init(.{ &a, &b }, &dst, &plan, .{ .dtype = .float32 }));
     try std.testing.expectEqual(null, mixed.name);
     try std.testing.expectEqual(api.RejectReason.dtype, mixed.rejection.?.reason);
-    try std.testing.expectError(error.UnsupportedBackend, select(.add, .metal, &api.Query(.add).init(&a, &a, &a, &{}), null));
-    try std.testing.expectError(error.InvalidOperation, select(.add, .cpu, &api.Query(.add).init(&a, null, &a, &{}), null));
+    try std.testing.expectError(error.UnsupportedBackend, select(.add, .metal, &api.Query(.add).init(.{ &a, &a }, &a, &{}, .{ .dtype = .float32 }), null));
 }
 
 test "resident accelerator matmul covers strided input and empty contraction" {
@@ -179,22 +178,22 @@ test "resident accelerator matmul covers strided input and empty contraction" {
     var a = host.slice(1, 2, -1, null);
     var b = rhs.slice(1, 3, 1, null);
     const plan = try MatmulPlan.init(a, b, null);
-    const q = api.Query(.matmul).init(&a, &b, &dst, &plan);
+    const q = api.Query(.matmul).init(.{ &a, &b }, &dst, &plan, .{ .dtype = .float32 });
     try select(.matmul, backend, &q, null);
     const bad_dst = Layout.vector(.int32, 2);
-    try std.testing.expectError(error.InvalidOperation, executeResident(.matmul, &api.Query(.matmul).init(&a, &b, &bad_dst, &plan), lhs_buf, rhs_buf, dst_buf));
-    try executeResident(.matmul, &q, lhs_buf, rhs_buf, dst_buf);
+    try std.testing.expectError(error.InvalidOperation, executeResident(.matmul, &api.Query(.matmul).init(.{ &a, &b }, &bad_dst, &plan, .{ .dtype = .float32 }), .{ lhs_buf, rhs_buf }, dst_buf));
+    try executeResident(.matmul, &q, .{ lhs_buf, rhs_buf }, dst_buf);
     try dev.copy(target, &dst, dst_buf, &dst);
     try std.testing.expectEqualSlices(f32, &.{ 122, 50 }, &values);
     var wrong = lhs_buf;
     wrong.location = .cpu;
-    try std.testing.expectError(error.DeviceMismatch, executeResident(.matmul, &q, wrong, rhs_buf, dst_buf));
+    try std.testing.expectError(error.DeviceMismatch, executeResident(.matmul, &q, .{ wrong, rhs_buf }, dst_buf));
     a.setContiguous(&.{ 2, 0 }, null);
     b.setContiguous(&.{0}, null);
     const empty = try MatmulPlan.init(a, b, null);
-    const empty_query = api.Query(.matmul).init(&a, &b, &dst, &empty);
+    const empty_query = api.Query(.matmul).init(.{ &a, &b }, &dst, &empty, .{ .dtype = .float32 });
     try select(.matmul, backend, &empty_query, null);
-    try executeResident(.matmul, &empty_query, lhs_buf, rhs_buf, dst_buf);
+    try executeResident(.matmul, &empty_query, .{ lhs_buf, rhs_buf }, dst_buf);
     try dev.copy(target, &dst, dst_buf, &dst);
     try std.testing.expectEqualSlices(f32, &.{ 0, 0 }, &values);
 }
@@ -209,8 +208,8 @@ test "CPU total reduction writes a zero-dimensional tensor with the planned dtyp
     var result = [_]f32{0};
     const a = View{ .layout = &src, .data = std.mem.sliceAsBytes(&input).ptr };
     const out = View{ .layout = &dst, .data = std.mem.sliceAsBytes(&result).ptr, .writable = true };
-    try select(.sum, .cpu, &api.Query(.sum).init(&src, null, &dst, &plan), null);
-    try execute(.sum, a, null, out, &plan);
+    try select(.sum, .cpu, &api.Query(.sum).init(.{&src}, &dst, &plan, .{ .dtype = .float64 }), null);
+    try execute(.sum, .{a}, out, &plan);
     try std.testing.expectEqual(@as(f32, 16_777_216), result[0]);
 }
 
@@ -221,9 +220,9 @@ test "unary kernels and fill use strided output spans" {
     var values: [6]i16 = @splat(0);
     const a = View{ .layout = &src, .data = std.mem.sliceAsBytes(&input).ptr };
     const out = View{ .layout = &dst, .data = std.mem.sliceAsBytes(&values).ptr, .writable = true };
-    try execute(.abs, a, null, out, &{});
+    try execute(.abs, .{a}, out, &{});
     try std.testing.expectEqualSlices(i16, &.{ 0, 4, 0, 3, 0, 2 }, &values);
     const one = Layout.vector(.int16, 1);
-    try execute(.fill, out, a.withLayout(&one), out, &{});
+    try execute(.fill, .{ out, a.withLayout(&one) }, out, &{});
     try std.testing.expectEqualSlices(i16, &.{ 0, -2, 0, -2, 0, -2 }, &values);
 }

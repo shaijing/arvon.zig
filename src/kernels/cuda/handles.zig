@@ -97,7 +97,8 @@ pub fn Lease(comptime lib: cuda.LibraryId) type {
             return scope.synchronizeDefault();
         }
 
-        /// Call while the device scope is current, after synchronizing all work.
+        /// Successful submissions keep using the same stream on each lease.
+        /// Synchronize on destruction, outside the pool lock.
         /// Failed launches are discarded even if another thread could reuse them.
         pub fn release(self: Self, completed: bool) void {
             if (self.primary) |p| {
@@ -109,6 +110,12 @@ pub fn Lease(comptime lib: cuda.LibraryId) type {
 
         fn destroy(handle: Handle, stream: ?cuda.Stream) void {
             const api = cuda.bindings.get(lib) catch unreachable;
+            if (stream) |s| {
+                s.synchronize() catch {};
+            } else {
+                const scope = cuda.Scope.current() catch null;
+                if (scope) |active| active.synchronizeDefault() catch {};
+            }
             _ = switch (lib) {
                 .cublas => api.cublasDestroy_v2(handle),
                 .cudnn => api.cudnnDestroy(handle),

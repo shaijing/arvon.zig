@@ -1,6 +1,7 @@
 //! Optional CUDA runtime. The library remains loaded for the process lifetime
 //! so every outstanding allocation and borrowed DLPack buffer can be released.
 pub const bindings = @import("cuda/bindings.zig");
+pub const memory = @import("cuda/memory.zig");
 pub const nvrtc = @import("cuda/nvrtc.zig");
 pub const loader = @import("cuda/loader.zig");
 pub const LibraryId = loader.LibraryId;
@@ -79,6 +80,22 @@ pub const Scope = struct {
     pub fn contextId(self: Scope) ?u64 {
         const driver = if (self.api.driver) |*value| value else return null;
         return driver.contextId(null);
+    }
+
+    /// Only owned buffers in this primary context participate in the
+    /// legacy-stream timeline. A null ID denotes a synchronous boundary.
+    pub fn canEnqueue(self: Scope, ids: []const ?u64) Error!bool {
+        var owned = self.api.streams != null;
+        var context_id: ?u64 = null;
+        for (ids) |maybe_id| {
+            const id = maybe_id orelse {
+                owned = false;
+                continue;
+            };
+            if (context_id == null) context_id = (try abi.Context.capture(self.api, self.index)).id;
+            if (context_id != id) return error.DeviceMismatch;
+        }
+        return owned;
     }
 
     pub fn retainPrimary(self: Scope, id: u64) ?Primary {

@@ -64,30 +64,17 @@ pub fn Api(comptime T: type) type {
                 const broadcast = layout.broadcastTo(out.dims(), &axes) orelse return error.IncompatibleShape;
                 return dev.copy(dst, out, buffer, &broadcast);
             }
-            var call = try core.dispatch.bind(op, out.abstractify(), layout.abstractify(), .{
-                .mode = .inplace,
-                .lhs = dst.location,
-                .rhs = dst.location,
-                .dst = dst.location,
-            });
-            defer call.deinit();
             const dest = core.dispatch.Operand{ .layout = out, .buffer = dst };
-            try call.prepare(dest, .{ .layout = layout, .buffer = buffer }, dest);
-            try call.select();
+            const source = core.dispatch.Operand{ .layout = layout, .buffer = buffer };
+            var call = try core.dispatch.plan(op, .{ dest, source }, dest, .{ .mode = .inplace });
+            defer call.deinit();
             try call.run(null);
         }
 
         pub fn copyHost(t: Type, view: Host, shape: []const isize) Object {
             const result = T.allocateShape(t, shape, view.layout.dtype);
             if (result == null) return null;
-            const dest = T.header(result).storage.backing.cpu.owned;
-            std.debug.assert(view.nbytes() == dest.len);
-            if (view.isContiguous()) {
-                @memcpy(dest, view.first()[0..dest.len]);
-            } else {
-                const width = view.layout.dtype.width();
-                for (0..view.len()) |i| @memcpy(dest[i * width ..][0..width], view.bytesAt(i)[0..width]);
-            }
+            core.mutation.copy(T.header(result).view(), view);
             return result;
         }
 

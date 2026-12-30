@@ -11,16 +11,19 @@ const core = @import("arvon");
 const ops = tensor.Ops.methods(true);
 const methods = ops[0..ops.len].* ++ [_]py.PyMethodDef{
     .{ .ml_name = "broadcast_shapes", .ml_meth = @import("dimensions.zig").broadcastShapes, .ml_flags = py.METH_VARARGS, .ml_doc = "Return the common shape of zero or more shapes without allocating tensors." },
+    .{ .ml_name = "_view", .ml_meth = tensor.Indexing.traced, .ml_flags = py.METH_VARARGS },
     pyz.unaryMethod("_normalize_aval", binding.normalizeAbstract, "Validate a logical shape and normalize dtype."),
     .{ .ml_name = "_check_custom_result", .ml_meth = custom.checkResult, .ml_flags = py.METH_VARARGS },
     pyz.keywords("explain", tensor.Ops.explain, 0, "Inspect operator and kernel selection without executing."),
     pyz.noArgs("_primitives", primitives.primitives, "Return the native primitive descriptors."),
     .{ .ml_name = "cuda_libraries", .ml_meth = cuda.libraries, .ml_flags = py.METH_VARARGS, .ml_doc = "Probe named CUDA libraries, or all registered components if no names are given." },
     pyz.keywords("configure_cuda_libraries", cuda.configure, 0, "Override automatic CUDA wheel discovery before the first user-space probe."),
+    pyz.keywords("cuda_synchronize", memory.cudaSynchronize, 0, "Wait for CUDA work on the selected device."),
+    pyz.noArgs("cuda_memory_stats", memory.cudaStats, "CUDA allocator counters and cached bytes across devices."),
     pyz.noArgs("cuda_available", binding.cudaAvailable, "Check availability of the optional CUDA matmul backend."),
     pyz.noArgs("memory_stats", memory.stats, "Return process-wide byte counts and cache statistics for owned CPU Tensor storage."),
     pyz.noArgs("reset_peak_memory_stats", memory.resetPeak, "Reset both CPU storage peaks to their current values."),
-    pyz.noArgs("empty_cache", memory.emptyCache, "Release unused Tensor storage, idle GEMM scratch buffers and idle CUDA handles."),
+    pyz.noArgs("empty_cache", memory.emptyCache, "Release unused Tensor storage, idle GEMM scratch buffers, cached CUDA memory and idle CUDA handles."),
 };
 const native = pyz.Module("arvon._native", &methods);
 
@@ -32,6 +35,7 @@ var cleanup: std.atomic.Value(Cleanup) = .init(.empty);
 fn releaseResources() callconv(.c) void {
     core.shutdownThreadPool();
     core.dispatch.kernels.clearIdleHandles();
+    core.cuda.memory.emptyCache();
     core.storage_cache.emptyCache();
     cleanup.store(.empty, .release);
 }

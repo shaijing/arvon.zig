@@ -4,7 +4,7 @@ const std = @import("std");
 const Operator = @import("../../dispatch/primitive.zig").Operator;
 const Span = @import("../../core/iterator.zig").TensorIterator(3).Span;
 
-fn load(comptime V: type, span: *const Span, comptime operand: usize, i: usize) V {
+fn load(comptime V: type, span: anytype, comptime operand: usize, i: usize) V {
     const T = std.meta.Child(V);
     const ptr = span.at(operand, i);
     if (span.step[operand] == 0) return @splat(@as(*align(1) const T, @ptrCast(ptr)).*);
@@ -36,6 +36,37 @@ pub fn prefix(comptime T: type, comptime op: Operator, span: *const Span, check:
                 break :blk a / b;
             },
             else => @compileError("expected a supported SIMD operator"),
+        };
+        if (!check) @as(*align(1) V, @ptrCast(span.output(i))).* = result;
+    }
+    return stop;
+}
+
+const UnarySpan = @import("../../core/iterator.zig").TensorIterator(2).Span;
+
+pub fn unary(comptime T: type, comptime op: Operator, span: *const UnarySpan, check: bool) error{Overflow}!usize {
+    const integral = @typeInfo(T) == .int;
+    if (comptime !integral and T != f32 and T != f64) return 0;
+    if (comptime integral and op != .neg and op != .abs) return 0;
+    const lanes = comptime std.simd.suggestVectorLength(T) orelse return 0;
+    const V = @Vector(lanes, T);
+    const stop = span.len - span.len % lanes;
+    var i: usize = 0;
+    while (i < stop) : (i += lanes) {
+        const x = load(V, span, 1, i);
+        const result: V = if (comptime integral) blk: {
+            const zero: V = @splat(0);
+            const arg = if (op == .abs) @select(T, x < zero, x, zero) else x;
+            const pair = @subWithOverflow(zero, arg);
+            if (@reduce(.Or, pair[1]) != 0) return error.Overflow;
+            break :blk if (op == .abs) @select(T, x < zero, pair[0], x) else pair[0];
+        } else switch (op) {
+            .neg => -x,
+            .abs => @abs(x),
+            .sqrt => @sqrt(x),
+            .exp => @exp(x),
+            .log => @log(x),
+            else => @compileError("expected unary operator"),
         };
         if (!check) @as(*align(1) V, @ptrCast(span.output(i))).* = result;
     }

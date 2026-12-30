@@ -13,12 +13,12 @@ const MpsMatmul = struct {
     pub const name = "metal.mps";
 
     pub fn probe(q: *const api.Query(op)) ?api.RejectReason {
-        if (q.a.dtype != .float32 or q.b.?.dtype != .float32 or q.dst.dtype != .float32) return .dtype;
+        if (q.inputs[0].dtype != .float32 or q.inputs[1].dtype != .float32 or q.dst.dtype != .float32) return .dtype;
         if (!q.dst.isContiguous()) return .layout;
         return null;
     }
 
     pub fn run(args: *const api.Prepared(op, backend)) api.KernelError!void {
-        return matmul.run(args.output, args.a, args.b.?);
+        return matmul.run(args.output, args.inputs[0], args.inputs[1]);
     }
 };

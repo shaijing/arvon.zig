@@ -4,48 +4,29 @@ const Operator = @import("primitive.zig").Operator;
 const Value = @import("abstract.zig").AbstractValue;
 const DType = @import("../dtype.zig").DType;
 const inference = @import("../ops/infer.zig");
-pub const Primitive = @import("primitive.zig").Primitive;
+const catalog = @import("primitive.zig");
+pub const Primitive = inference.Primitive;
 pub const operators = std.meta.tags(Operator);
-pub const entries = blk: {
+pub const get = catalog.get;
+
+comptime {
     @setEvalBranchQuota(30000);
-    var result: [operators.len]Primitive = undefined;
-    for (operators, 0..) |op, i| {
-        const p = Primitive.define(op);
-        if (p.name.len == 0) @compileError("empty primitive name: " ++ @tagName(op));
-        if (p.slots.inplace and (!p.supports_inplace or p.slots.functional == null or p.arity() != 2))
-            @compileError("invalid in-place slot: " ++ p.name);
-        if (p.slots.functional) |slot| {
+    for (catalog.declarations, 0..) |p, i| {
+        if (p.name.len == 0) @compileError("empty primitive name: " ++ p.tag);
+        if (p.slot) |slot| {
             if (p.arity() != @as(usize, if (slot == .negative or slot == .absolute) 1 else 2))
                 @compileError("incorrect numeric slot signature: " ++ p.name);
         }
-        if ((p.effects == .write_lhs) != (p.alias == .must_alias))
-            @compileError("inconsistent effect and alias declaration: " ++ p.name);
-        for (result[0..i]) |other| {
+        for (catalog.declarations[0..i]) |other| {
             if (std.mem.eql(u8, p.name, other.name)) @compileError("duplicate primitive name: " ++ p.name);
-            if (p.slots.functional != null and p.slots.functional == other.slots.functional)
-                @compileError("duplicate numeric slot: " ++ p.name);
+            if (p.slot != null and p.slot == other.slot) @compileError("duplicate numeric slot: " ++ p.name);
         }
-        result[i] = p;
     }
-    break :blk result;
-};
-pub fn get(op: Operator) Primitive {
-    return entries[@backingInt(op)];
 }
+
 pub fn lookup(name: []const u8) ?Operator {
-    for (&entries) |*p| if (std.mem.eql(u8, name, p.name)) return p.id;
+    for (&catalog.declarations) |*p| if (std.mem.eql(u8, name, p.name)) return p.operator();
     return null;
-}
-
-// Keep comptime types separate from the runtime metadata returned by get().
-const definitions = blk: {
-    var types: [entries.len]type = undefined;
-    for (entries, 0..) |spec, i| types[i] = inference.Definition(spec);
-    break :blk types;
-};
-
-pub fn definition(comptime op: Operator) type {
-    return definitions[@backingInt(op)];
 }
 
 test "generated operators preserve existing numeric IDs and public names" {
@@ -68,38 +49,37 @@ test "generated operators preserve existing numeric IDs and public names" {
 
 test "every static id has a unique name and a typed frontend entry" {
     inline for (operators) |op| {
-        const P = definition(op);
+        const P = Primitive(op);
         try std.testing.expectEqual(op, P.id);
         try std.testing.expectEqual(op, lookup(P.schema.name).?);
-        try std.testing.expect(P.Inputs == (comptime get(op)).Inputs());
         try std.testing.expect((P.Attrs == inference.ReductionAttrs) == (P.schema.kind == .reduction));
-        try std.testing.expectEqual(P.schema.arity(), @typeInfo(P.Inputs).@"struct".field_names.len);
+        try std.testing.expectEqual(P.schema.arity(), @typeInfo(P.Inputs).array.len);
     }
 }
 
 test "typed primitive inference without storage" {
-    const P = definition(.matmul);
+    const P = Primitive(.matmul);
     const a = try Value.init(.float32, &.{ 2, 1, 4, 0 });
     const b = try Value.init(.float32, &.{ 3, 0, 6 });
-    const out = try P.infer(.{ .lhs = a, .rhs = b }, .{}, .{ .precision = .bfloat16 });
+    const out = try P.infer(.{ a, b }, .{}, .{ .precision = .bfloat16 });
     try std.testing.expectEqualSlices(isize, &.{ 2, 3, 4, 6 }, out.result.dims());
     try std.testing.expectEqual(DType.bfloat16, out.result.dtype);
-    try std.testing.expectError(error.IncompatibleShape, P.infer(.{ .lhs = a, .rhs = a }, .{}, .{}));
+    try std.testing.expectError(error.IncompatibleShape, P.infer(.{ a, a }, .{}, .{}));
 }
 
 test "typed inference validates modes and weak operands across every primitive kind" {
     const a = try Value.init(.float32, &.{ 2, 2 });
     const weak = Value.scalar(.float64);
-    const add = definition(.add);
-    const result = try add.infer(.{ .lhs = weak, .rhs = a }, .{}, .{});
+    const add = Primitive(.add);
+    const result = try add.infer(.{ weak, a }, .{}, .{});
     try std.testing.expectEqual(a.dtype, result.result.dtype);
-    try std.testing.expectEqual(a.dtype, result.types.lhs);
-    try std.testing.expectError(error.InvalidOperation, add.infer(.{ .lhs = weak, .rhs = a }, .{}, .{ .mode = .inplace }));
-    try std.testing.expectError(error.InvalidOperation, add.infer(.{ .lhs = weak, .rhs = weak }, .{}, .{}));
-    try std.testing.expectError(error.InvalidOperation, definition(.neg).infer(.{ .input = weak }, .{}, .{}));
-    try std.testing.expectError(error.InvalidOperation, definition(.matmul).infer(.{ .lhs = a, .rhs = a }, .{}, .{ .mode = .inplace }));
-    try std.testing.expectError(error.InvalidOperation, definition(.copy).infer(.{ .lhs = a, .rhs = a }, .{}, .{}));
-    const sum = try definition(.sum).infer(.{ .input = a }, .{ .keep = true }, .{});
+    try std.testing.expectEqual(a.dtype, result.types.inputs[0]);
+    try std.testing.expectError(error.InvalidOperation, add.infer(.{ weak, a }, .{}, .{ .mode = .inplace }));
+    try std.testing.expectError(error.InvalidOperation, add.infer(.{ weak, weak }, .{}, .{}));
+    try std.testing.expectError(error.InvalidOperation, Primitive(.neg).infer(.{weak}, .{}, .{}));
+    try std.testing.expectError(error.InvalidOperation, Primitive(.matmul).infer(.{ a, a }, .{}, .{ .mode = .inplace }));
+    try std.testing.expectError(error.InvalidOperation, Primitive(.copy).infer(.{ a, a }, .{}, .{}));
+    const sum = try Primitive(.sum).infer(.{a}, .{ .keep = true }, .{});
     try std.testing.expectEqualSlices(isize, &.{ 1, 1 }, sum.result.dims());
 }
 
@@ -109,9 +89,9 @@ test "inferred shapes retain high ranks after the input backing changes" {
     const input = try Value.init(.float32, &axes);
     var unary: Shape.Axes = undefined;
     var binary: Shape.Axes = undefined;
-    const neg = try definition(.neg).infer(.{ .input = input }, .{}, .{ .spill = &unary });
-    const add = try definition(.add).infer(.{ .lhs = input, .rhs = input }, .{}, .{ .spill = &binary });
-    try std.testing.expectError(error.Overflow, definition(.neg).infer(.{ .input = input }, .{}, .{}));
+    const neg = try Primitive(.neg).infer(.{input}, .{}, .{ .spill = &unary });
+    const add = try Primitive(.add).infer(.{ input, input }, .{}, .{ .spill = &binary });
+    try std.testing.expectError(error.Overflow, Primitive(.neg).infer(.{input}, .{}, .{}));
     axes[1] = 99;
     try std.testing.expectEqualSlices(isize, &.{ 1, 2, 3, 4, 5 }, neg.result.dims());
     try std.testing.expectEqualSlices(isize, neg.result.dims(), add.result.dims());

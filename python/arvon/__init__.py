@@ -8,6 +8,8 @@ from ._native import (
     configure_cuda_libraries,
     cuda_available,
     cuda_libraries,
+    cuda_memory_stats,
+    cuda_synchronize,
     empty_cache,
     explain,
     memory_stats,
@@ -16,6 +18,7 @@ from ._native import (
 from .abstract import AbstractValue, eval_shape
 from .batching import batch, vmap
 from .broadcasting import broadcast_arrays, broadcast_tensors, broadcast_to
+from .composite import Composite, composite, mean_square, square
 from .custom import (
     CustomPrimitive,
     CustomSchema,
@@ -30,6 +33,7 @@ from .transforms import Primitive, primitives
 
 __all__ = [
     "AbstractValue",
+    "Composite",
     "CustomPrimitive",
     "CustomSchema",
     "Primitive",
@@ -40,20 +44,25 @@ __all__ = [
     "broadcast_shapes",
     "broadcast_tensors",
     "broadcast_to",
+    "composite",
     "configure_cuda_libraries",
     "cuda_available",
     "cuda_libraries",
+    "cuda_memory_stats",
+    "cuda_synchronize",
     "custom_op",
     "custom_primitives",
     "empty_cache",
     "eval_shape",
     "explain",
+    "mean_square",
     "memory_stats",
     "primitives",
     "register_kernel",
     "register_primitive",
     "register_rule",
     "reset_peak_memory_stats",
+    "square",
     "unregister",
     "vmap",
 ]

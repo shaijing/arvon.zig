@@ -4,7 +4,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
-from math import prod
 from operator import index
 
 
@@ -89,28 +88,6 @@ def _axis(axis, rank):
     return i % rank
 
 
-def _dims(args):
-    return (
-        tuple(args[0])
-        if len(args) == 1 and isinstance(args[0], (tuple, list))
-        else args
-    )
-
-
-def _reshape_dims(original, shape):
-    """Resolve a reshape when storage cannot supply the logical element count."""
-    shape = tuple(map(index, shape))
-    size = prod(original)
-    if shape.count(-1) == 1:
-        known = -prod(shape)
-        if known <= 0:
-            raise ValueError("cannot infer the logical dimension")
-        shape = tuple(size // known if d == -1 else d for d in shape)
-    if any(n < 0 for n in shape) or prod(shape) != size:
-        raise ValueError("incompatible logical shape")
-    return shape
-
-
 class Tracer:
     """An operand visible at one transform level, with its parent value."""
 
@@ -143,7 +120,7 @@ class Tracer:
         op = primitives[name]
         if op.kind == "mutation":
             raise TypeError("mutation is not supported while tracing")
-        args = (a, b) if op.kind in {"matmul", "binary"} else (a,)
+        args = (a, b) if op.arity == 2 else (a,)
         params = {"dim": dim, "keepdim": bool(keep)} if op.kind == "reduction" else {}
         return _dispatch(args, "_process", op, params)
 
@@ -164,47 +141,39 @@ class Tracer:
     def __bool__(self):
         raise TypeError("a traced Tensor cannot control Python branching")
 
-    def __neg__(self):
-        return _primitive("neg")(self)
+    def _view(self, name, *args, **kwargs):
+        return _dispatch((self,), "_apply_view", name, (args, kwargs, 0))
 
-    def __abs__(self):
-        return _primitive("abs")(self)
+    @property
+    def T(self):
+        return self._view("reverse")
 
-    def __add__(self, x):
-        return _primitive("add")(self, x)
+    def __getitem__(self, key):
+        return self._view("index", key)
 
-    def __sub__(self, x):
-        return _primitive("sub")(self, x)
+    def reshape(self, *shape):
+        return self._view("reshape", *shape)
 
-    def __mul__(self, x):
-        return _primitive("mul")(self, x)
+    def view(self, *args, **kwargs):
+        return self._view("view", *args, **kwargs)
 
-    def __truediv__(self, x):
-        return _primitive("div")(self, x)
+    def flatten(self, start_dim=0, end_dim=-1):
+        return self._view("flatten", start_dim, end_dim)
 
-    def __floordiv__(self, x):
-        return _primitive("floor_divide")(self, x)
+    def permute(self, *dims):
+        return self._view("permute", *dims)
 
-    def __matmul__(self, x):
-        return _primitive("matmul")(self, x)
+    def transpose(self, dim0, dim1):
+        return self._view("transpose", dim0, dim1)
 
-    __radd__ = __add__
-    __rmul__ = __mul__
+    def unsqueeze(self, dim):
+        return self._view("unsqueeze", dim)
 
-    def __rsub__(self, x):
-        return _primitive("sub")(x, self)
+    def squeeze(self, dim=None):
+        return self._view("squeeze", dim)
 
-    def __rtruediv__(self, x):
-        return _primitive("div")(x, self)
+    def broadcast_to(self, shape):
+        return self._view("broadcast_to", shape)
 
-    def __rfloordiv__(self, x):
-        return _primitive("floor_divide")(x, self)
-
-    def __rmatmul__(self, x):
-        return _primitive("matmul")(x, self)
-
-
-def _primitive(name):
-    from .transforms import primitives
-
-    return primitives[name]
+    def expand(self, *shape):
+        return self._view("expand", *shape)

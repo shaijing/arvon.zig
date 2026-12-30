@@ -96,8 +96,16 @@ fn Export(comptime T: type) type {
         fn destroy(ptr: *T) callconv(.c) void {
             const box: *@This() = @ptrCast(@alignCast(ptr.manager_ctx.?));
             const owner = box.owner;
+            const location = box.managed.dl_tensor.device;
             allocator.destroy(box);
             if (py.Py_IsInitialized() == 0 or py.Py_IsFinalizing() != 0) return;
+            // An external consumer can use non-blocking streams outside
+            // Arvon's ordering. Drain those uses before the last owner can
+            // return this buffer to the legacy-stream cache.
+            if (location.kind == 2 and location.id >= 0) {
+                const dev = core.Device{ .location = .{ .cuda = @intCast(location.id) } };
+                dev.synchronize() catch {};
+            }
             const state = py.PyGILState_Ensure();
             defer py.PyGILState_Release(state);
             pyz.decref(owner);

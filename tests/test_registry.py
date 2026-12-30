@@ -69,6 +69,19 @@ class FrontendTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             A((1,) * 33, "int64")
 
+    def test_execution_precision_and_high_rank_diagnostics(self):
+        x = T(range(6), "float16").view((1,) * 30 + (2, 3))
+        add = z.explain("add", x, 1)
+        self.assertEqual(add["shape"], x.shape)
+        self.assertEqual((add["dtype"], add["compute_dtype"]), ("float16", "float32"))
+        self.assertIsNone(add["accumulator"])
+        self.assertEqual(z.explain("sum", x)["accumulator"], "float64")
+        self.assertEqual(z.explain("sum", T([1, 2]))["accumulator"], "int128")
+        self.assertEqual(z.explain("abs", T([1j], "complex64"))["compute_dtype"], "complex64")
+        product = z.explain("matmul", x, x.transpose(-1, -2))
+        self.assertEqual(product["compute_dtype"], "float32")
+        self.assertEqual(product["accumulator"], "float32")
+
     def test_explain_and_numeric_slots(self):
         a = T([[1, 2], [3, 4]], "float32")
         before = a.tolist()

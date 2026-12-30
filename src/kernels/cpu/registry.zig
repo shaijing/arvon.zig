@@ -9,7 +9,7 @@ const reduction = @import("reduction.zig");
 const matmul = @import("matmul.zig");
 
 pub fn Kernel(comptime id: api.Operator) type {
-    const kind = frontend.definition(id).schema.kind;
+    const kind = frontend.get(id).kind;
     return struct {
         pub const op = id;
         pub const backend = api.Backend.cpu;
@@ -26,13 +26,13 @@ pub fn Kernel(comptime id: api.Operator) type {
         pub fn run(args: *const api.Prepared(op, backend)) api.KernelError!void {
             const dst = args.output;
             switch (kind) {
-                .binary => try binary.run(op, dst.layout.dtype, dst, args.a, args.b.?),
-                .unary => try unary.run(op, dst, args.a),
-                .matmul => try matmul.run(args.detail, .{ args.a.data, args.b.?.data }, dst),
-                .reduction => try reduction.run(op, args.a.data, args.detail, dst),
+                .binary => try binary.run(op, dst.layout.dtype, dst, args.inputs[0], args.inputs[1]),
+                .unary => try unary.run(op, dst, args.inputs[0]),
+                .matmul => try matmul.run(args.detail, .{ args.inputs[0].data, args.inputs[1].data }, dst),
+                .reduction => try reduction.run(op, args.inputs[0].data, args.detail, dst),
                 .mutation => switch (op) {
-                    .fill => mutation.fill(dst, args.b.?),
-                    .copy => mutation.copy(dst, args.b.?),
+                    .fill => mutation.fill(dst, args.inputs[1]),
+                    .copy => mutation.copy(dst, args.inputs[1]),
                     else => @compileError("missing CPU mutation: " ++ @tagName(op)),
                 },
             }

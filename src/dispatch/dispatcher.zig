@@ -13,7 +13,6 @@ const Storage = @import("../core/storage.zig").Storage;
 const mutation = @import("../kernels/cpu/mutation.zig");
 const View = @import("../core/view.zig").View(.cpu);
 const ids = @import("primitive.zig");
-const inference = @import("../ops/infer.zig");
 const api = @import("kernel_api.zig");
 pub const Operator = ids.Operator;
 pub const DispatchKey = ids.DispatchKey;
@@ -26,12 +25,14 @@ pub const placement = @import("placement.zig");
 pub const autocast = @import("autocast.zig");
 pub const AbstractValue = @import("abstract.zig").AbstractValue;
 const Layout = @import("../core/layout.zig").Layout;
-pub const OutputMode = enum { allocate, direct, temporary };
+pub const Primitive = registry.Primitive;
 
 /// A borrowed allocation and its original (unbroadcast) layout.
 pub const Operand = struct {
     layout: *const Layout,
     buffer: Buffer,
+    // Original Python number type before unboxing into the promoted dtype.
+    scalar_dtype: ?DType = null,
 
     pub fn host(v: View) !Operand {
         return .{ .layout = v.layout, .buffer = try Buffer.host(v) };
@@ -52,39 +53,87 @@ pub const Operand = struct {
     }
 };
 
+/// Copy or cast into freshly allocated storage on the source device.
+pub fn castInto(dst: Operand, src: Operand) !void {
+    const location = dst.buffer.location;
+    if (!location.eql(src.buffer.location)) return error.DeviceMismatch;
+    if (!std.mem.eql(isize, dst.layout.dims(), src.layout.dims())) return error.IncompatibleShape;
+    if (!dst.buffer.writable or dst.layout.hasInternalOverlap()) return error.ReadOnly;
+    try dst.buffer.validate(dst.layout);
+    try src.buffer.validate(src.layout);
+    if (dst.buffer.overlaps(dst.layout, src.buffer, src.layout)) return error.InvalidOperation;
+    if (location == .cpu) return mutation.cast(dst.view(), src.view());
+    if (dst.layout.dtype == src.layout.dtype) {
+        const dev = Device{ .location = location };
+        return dev.copy(dst.buffer, dst.layout, src.buffer, src.layout);
+    }
+    if (location != .cuda) return error.InvalidCast;
+    const V = @import("../core/view.zig").View(.cuda);
+    return kernels.cudaCastInto(try V.device(dst.layout, dst.buffer, true), try V.device(src.layout, src.buffer, false));
+}
+
 pub const Options = struct {
     backend: DispatchKey = .auto,
     mode: Mode = .functional,
     axes: [Shape.max_rank]bool = @splat(true),
     keep: bool = false,
     precision: ?DType = null,
-    lhs: ?DeviceLocation = null,
-    rhs: ?DeviceLocation = null,
-    dst: ?DeviceLocation = null,
 };
 
-pub inline fn infer(comptime op: Operator, a: AbstractValue, b: ?AbstractValue, options: Options, axes: ?*Shape.Axes) !inference.Result {
-    const P = registry.definition(op);
-    if ((b != null) != (P.schema.arity() == 2)) return error.InvalidOperation;
+pub inline fn infer(comptime op: Operator, inputs: Primitive(op).Inputs, options: Options, axes: ?*Shape.Axes) !Primitive(op).Result {
+    const P = Primitive(op);
     if (options.backend == .meta and options.mode != .functional) return error.InvalidOperation;
-    const inputs: P.Inputs = if (comptime P.schema.arity() == 2) .{ .lhs = a, .rhs = b.? } else .{ .input = a };
     const attrs: P.Attrs = if (P.schema.kind == .reduction) .{ .axes = options.axes, .keep = options.keep } else .{};
     return P.infer(inputs, attrs, .{ .mode = options.mode, .precision = options.precision, .spill = axes });
 }
 
-pub inline fn bind(comptime op: Operator, a: AbstractValue, b: ?AbstractValue, options: Options) !ExecutionPlan(op) {
-    const target = try placement.resolve(options.lhs, options.rhs, options.dst, options.backend);
-    const rank = @max(a.shape.rank, if (b) |rhs| rhs.shape.rank else 0);
-    const extra = if (rank > Shape.inline_rank) try allocator.create(ExecutionPlan(op).Spill) else null;
-    errdefer if (extra) |s| allocator.destroy(s);
-    const axes = if (extra) |s| &s.output else null;
-    const inferred = try infer(op, a, b, options, axes);
-    if (target.resident() and registry.get(op).autocast != .none and options.precision != null and inferred.types.lhs != a.dtype)
-        return error.UnsupportedDeviceCast;
-    var call = try ExecutionPlan(op).start(inferred, options, target);
-    call.spill = extra;
-    if (comptime registry.get(op).kind == .binary) call.weak = if (a.weak_type) 0 else if (b.?.weak_type) 1 else null;
+pub const Destination = union(enum) {
+    allocate: Layout,
+    direct: Operand,
+    temporary: struct { target: Operand, layout: Layout },
+
+    pub fn layout(self: *const Destination) *const Layout {
+        return switch (self.*) {
+            .allocate => |*l| l,
+            .direct => |v| v.layout,
+            .temporary => |*tmp| &tmp.layout,
+        };
+    }
+};
+
+/// Only return a plan after its backend has accepted the actual layouts.
+pub fn plan(comptime op: Operator, inputs: api.Inputs(op, Operand), out: ?Operand, options: Options) !ExecutionPlan(op) {
+    var call = try ExecutionPlan(op).prepare(inputs, out, options);
+    errdefer call.deinit();
+    try kernels.select(op, call.target.backend(), &call.query(), null);
     return call;
+}
+
+/// Diagnostics borrow no input memory. High-rank output dimensions are copied
+/// to the caller's axes so even a rejected probe can be inspected safely.
+pub fn Diagnostic(comptime op: Operator) type {
+    return struct {
+        report: kernels.Report,
+        output: AbstractValue,
+        types: promotion.TypePlan(Primitive(op).arity),
+        target: DeviceLocation,
+        staged: bool,
+        temporary_bytes: usize,
+    };
+}
+
+pub fn explain(comptime op: Operator, inputs: api.Inputs(op, Operand), out: ?Operand, options: Options, axes: *Shape.Axes) !Diagnostic(op) {
+    var call = try ExecutionPlan(op).prepare(inputs, out, options);
+    defer call.deinit();
+    const staged = call.destination == .temporary;
+    return .{
+        .report = kernels.explain(op, call.target.backend(), &call.query()),
+        .output = .{ .dtype = call.output.dtype, .shape = Shape.copy(call.output.dims(), axes) },
+        .types = call.types,
+        .target = call.target,
+        .staged = staged,
+        .temporary_bytes = if (staged) call.destination.layout().nbytes() else 0,
+    };
 }
 
 fn unsafeAlias(dst: View, src: View) bool {
@@ -99,195 +148,143 @@ fn validateOutput(expected: *const AbstractValue, dst: *const Layout, mode: Mode
         (expected.dtype.isFloat() and !dst.dtype.isFloat() and !dst.dtype.isComplex()) or dst.dtype == .boolean) return error.InvalidCast;
 }
 
-/// One owner for inference, derived layouts, residuals and scratch. Only
-/// caller-owned input pointers survive preparation. Resolve derived layouts
-/// on demand so moving a call before execution cannot leave self-pointers.
+/// Execution plan. Layouts borrowed from operands must outlive run().
+/// Derived layouts are addressed on demand so the plan can move safely.
 pub fn ExecutionPlan(comptime op: Operator) type {
-    const schema = registry.get(op);
-    const casts_inputs = schema.autocast != .none;
+    const P = Primitive(op);
+    const schema = P.schema;
+    const n = P.arity;
+    const casts_inputs = schema.autocast() != .none;
     const derives = schema.kind == .binary or schema.kind == .mutation or casts_inputs;
-    const reduction = schema.kind == .reduction;
     return struct {
         const Self = @This();
-        // One stable allocation for all high-rank intermediates. The call
-        // can be moved, but ownership must be transferred with it.
         const Spill = struct {
             output: Shape.Axes,
             dense: Layout.Spill,
-            derived: if (derives) [2]Layout.Spill else void,
+            derived: if (derives) [n]Layout.Spill else void,
             detail: switch (schema.kind) {
                 .matmul => MatmulPlan.Spill,
                 .reduction => ReductionPlan.Spill,
                 else => void,
             },
         };
-        spill: ?*Spill = null,
-        output: AbstractValue,
-        types: promotion.TypePlan,
-        mode: Mode,
-        meta: bool,
-        target: DeviceLocation,
-        attrs: if (reduction) inference.ReductionAttrs else void,
-        casts: if (casts_inputs) autocast.Buffers else void = if (casts_inputs) .{} else {},
-        a: *const Layout = undefined,
-        b: ?*const Layout = undefined,
-        derived: if (derives) [2]?Layout else void = undefined,
-        detail: api.Detail(op) = undefined,
-        output_mode: OutputMode = .allocate,
-        dense: Layout = undefined,
-        lhs: Operand = undefined,
-        rhs: ?Operand = null,
-        out: ?Operand = null,
-        weak: ?u1 = null,
 
-        inline fn start(out: inference.Result, options: Options, target: DeviceLocation) !Self {
-            if (options.backend != .meta and !kernels.supports(op, target.backend())) return error.UnsupportedBackend;
-            return .{
-                .output = out.result,
-                .types = out.types,
-                .mode = options.mode,
-                .meta = options.backend == .meta,
-                .target = target,
-                .attrs = if (reduction) .{ .axes = options.axes, .keep = options.keep } else {},
-            };
-        }
+        inputs: [n]Operand,
+        output: AbstractValue,
+        types: promotion.TypePlan(n),
+        target: DeviceLocation,
+        destination: Destination,
+        spill: ?*Spill,
+        derived: if (derives) [n]?Layout else void,
+        detail: api.Detail(op),
 
         pub fn deinit(self: *Self) void {
-            if (casts_inputs) self.casts.deinit();
             if (self.spill) |s| allocator.destroy(s);
         }
 
-        fn init(a: *const Layout, b: ?*const Layout, options: Options) !Self {
-            var call = try bind(op, a.abstractify(), if (b) |rhs| rhs.abstractify() else null, options);
-            errdefer call.deinit();
-            try call.deriveLayouts(a, b);
-            return call;
-        }
-
-        inline fn deriveLayouts(self: *Self, a: *const Layout, b: ?*const Layout) !void {
-            self.a = a;
-            self.b = b;
-            const output = &self.output;
-            if (casts_inputs) {
-                self.derived[0] = autocast.plan(a, self.types.lhs, if (self.spill) |s| &s.derived[0] else null);
-                self.derived[1] = autocast.plan(b.?, self.types.rhs.?, if (self.spill) |s| &s.derived[1] else null);
+        fn prepare(inputs: [n]Operand, out: ?Operand, options: Options) !Self {
+            if (options.backend == .meta or (out != null) != (options.mode != .functional)) return error.InvalidOperation;
+            var values: P.Inputs = undefined;
+            var locations: [n]?DeviceLocation = undefined;
+            var high = false;
+            inline for (inputs, 0..) |v, i| {
+                if (v.scalar_dtype) |dtype| {
+                    if (v.layout.shape.rank != 0 or v.buffer.location != .cpu) return error.InvalidOperation;
+                    values[i] = AbstractValue.scalar(dtype);
+                    locations[i] = null;
+                } else {
+                    values[i] = v.layout.abstractify();
+                    locations[i] = v.buffer.location;
+                }
+                high = high or v.layout.shape.rank > Shape.inline_rank;
+                try v.buffer.validate(v.layout);
             }
-            switch (schema.kind) {
-                .binary, .mutation => {
-                    inline for (.{ a, b.? }, 0..) |src, i| {
-                        self.derived[i] = if (std.mem.eql(isize, src.dims(), output.dims())) null else src.broadcastTo(output.dims(), if (self.spill) |s| &s.derived[i] else null) orelse return error.Overflow;
+            const target = try placement.resolve(&locations, if (out) |v| v.buffer.location else null, options.backend);
+            const spill = if (high) try allocator.create(Spill) else null;
+            errdefer if (spill) |s| allocator.destroy(s);
+            const result = try infer(op, values, options, if (spill) |s| &s.output else null);
+            if (!kernels.supports(op, target.backend())) return error.UnsupportedBackend;
+            if (target.resident() and casts_inputs and result.types.inputs[0] != values[0].dtype) return error.UnsupportedDeviceCast;
+            if (result.types.weak) |i| if (inputs[i].layout.dtype != result.types.inputs[i]) return error.InvalidCast;
+
+            var derived: if (derives) [n]?Layout else void = if (derives) @splat(null) else {};
+            var layouts: [n]*const Layout = undefined;
+            inline for (inputs, 0..) |v, i| {
+                layouts[i] = v.layout;
+                if (derives) {
+                    const axes = if (spill) |s| &s.derived[i] else null;
+                    if (casts_inputs) {
+                        derived[i] = autocast.plan(v.layout, result.types.inputs[i], axes);
+                    } else if (!std.mem.eql(isize, v.layout.dims(), result.result.dims())) {
+                        derived[i] = v.layout.broadcastTo(result.result.dims(), axes) orelse return error.Overflow;
                     }
-                },
-                .unary => {},
-                .reduction => self.detail = ReductionPlan.initPrepared(a.*, self.attrs.axes, self.attrs.keep, output.dtype, if (self.spill) |s| &s.detail else null),
-                .matmul => self.detail = MatmulPlan.initPrepared(self.left().*, self.right().?.*, output.dtype, output.dims(), if (self.spill) |s| &s.detail else null),
-            }
-        }
-
-        pub inline fn left(self: *const Self) *const Layout {
-            if (derives) if (self.derived[0]) |*layout| return layout;
-            return self.a;
-        }
-        pub inline fn right(self: *const Self) ?*const Layout {
-            if (derives) if (self.derived[1]) |*layout| return layout;
-            return self.b;
-        }
-
-        fn input(self: *const Self, comptime index: u1, view: View) View {
-            const layout = if (index == 0) self.left() else self.right().?;
-            return .{ .data = view.data, .layout = layout };
-        }
-
-        fn outputMode(self: *const Self, output: Operand) !OutputMode {
-            const dst = output.layout;
-            const out = output.buffer;
-            if (!out.location.eql(self.target)) return error.DeviceMismatch;
-            if (!out.writable) return error.ReadOnly;
-            try validateOutput(&self.output, dst, self.mode);
-            try out.validate(dst);
-            if (dst.dtype != self.output.dtype) return .temporary;
-            if (self.target.resident()) {
-                // Device transfers accept strided targets. Their source is
-                // snapshotted before broadcasting if the two buffers overlap.
-                if (schema.kind == .mutation) return .direct;
-                if (!dst.isContiguous() or !out.aligned(dst)) return .temporary;
-                if (out.overlaps(dst, self.lhs.buffer, self.left())) return .temporary;
-                if (self.rhs) |v| if (out.overlaps(dst, v.buffer, self.right().?)) return .temporary;
-                return .direct;
-            }
-            return if (self.stage(output.view())) .temporary else .direct;
-        }
-
-        fn stage(self: *const Self, d: View) bool {
-            const dst = d.layout;
-            const lhs = self.lhs.view();
-            const rhs = if (self.rhs) |v| v.view() else null;
-            if (schema.kind == .matmul) {
-                // Each converted input has independent storage.
-                return !dst.isContiguous() or
-                    !(dst.dtype.isFloat() or dst.dtype.isComplex()) or
-                    (self.left().dtype == lhs.layout.dtype and d.overlaps(lhs)) or
-                    (self.right().?.dtype == rhs.?.layout.dtype and d.overlaps(rhs.?));
-            }
-            const a = self.input(0, lhs);
-            const b = if (rhs) |v| self.input(1, v) else null;
-            return switch (schema.kind) {
-                .binary => unsafeAlias(d, a) or unsafeAlias(d, b.?),
-                .unary => unsafeAlias(d, a) or (!dst.dtype.isFloat() and !dst.dtype.isComplex()),
-                .matmul => unreachable,
-                .reduction => !dst.isContiguous() or
-                    !(dst.dtype.isFloat() or dst.dtype.isComplex()) or d.overlaps(a) or (b != null and d.overlaps(b.?)),
-                .mutation => unsafeAlias(d, b.?) and !(d.isContiguous() and b.?.isContiguous()),
-            };
-        }
-
-        /// Bind storage after dtype inference so Python scalars can be unboxed
-        /// directly into the promoted type. No allocation or transfer here.
-        pub fn prepare(self: *Self, lhs: Operand, rhs: ?Operand, out: ?Operand) !void {
-            if (self.meta or (rhs != null) != (schema.arity() == 2)) return error.InvalidOperation;
-            inline for (.{ @as(?Operand, lhs), rhs }, 0..) |input_value, i| {
-                if (input_value) |v| {
-                    if (!v.buffer.location.eql(self.target) and
-                        !(self.weak == @as(u1, i) and v.buffer.location == .cpu and v.layout.shape.rank == 0)) return error.DeviceMismatch;
-                    try v.buffer.validate(v.layout);
+                    if (derived[i]) |*l| layouts[i] = l;
                 }
             }
-            self.lhs = lhs;
-            self.rhs = rhs;
-            self.out = out;
-            try self.deriveLayouts(lhs.layout, if (rhs) |v| v.layout else null);
-            self.output_mode = if (out) |d| try self.outputMode(d) else .allocate;
-            if (self.output_mode != .direct) {
-                const dtype = if (self.target.resident() and schema.kind == .binary and out != null) out.?.layout.dtype else self.output.dtype;
-                self.dense = Layout.dense(dtype, self.output.dims(), if (self.spill) |s| &s.dense else null);
-            }
+            const detail = switch (schema.kind) {
+                .reduction => ReductionPlan.initPrepared(layouts[0].*, options.axes, options.keep, result.result.dtype, if (spill) |s| &s.detail else null),
+                .matmul => MatmulPlan.initPrepared(layouts[0].*, layouts[1].*, result.result.dtype, result.result.dims(), if (spill) |s| &s.detail else null),
+                else => {},
+            };
+            const dest: Destination = blk: {
+                if (out) |d| {
+                    if (!d.buffer.writable) return error.ReadOnly;
+                    try validateOutput(&result.result, d.layout, options.mode);
+                    try d.buffer.validate(d.layout);
+                    if (d.layout.dtype == result.result.dtype and !stage(inputs, layouts, d)) break :blk .{ .direct = d };
+                }
+                const dtype = if (target.resident() and schema.kind == .binary and out != null) out.?.layout.dtype else result.result.dtype;
+                const dense = Layout.dense(dtype, result.result.dims(), if (spill) |s| &s.dense else null);
+                if (out) |d| break :blk .{ .temporary = .{ .target = d, .layout = dense } };
+                break :blk .{ .allocate = dense };
+            };
+            return .{ .inputs = inputs, .target = target, .spill = spill, .output = result.result, .types = result.types, .derived = derived, .detail = detail, .destination = dest };
         }
 
-        pub fn destination(self: *const Self) *const Layout {
-            return if (self.output_mode == .direct) self.out.?.layout else &self.dense;
+        fn stage(inputs: [n]Operand, layouts: [n]*const Layout, output: Operand) bool {
+            const dst = output.layout;
+            const out = output.buffer;
+            if (out.location.resident()) {
+                // Transfers already snapshot aliased sources before expansion.
+                if (schema.kind == .mutation) return false;
+                if (!dst.isContiguous() or !out.aligned(dst)) return true;
+                inline for (inputs, layouts) |v, l| if (out.overlaps(dst, v.buffer, l)) return true;
+                return false;
+            }
+            const d = output.view();
+            if (schema.kind == .matmul or schema.kind == .reduction) {
+                if (!dst.isContiguous() or !(dst.dtype.isFloat() or dst.dtype.isComplex())) return true;
+                inline for (inputs, layouts) |v, l| if (l.dtype == v.layout.dtype and d.overlaps(v.view())) return true;
+                return false;
+            }
+            if (schema.kind == .unary and !dst.dtype.isFloat() and !dst.dtype.isComplex()) return true;
+            inline for (inputs, layouts) |v, l| {
+                const input = v.view().withLayout(l);
+                if (unsafeAlias(d, input) and !(schema.kind == .mutation and d.isContiguous() and input.isContiguous())) return true;
+            }
+            return false;
+        }
+
+        pub fn layout(self: *const Self, comptime i: usize) *const Layout {
+            if (derives) if (self.derived[i]) |*l| return l;
+            return self.inputs[i].layout;
         }
 
         fn query(self: *const Self) api.Query(op) {
-            return api.Query(op).init(self.left(), self.right(), self.destination(), &self.detail);
+            var layouts: [n]*const Layout = undefined;
+            inline for (0..n) |i| layouts[i] = self.layout(i);
+            return api.Query(op).init(layouts, self.destination.layout(), &self.detail, self.types.compute);
         }
 
-        pub fn explain(self: *const Self) kernels.Report {
-            return kernels.explain(op, self.target.backend(), &self.query());
-        }
-
-        pub fn select(self: *const Self) !void {
-            if (self.meta) return error.InvalidOperation;
-            try kernels.select(op, self.target.backend(), &self.query(), null);
-        }
-
-        pub fn run(self: *Self, fresh: ?Buffer) !void {
+        pub fn run(self: *const Self, fresh: ?Buffer) !void {
             const dev = Device{ .location = self.target };
-            const dst = self.destination();
+            const dst = self.destination.layout();
             var tmp: ?Storage = null;
             defer if (tmp) |*storage| storage.deinit(allocator);
-            const output: Buffer = switch (self.output_mode) {
-                .allocate => fresh orelse return error.InvalidOperation,
-                .direct => self.out.?.buffer,
+            if ((fresh != null) != (self.destination == .allocate)) return error.InvalidOperation;
+            const output: Buffer = switch (self.destination) {
+                .allocate => fresh.?,
+                .direct => |d| d.buffer,
                 .temporary => blk: {
                     tmp = try dev.allocate(dst.nbytes());
                     break :blk tmp.?.buffer() orelse try Buffer.host(.{ .layout = dst, .data = tmp.?.cpu.origin(), .writable = true });
@@ -298,71 +295,79 @@ pub fn ExecutionPlan(comptime op: Operator) type {
             if (self.target.resident()) {
                 var uploaded: ?Storage = null;
                 defer if (uploaded) |*storage| storage.deinit(allocator);
-                const a = try self.lhs.upload(dev, &uploaded);
-                const b = if (self.rhs) |v| try v.upload(dev, &uploaded) else null;
-                try kernels.executeResident(op, &self.query(), a, b, output);
-                if (self.output_mode == .temporary) try dev.copy(self.out.?.buffer, self.out.?.layout, output, dst);
+                var buffers: [n]Buffer = undefined;
+                inline for (self.inputs, 0..) |v, i| buffers[i] = try v.upload(dev, &uploaded);
+                try kernels.executeResident(op, &self.query(), buffers, output);
+                if (self.destination == .temporary) {
+                    const target = self.destination.temporary.target;
+                    try dev.copy(target.buffer, target.layout, output, dst);
+                }
             } else {
-                var a = self.lhs.view();
-                var b = if (self.rhs) |v| v.view() else null;
-                if (casts_inputs) {
-                    a = try self.casts.convert(0, a, self.left());
-                    b = try self.casts.convert(1, b.?, self.right().?);
+                var casts: if (casts_inputs) autocast.Buffers else void = if (casts_inputs) .{} else {};
+                defer if (casts_inputs) casts.deinit();
+                var views: [n]View = undefined;
+                inline for (self.inputs, 0..) |v, i| {
+                    views[i] = if (casts_inputs) try casts.convert(i, v.view(), self.layout(i)) else v.view().withLayout(self.layout(i));
                 }
                 const result = (Operand{ .layout = dst, .buffer = output }).view();
-                try kernels.execute(op, self.input(0, a), if (b) |v| self.input(1, v) else null, result, &self.detail);
-                if (self.output_mode == .temporary) try mutation.writeBack(self.out.?.view(), result);
+                try kernels.execute(op, views, result, &self.detail);
+                if (self.destination == .temporary) try mutation.writeBack(self.destination.temporary.target.view(), result);
             }
         }
     };
 }
 
+fn testOperand(l: *const Layout) Operand {
+    const Dummy = struct {
+        var bytes: [512]u8 = @splat(0);
+    };
+    return .{ .layout = l, .buffer = .{ .location = .cpu, .handle = &Dummy.bytes, .size = Dummy.bytes.len } };
+}
+
 test "metadata and in-place validation use the same operator schema" {
     const a = Layout.vector(.int64, 3);
     const b = Layout.vector(.int64, 1);
-    const plan = try ExecutionPlan(.div).init(&a, &b, .{ .backend = .meta });
-    try std.testing.expectEqual(DType.float64, plan.output.dtype);
-    try std.testing.expectEqualSlices(isize, &.{3}, plan.output.dims());
-    const ip = try ExecutionPlan(.div).init(&a, &b, .{ .mode = .inplace });
-    try std.testing.expectError(error.InvalidCast, validateOutput(&ip.output, &a, .inplace));
-    try std.testing.expectError(error.IncompatibleShape, ExecutionPlan(.add).init(&b, &a, .{ .mode = .inplace }));
+    const meta = try infer(.div, .{ a.abstractify(), b.abstractify() }, .{ .backend = .meta }, null);
+    try std.testing.expectEqual(DType.float64, meta.result.dtype);
+    try std.testing.expectEqualSlices(isize, &.{3}, meta.result.dims());
+    try std.testing.expectError(error.InvalidCast, plan(.div, .{ testOperand(&a), testOperand(&b) }, testOperand(&a), .{ .mode = .inplace }));
+    try std.testing.expectError(error.IncompatibleShape, plan(.add, .{ testOperand(&b), testOperand(&a) }, testOperand(&b), .{ .mode = .inplace }));
 }
 
 test "moving a call keeps expanded layouts local and borrows unchanged layouts" {
     const a = Layout.vector(.float32, 3);
     const b = Layout.vector(.float32, 1);
-    const plan = try ExecutionPlan(.add).init(&a, &b, .{});
-    const moved = plan;
+    const original = try plan(.add, .{ testOperand(&a), testOperand(&b) }, null, .{});
+    const moved = original;
     try std.testing.expect(moved.spill == null);
-    try std.testing.expect(moved.left() == &a);
-    try std.testing.expect(moved.right().? == &moved.derived[1].?);
-    try std.testing.expectEqual(0, moved.right().?.steps()[0]);
+    try std.testing.expect(moved.layout(0) == &a);
+    try std.testing.expect(moved.layout(1) == &moved.derived[1].?);
+    try std.testing.expectEqual(0, moved.layout(1).steps()[0]);
 }
 
 test "call storage follows the operator schema" {
-    try std.testing.expect(@FieldType(ExecutionPlan(.add), "casts") == void);
-    try std.testing.expect(@FieldType(ExecutionPlan(.matmul), "attrs") == void);
+    try std.testing.expect(@FieldType(ExecutionPlan(.add), "inputs") == [2]Operand);
+    try std.testing.expect(@FieldType(ExecutionPlan(.sum), "inputs") == [1]Operand);
     try std.testing.expect(@FieldType(ExecutionPlan(.neg), "derived") == void);
     const a = try Layout.init(.float32, &.{ 2, 2 }, null);
-    const original = try ExecutionPlan(.matmul).init(&a, &a, .{ .precision = .bfloat16 });
+    const original = try plan(.matmul, .{ testOperand(&a), testOperand(&a) }, null, .{ .precision = .bfloat16 });
     var moved = original;
     defer moved.deinit();
-    try std.testing.expect(moved.left() == &moved.derived[0].?);
-    try std.testing.expect(moved.right().? == &moved.derived[1].?);
-    try std.testing.expectEqual(DType.bfloat16, moved.left().dtype);
-    try std.testing.expect(moved.casts.owned[0] == null);
+    try std.testing.expect(moved.layout(0) == &moved.derived[0].?);
+    try std.testing.expect(moved.layout(1) == &moved.derived[1].?);
+    try std.testing.expectEqual(DType.bfloat16, moved.layout(0).dtype);
 }
 
 test "a moved high-rank call owns distinct shapes for the result and broadcast operands" {
     var high: Layout.Spill = undefined;
     const a = try Layout.init(.float32, &.{ 2, 3, 1, 2, 1 }, &high);
     const b = Layout.vector(.float32, 4);
-    const original = try ExecutionPlan(.add).init(&a, &b, .{});
+    const original = try plan(.add, .{ testOperand(&a), testOperand(&b) }, null, .{});
     var moved = original;
     defer moved.deinit();
     try std.testing.expect(moved.spill != null);
     try std.testing.expectEqualSlices(isize, &.{ 2, 3, 1, 2, 4 }, moved.output.dims());
-    try std.testing.expectEqualSlices(isize, &.{ 24, 8, 8, 4, 0 }, moved.left().steps());
-    try std.testing.expectEqualSlices(isize, &.{ 0, 0, 0, 0, 4 }, moved.right().?.steps());
-    try std.testing.expectError(error.IncompatibleShape, ExecutionPlan(.add).init(&a, &b, .{ .mode = .inplace }));
+    try std.testing.expectEqualSlices(isize, &.{ 24, 8, 8, 4, 0 }, moved.layout(0).steps());
+    try std.testing.expectEqualSlices(isize, &.{ 0, 0, 0, 0, 4 }, moved.layout(1).steps());
+    try std.testing.expectError(error.IncompatibleShape, plan(.add, .{ testOperand(&a), testOperand(&b) }, testOperand(&a), .{ .mode = .inplace }));
 }

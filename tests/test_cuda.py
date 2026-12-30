@@ -52,6 +52,56 @@ class CudaMatmulTests(unittest.TestCase):
         self.assertIs(arvon.matmul(a, a, backend="cuda", out=out), out)
         self.assertEqual(out.tolist(), expected.tolist())
 
+    def test_cache_lifetime_and_explicit_sync(self):
+        arvon.empty_cache()
+        baseline = arvon.cuda_memory_stats()["allocated_bytes"]
+        x = arvon.Tensor(range(80), "float32").cuda()
+        view = x[::-1]
+        del x
+        self.assertEqual(arvon.cuda_memory_stats()["allocated_bytes"], baseline + 320)
+        del view
+        released = arvon.cuda_memory_stats()
+        self.assertEqual(released["allocated_bytes"], baseline)
+        if released["cached_bytes"]:
+            self.assertEqual(released["cached_bytes"], 320)
+            live = arvon.Tensor(range(80), "float32").cuda()
+            self.assertGreater(arvon.cuda_memory_stats()["cache_hits"], released["cache_hits"])
+            arvon.empty_cache()
+            self.assertEqual(arvon.cuda_memory_stats()["cached_bytes"], 0)
+            self.assertEqual(live[79], 79)
+        self.assertIsNone(arvon.cuda_synchronize(device=0))
+        with self.assertRaises(ValueError):
+            arvon.cuda_synchronize(-1)
+        with self.assertRaises(RuntimeError):
+            arvon.cuda_synchronize(100000)
+
+    def test_transpose_and_pitched_matrix_use_no_pack(self):
+        a = arvon.Tensor(range(120), "float32").reshape(4, 6, 5)
+        for selection in (slice(None), slice(None, None, -1), slice(None, None, 2)):
+            cpu = a[selection, 1:5, 1:4]
+            gpu = a.cuda()[selection, 1:5, 1:4]
+            lhs = gpu.transpose(-2, -1)
+            expected = cpu.transpose(-2, -1) @ cpu
+            out = (expected - expected).cuda()
+            before = arvon.cuda_memory_stats()
+            arvon.matmul(lhs, gpu, out=out)
+            after = arvon.cuda_memory_stats()
+            self.assertEqual(before["cache_hits"], after["cache_hits"])
+            self.assertEqual(before["cache_misses"], after["cache_misses"])
+            self.assertEqual(out.tolist(), expected.tolist())
+            self.assertEqual((gpu @ lhs).tolist(), (cpu @ cpu.transpose(-2, -1)).tolist())
+
+    def test_recycle_pending_gemm_and_copy(self):
+        cpu = arvon.Tensor(range(64), "float32").reshape(8, 8)
+        original = cpu.cuda()
+        flip = arvon.Tensor([[float(i + j == 7) for j in range(8)] for i in range(8)], "float32").cuda()
+        data = original
+        for _ in range(31):
+            data = (data @ flip).copy()
+        arvon.empty_cache()
+        self.assertEqual(data.tolist(), cpu[:, ::-1].tolist())
+        self.assertEqual(original.tolist(), cpu.tolist())
+
     def test_unsupported_dtype(self):
         a = arvon.Tensor([1, 2]).to("cuda")
         with self.assertRaises(TypeError):
@@ -79,6 +129,38 @@ class CudaTensorTests(unittest.TestCase):
         expected = a[:, ::-1] @ b
         self.check_tensor(a.cuda()[:, ::-1] @ b.cuda(), expected)
         self.check_tensor(arvon.matmul(a.to("cuda")[:, ::-1], b.to("cuda"), backend="cuda"), expected)
+
+    def test_cuda_cast_and_compute_precision(self):
+        dtypes = ("float16", "bfloat16", "float32", "float64")
+        for src in dtypes:
+            x = arvon.Tensor([1.5, -3.25, 10], src).cuda()[::-1]
+            self.assertEqual(arvon.explain("add", x, x)["compute_dtype"],
+                             "float64" if src == "float64" else "float32")
+            for dst in dtypes:
+                with self.subTest(src=src, dst=dst):
+                    for v in (x, x[:1], x[:0]):
+                        result = v.astype(dst)
+                        self.assertEqual((result.dtype, result.device), (dst, x.device))
+                        self.assertEqual(result.tolist(), v.tolist())
+                    result = x.astype(dst)
+                    result.zero_()
+                    self.assertEqual(x.tolist(), [10, -3.25, 1.5])
+            with self.assertRaises(TypeError):
+                x.astype("int32")
+
+    def test_chain_crosses_streams_and_reuses_conversion_scratch(self):
+        data = arvon.Tensor(range(36), "float32").reshape(6, 6)
+        eye = arvon.Tensor([[float(i == j) for j in range(6)] for i in range(6)], "float32").cuda()
+        delta = arvon.Tensor([1] * 6, "float16").cuda()
+        x = data.cuda()
+        for _ in range(32):
+            x = (x + delta) @ eye
+        total = x.sum()
+        self.assertEqual(total.item(), (data + 32).sum().item())
+        imported = arvon.Tensor.from_dlpack(x.__dlpack__(copy=False, max_version=(1, 0)))
+        result = imported @ eye
+        del imported, x
+        self.assertEqual(result.tolist(), (data + 32).tolist())
 
     def test_elementwise(self):
         for dtype in ("float16", "bfloat16", "float32", "float64"):

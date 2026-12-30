@@ -123,13 +123,33 @@ pub const DType = enum(u8) {
         };
     }
 
-    pub fn promote(a: DType, b: DType) DType {
+    const promotion_table = blk: {
+        @setEvalBranchQuota(50000);
+        const tags = std.meta.tags(DType);
+        var table: [tags.len][tags.len]DType = undefined;
+        for (tags, 0..) |a, i| {
+            for (tags[0 .. i + 1], 0..) |b, j| {
+                const result = promotionRule(a, b);
+                if (result != promotionRule(b, a) or (a == b and result != a))
+                    @compileError("inconsistent promotion: " ++ @tagName(a) ++ "/" ++ @tagName(b));
+                table[i][j] = result;
+                table[j][i] = result;
+            }
+        }
+        break :blk table;
+    };
+
+    pub inline fn promote(a: DType, b: DType) DType {
+        return promotion_table[@backingInt(a)][@backingInt(b)];
+    }
+
+    fn promotionRule(a: DType, b: DType) DType {
         if (a == b or b == .boolean) return a;
         if (a == .boolean) return b;
         if (a == .complex128 or b == .complex128) return .complex128;
         if (a.isComplex() or b.isComplex()) {
             const other = if (a.isComplex()) b else a;
-            return if (other.promote(.float32) == .float64) .complex128 else .complex64;
+            return if (other.promotionRule(.float32) == .float64) .complex128 else .complex64;
         }
         if (a == .float64 or b == .float64) return .float64;
         if (a.isFloat() or b.isFloat()) {

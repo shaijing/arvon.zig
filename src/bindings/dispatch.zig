@@ -132,8 +132,8 @@ fn parseAbstract(data: Obj, sizes: *core.Shape.Axes) ?D.AbstractValue {
     return a;
 }
 
-fn diagnostic(comptime op: Operator, plan: *const D.ExecutionPlan(op)) Obj {
-    const report = plan.explain();
+fn diagnostic(comptime op: Operator, plan: *const D.Diagnostic(op)) Obj {
+    const report = plan.report;
     const rejected = py.PyList_New(0);
     if (rejected == null) return null;
     defer pyz.decref(rejected);
@@ -147,8 +147,30 @@ fn diagnostic(comptime op: Operator, plan: *const D.ExecutionPlan(op)) Obj {
     if (shape == null) return null;
     defer pyz.decref(shape);
     const kernel: [*c]const u8 = if (report.name) |name| name.ptr else null;
-    const staged = plan.output_mode == .temporary;
-    return py.Py_BuildValue("{s:s,s:s,s:O,s:s,s:s,s:z,s:O,s:O,s:K}", "operator", D.registry.get(op).name.ptr, "backend", @tagName(plan.target.backend()).ptr, "shape", shape, "dtype", plan.output.dtype.name().ptr, "accumulator", plan.types.accumulator.name().ptr, "kernel", kernel, "rejected", rejected, "staged", if (staged) &py._Py_TrueStruct else &py._Py_FalseStruct, "output_temporary_bytes", @as(c_ulonglong, if (staged) plan.destination().nbytes() else 0));
+    const acc: [*c]const u8 = if (plan.types.accumulator) |dtype| dtype.name().ptr else null;
+    return py.Py_BuildValue(
+        "{s:s,s:s,s:O,s:s,s:s,s:z,s:z,s:O,s:O,s:K}",
+        "operator",
+        D.registry.get(op).name.ptr,
+        "backend",
+        @tagName(plan.target.backend()).ptr,
+        "shape",
+        shape,
+        "dtype",
+        plan.output.dtype.name().ptr,
+        "compute_dtype",
+        plan.types.compute.name().ptr,
+        "accumulator",
+        acc,
+        "kernel",
+        kernel,
+        "rejected",
+        rejected,
+        "staged",
+        if (plan.staged) &py._Py_TrueStruct else &py._Py_FalseStruct,
+        "output_temporary_bytes",
+        @as(c_ulonglong, plan.temporary_bytes),
+    );
 }
 
 const Params = struct {
@@ -226,36 +248,40 @@ pub fn Api(comptime T: type) type {
                 if (av == null) av = D.AbstractValue.scalar(weak) else bv = D.AbstractValue.scalar(weak);
             }
             if (kind == .reduction and !axesFor(av.?.shape.rank, p.dim, &options)) return null;
-            if (schema.autocast != .none) {
+            if (schema.autocast() != .none) {
                 options.precision = autocastDtype();
                 if (py.PyErr_Occurred() != null) return null;
             }
             if (options.backend == .meta) {
                 if (p.explain) return pyz.fail(py.PyExc_ValueError, "meta does not select kernels");
                 var axes: core.Shape.Axes = undefined;
-                const inferred = D.infer(op, av.?, bv, options, &axes) catch |err| return failure(err);
+                const inferred = D.infer(op, if (comptime schema.arity() == 2) .{ av.?, bv.? } else .{av.?}, options, &axes) catch |err| return failure(err);
                 return metaResult(inferred.result);
             }
-            if (lhs) options.lhs = T.header(p.left).storage.backing.location();
-            if (rhs) options.rhs = T.header(p.right).storage.backing.location();
-            if (out != null) options.dst = T.header(out).storage.backing.location();
-            var call = D.bind(op, av.?, bv, options) catch |err| return failure(err);
-            defer call.deinit();
-            var a: ?D.Operand = if (lhs) operand(p.left) catch |err| return failure(err) else null;
-            var b: ?D.Operand = if (rhs) operand(p.right) catch |err| return failure(err) else null;
-            if (borrowed) a = D.Operand.host(.{ .data = @ptrFromInt(origin), .layout = &temporary }) catch |err| return failure(err);
+            var inputs: [schema.arity()]D.Operand = undefined;
+            if (lhs) inputs[0] = operand(p.left) catch |err| return failure(err);
+            if (comptime schema.arity() == 2) {
+                if (rhs) inputs[1] = operand(p.right) catch |err| return failure(err);
+            }
+            if (borrowed) inputs[0] = D.Operand.host(.{ .data = @ptrFromInt(origin), .layout = &temporary }) catch |err| return failure(err);
             var bytes: [16]u8 = undefined;
             if (kind == .binary and (!lhs or !rhs)) {
-                temporary = core.Layout.dense(if (!lhs) call.types.lhs else call.types.rhs.?, &.{}, null);
+                const types = D.promotion.resolve(schema, &.{ av.?, bv.? }, null) catch |err| return failure(err);
+                const i = types.weak.?;
+                temporary = core.Layout.dense(types.inputs[i], &.{}, null);
                 const sv = scalarView(&bytes, &temporary, if (!lhs) p.left else p.right) orelse return null;
-                const weak = D.Operand.host(sv) catch |err| return failure(err);
-                if (!lhs) a = weak else b = weak;
+                inputs[i] = D.Operand.host(sv) catch |err| return failure(err);
+                inputs[i].scalar_dtype = if (!lhs) av.?.dtype else bv.?.dtype;
             }
             if (out != null and !T.checkWritable(out)) return null;
             const dest = if (out != null) operand(out) catch |err| return failure(err) else null;
-            call.prepare(a.?, b, dest) catch |err| return failure(err);
-            if (p.explain) return diagnostic(op, &call);
-            call.select() catch |err| return failure(err);
+            if (p.explain) {
+                var axes: core.Shape.Axes = undefined;
+                const info = D.explain(op, inputs, dest, options, &axes) catch |err| return failure(err);
+                return diagnostic(op, &info);
+            }
+            var call = D.plan(op, inputs, dest, options) catch |err| return failure(err);
+            defer call.deinit();
             if (out != null) {
                 call.run(null) catch |err| return failure(err);
                 return T.retain(out);
@@ -270,7 +296,7 @@ pub fn Api(comptime T: type) type {
                 if (!T.isTensorType(cls)) return pyz.fail(py.PyExc_TypeError, "expected native Tensor type");
                 break :blk @as([*c]py.PyTypeObject, @ptrCast(cls));
             };
-            const result = T.allocatePlanned(typ, call.destination(), call.target);
+            const result = T.allocatePlanned(typ, call.destination.layout(), call.target);
             if (result == null) return null;
             const output = T.header(result).resource() catch |err| {
                 pyz.decref(result);
@@ -302,11 +328,11 @@ pub fn Api(comptime T: type) type {
             comptime var entries: []const py.PyType_Slot = &.{};
             inline for (D.registry.operators) |op| {
                 const s = comptime D.registry.get(op);
-                if (s.slots.functional) |slot| {
+                if (s.slot) |slot| {
                     const id = @field(py, "Py_nb_" ++ @tagName(slot));
                     const ptr = if (comptime s.arity() == 1) unary(op).? else binary(op, .functional).?;
                     entries = entries ++ [_]py.PyType_Slot{.{ .slot = id, .pfunc = @ptrCast(@constCast(ptr)) }};
-                    if (s.slots.inplace) {
+                    if (s.inplaceSlot()) {
                         const ip = @field(py, "Py_nb_inplace_" ++ @tagName(slot));
                         entries = entries ++ [_]py.PyType_Slot{.{ .slot = ip, .pfunc = @ptrCast(@constCast(binary(op, .inplace).?)) }};
                     }
@@ -372,7 +398,7 @@ pub fn Api(comptime T: type) type {
                 const schema = comptime D.registry.get(op);
                 if (schema.kind == .mutation) continue;
                 entries = entries ++ [_]py.PyMethodDef{pyz.keywords(schema.name, named(op, module), 0, "Apply " ++ schema.name ++ " with optional out= and backend=.")};
-                if (!module and schema.supports_inplace) {
+                if (!module and schema.supports(.inplace)) {
                     const name = @tagName(op) ++ "_";
                     if (op == .floor_div) entries = entries ++ [_]py.PyMethodDef{pyz.unaryMethod(schema.name ++ "_", binary(op, .inplace), "Apply in place.")};
                     entries = entries ++ [_]py.PyMethodDef{if (schema.kind == .binary) pyz.unaryMethod(name, binary(op, .inplace), "Apply in place.") else pyz.noArgs(name, inplace(op), "Apply in place.")};

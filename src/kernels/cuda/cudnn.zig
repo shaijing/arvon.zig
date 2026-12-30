@@ -111,8 +111,9 @@ pub fn reduce(self: Self, op: Reduction, dtype: DType, rows: usize, cols: usize,
     try check(self.api.cudnnSetReduceTensorDescriptor(operation, @backingInt(op), dataType(dtype), @intFromBool(nan), 0, 0));
     var size: usize = 0;
     try check(self.api.cudnnGetReductionWorkspaceSize(self.lease.handle, operation, a, c, &size));
-    const ws: ?Handle = if (size == 0) null else try self.scope.allocate(size);
-    defer if (ws) |ptr| self.scope.free(ptr);
+    const workspace = if (size == 0) null else try cuda.memory.Block.allocate(self.scope, size);
+    defer if (workspace) |block| block.release();
+    const ws: ?Handle = if (workspace) |block| block.ptr else null;
     const one: f64 = 1;
     const single: f32 = 1;
     const zero: f64 = 0;

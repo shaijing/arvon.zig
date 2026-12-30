@@ -3,7 +3,7 @@
 const std = @import("std");
 const Layout = @import("../core/layout.zig").Layout;
 const storage_cache = @import("../core/storage_cache.zig");
-const cast = @import("../dtype.zig").cast;
+const mutation = @import("../kernels/cpu/mutation.zig");
 const View = @import("../core/view.zig").View(.cpu);
 const DType = @import("../dtype.zig").DType;
 const Policy = @import("primitive.zig").Autocast;
@@ -29,15 +29,9 @@ pub const Buffers = struct {
         const dtype = layout.dtype;
         std.debug.assert(self.owned[index] == null);
         if (src.layout.dtype != .float32 or (dtype != .bfloat16 and dtype != .float16)) return error.InvalidCast;
-        const bytes = try storage_cache.allocator.alignedAlloc(u8, .@"64", src.len() * 2);
+        const bytes = try storage_cache.allocator.alignedAlloc(u8, .@"64", layout.nbytes());
         self.owned[index] = bytes;
-        switch (dtype) {
-            inline .float16, .bfloat16 => |d| {
-                const ptr: [*]d.Type() = @ptrCast(bytes.ptr);
-                for (0..src.len()) |i| ptr[i] = try cast(d.Type(), src.read(f32, i));
-            },
-            else => unreachable,
-        }
+        try mutation.cast(.{ .layout = layout, .data = bytes.ptr, .writable = true }, src);
         return .{ .layout = layout, .data = bytes.ptr };
     }
     pub fn deinit(self: *Buffers) void {

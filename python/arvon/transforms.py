@@ -5,6 +5,7 @@ from types import MappingProxyType
 
 from . import _native
 from .abstract import AbstractValue
+from .tracing import Tracer
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,6 +21,9 @@ class Primitive:
     supports_out: bool = False
     supports_inplace: bool = False
     _coverage: tuple[tuple[str, str], ...] = ()
+
+    slot: str | None = None
+    arity: int = 1
 
     @property
     def coverage(self):
@@ -40,3 +44,29 @@ class Primitive:
 primitives = MappingProxyType(
     {row[0]: Primitive(*row) for row in _native._primitives()}
 )
+
+# CPython numeric slot spellings differ from their Python special methods.
+_SLOT_METHOD = {
+    "add": "add",
+    "subtract": "sub",
+    "multiply": "mul",
+    "true_divide": "truediv",
+    "floor_divide": "floordiv",
+    "matrix_multiply": "matmul",
+    "negative": "neg",
+    "absolute": "abs",
+}
+
+
+def _install_slot(op):
+    name = _SLOT_METHOD[op.slot]
+    if op.arity == 1:
+        setattr(Tracer, f"__{name}__", lambda self: op(self))
+    else:
+        setattr(Tracer, f"__{name}__", lambda self, x: op(self, x))
+        setattr(Tracer, f"__r{name}__", lambda self, x: op(x, self))
+
+
+for _op in primitives.values():
+    if _op.slot is not None:
+        _install_slot(_op)

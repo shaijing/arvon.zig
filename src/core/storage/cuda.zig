@@ -1,18 +1,19 @@
 //! CUDA storage can own a device allocation or a foreign import.
-const Scope = @import("../../runtime/cuda.zig").Scope;
+const cuda = @import("../../runtime/cuda.zig");
 const Buffer = @import("../view.zig").Buffer;
 const External = @import("../resource.zig").External;
 const Error = @import("../resource.zig").Error;
 
 pub const CudaStorage = struct {
     buffer: Buffer,
+    block: ?cuda.memory.Block = null,
     external: ?External = null,
 
     pub fn allocate(index: u32, size: usize) Error!CudaStorage {
-        const scope = try Scope.enter(index);
+        const scope = try cuda.Scope.enter(index);
         defer scope.exit();
-        const ptr = try scope.allocate(size);
-        return .{ .buffer = .{ .location = .{ .cuda = index }, .handle = ptr, .size = size } };
+        const block = try cuda.memory.Block.allocate(scope, size);
+        return .{ .block = block, .buffer = .{ .location = .{ .cuda = index }, .handle = block.ptr, .size = size, .cuda_context_id = block.contextId() } };
     }
 
     pub fn writable(self: *const CudaStorage) bool {
@@ -21,8 +22,6 @@ pub const CudaStorage = struct {
 
     pub fn deinit(self: *CudaStorage) void {
         if (self.external) |owned| return owned.release();
-        const scope = Scope.enter(self.buffer.location.cuda) catch return;
-        defer scope.exit();
-        scope.free(self.buffer.handle);
+        self.block.?.release();
     }
 };

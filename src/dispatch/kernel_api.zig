@@ -1,6 +1,7 @@
 //! Shared kernel contract. A query borrows only layout metadata. Data
 //! pointers and device handles are handed to the selected implementation
-//! only for the duration of a synchronous execution.
+//! only for the duration of submission.
+const Precision = @import("promotion.zig").Precision;
 const DeviceView = @import("../core/view.zig").View;
 const MatmulPlan = @import("../ops/matmul.zig").Plan;
 const ReductionPlan = @import("../ops/reduction.zig").Plan;
@@ -36,21 +37,20 @@ pub fn Detail(comptime op: Operator) type {
     };
 }
 
+pub fn Inputs(comptime op: Operator, comptime T: type) type {
+    return [registry.get(op).arity()]T;
+}
+
 pub fn Query(comptime op: Operator) type {
     return struct {
         pub const operator = op;
-        a: *const Layout,
-        b: ?*const Layout,
+        inputs: Inputs(op, *const Layout),
         dst: *const Layout,
+        compute: Precision,
         detail: *const Detail(op),
 
-        pub inline fn init(a: *const Layout, b: ?*const Layout, dst: *const Layout, detail: *const Detail(op)) @This() {
-            return .{
-                .a = a,
-                .b = b,
-                .dst = dst,
-                .detail = detail,
-            };
+        pub inline fn init(inputs: Inputs(op, *const Layout), dst: *const Layout, detail: *const Detail(op), compute: Precision) @This() {
+            return .{ .inputs = inputs, .dst = dst, .detail = detail, .compute = compute };
         }
     };
 }
@@ -60,9 +60,9 @@ pub fn Prepared(comptime op: Operator, comptime memory: Backend) type {
     return struct {
         pub const operator = op;
         pub const target = memory;
-        a: V,
-        b: ?V,
+        inputs: Inputs(op, V),
         detail: *const Detail(op),
         output: V,
+        compute: if (memory == .cpu) void else Precision,
     };
 }

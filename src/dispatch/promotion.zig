@@ -2,16 +2,49 @@
 const std = @import("std");
 const DType = @import("../dtype.zig").DType;
 const Operator = @import("primitive.zig").Operator;
-const Primitive = @import("primitive.zig").Primitive;
+const catalog = @import("primitive.zig");
+const Schema = catalog.Schema;
 const AbstractValue = @import("abstract.zig").AbstractValue;
 const autocast = @import("autocast.zig");
 
-pub const TypePlan = struct {
-    lhs: DType,
-    rhs: ?DType,
-    result: DType,
-    accumulator: DType,
+/// A checked integer reduction may use wider registers than any storage dtype.
+pub const Precision = union(enum) {
+    dtype: DType,
+    int128,
+
+    pub fn name(self: Precision) [:0]const u8 {
+        return switch (self) {
+            .int128 => "int128",
+            .dtype => |d| d.name(),
+        };
+    }
 };
+
+pub fn TypePlan(comptime n: usize) type {
+    return struct {
+        inputs: [n]DType,
+        compute: Precision,
+        accumulator: ?Precision,
+        result: DType,
+        weak: ?usize,
+    };
+}
+
+pub fn computeType(comptime op: Operator, input: DType, output: DType) Precision {
+    switch (catalog.get(op).kind) {
+        .matmul => return .{ .dtype = accumulator(.matmul, output) },
+        .reduction => {
+            if (input.isFloat() or input.isComplex()) return .{ .dtype = accumulator(.reduction, input) };
+            if (op == .min or op == .max) return .{ .dtype = input };
+            if (op == .squares and input == .int64) return .{ .dtype = .int64 };
+            return .int128;
+        },
+        .mutation => return .{ .dtype = input },
+        .unary => if (input.isComplex()) return .{ .dtype = input },
+        .binary => {},
+    }
+    return .{ .dtype = if (output == .float16 or output == .bfloat16) .float32 else output };
+}
 
 pub fn reductionType(dtype: DType, comptime op: Operator) DType {
     if (dtype.isComplex() or dtype.isFloat()) return dtype;
@@ -23,9 +56,9 @@ pub fn reductionType(dtype: DType, comptime op: Operator) DType {
     };
 }
 
-pub fn unary(comptime schema: Primitive, dtype: DType) !DType {
+pub fn unary(comptime schema: Schema, dtype: DType) !DType {
     if (schema.kind != .unary) @compileError("expected unary operator");
-    if (schema.id == .neg and dtype == .boolean) return error.InvalidOperation;
+    if (schema.operator() == .neg and dtype == .boolean) return error.InvalidOperation;
     return switch (schema.promotion) {
         .floating => if (dtype.isFloat() or dtype.isComplex()) dtype else .float64,
         .magnitude => switch (dtype) {
@@ -37,8 +70,8 @@ pub fn unary(comptime schema: Primitive, dtype: DType) !DType {
     };
 }
 
-fn binary(comptime schema: Primitive, a: DType, b: DType, weak: ?u1) !DType {
-    const op = schema.id;
+fn binary(comptime schema: Schema, a: DType, b: DType, weak: ?u1) !DType {
+    const op = schema.operator();
     var dtype = if (weak) |i| (if (i == 0) b else a) else a.promote(b);
     if (weak) |i| {
         const kind = if (i == 0) a else b;
@@ -67,15 +100,15 @@ pub fn accumulator(comptime kind: @import("primitive.zig").Kind, dtype: DType) D
     };
 }
 
-pub inline fn resolve(comptime schema: Primitive, inputs: *const schema.Inputs(), precision: ?DType) !TypePlan {
+pub inline fn resolve(comptime schema: Schema, inputs: *const [schema.arity()]AbstractValue, precision: ?DType) !TypePlan(schema.arity()) {
     const pair = comptime schema.arity() == 2;
-    const left = if (pair) &inputs.lhs else &inputs.input;
-    const right = if (pair) inputs.rhs.dtype else null;
-    const weak_right = pair and inputs.rhs.weak_type;
+    const left = &inputs[0];
+    const right = if (pair) inputs[1].dtype else null;
+    const weak_right = pair and inputs[1].weak_type;
     if ((left.weak_type or weak_right) and (schema.kind != .binary or (left.weak_type and weak_right)))
         return error.InvalidOperation;
 
-    const cast = try autocast.policy(schema.autocast, left.dtype, right, precision);
+    const cast = try autocast.policy(schema.autocast(), left.dtype, right, precision);
     var lhs = cast orelse left.dtype;
     var rhs: ?DType = if (cast) |d| d else right;
     const weak: ?u1 = if (left.weak_type) 0 else if (weak_right) 1 else null;
@@ -83,22 +116,32 @@ pub inline fn resolve(comptime schema: Primitive, inputs: *const schema.Inputs()
         .binary => try binary(schema, lhs, rhs.?, weak),
         .unary => try unary(schema, lhs),
         .matmul => try matmul(lhs, rhs.?),
-        .reduction => reductionType(lhs, schema.id),
+        .reduction => reductionType(lhs, schema.operator()),
         .mutation => if (lhs != rhs.?) return error.InvalidCast else lhs,
     };
     if (weak) |i| {
         if (i == 0) lhs = dtype else rhs = dtype;
     }
-    return .{ .lhs = lhs, .rhs = rhs, .result = dtype, .accumulator = accumulator(schema.kind, dtype) };
+    const compute = computeType(schema.operator(), lhs, dtype);
+    return .{
+        .inputs = if (pair) .{ lhs, rhs.? } else .{lhs},
+        .weak = if (weak) |i| i else null,
+        .result = dtype,
+        .compute = compute,
+        .accumulator = switch (schema.kind) {
+            .matmul, .reduction => compute,
+            else => null,
+        },
+    };
 }
 
 test "weak operands and low precision accumulation" {
-    const schema = Primitive.define;
+    const schema = catalog.get;
     const a = try AbstractValue.init(.float32, &.{ 4, 4 });
     const w = AbstractValue.scalar(.float64);
-    try std.testing.expectEqual(DType.float32, (try resolve(schema(.add), &.{ .lhs = w, .rhs = a }, null)).result);
-    try std.testing.expectEqual(DType.float64, (try resolve(schema(.add), &.{ .lhs = a, .rhs = try AbstractValue.init(.float64, &.{}) }, null)).result);
-    const plan = try resolve(schema(.matmul), &.{ .lhs = a, .rhs = a }, .bfloat16);
+    try std.testing.expectEqual(DType.float32, (try resolve(schema(.add), &.{ w, a }, null)).result);
+    try std.testing.expectEqual(DType.float64, (try resolve(schema(.add), &.{ a, try AbstractValue.init(.float64, &.{}) }, null)).result);
+    const plan = try resolve(schema(.matmul), &.{ a, a }, .bfloat16);
     try std.testing.expectEqual(DType.bfloat16, plan.result);
-    try std.testing.expectEqual(DType.float32, plan.accumulator);
+    try std.testing.expectEqual(DType.float32, plan.accumulator.?.dtype);
 }

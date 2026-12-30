@@ -183,3 +183,24 @@ test "CUDA PTX modules expose globals, validate arguments and launch on a stream
     try testing.expectEqual(value, observed);
     for (result, 0..) |x, i| try testing.expectEqual(value + i, x);
 }
+test "CUDA cache only reuses same-context exact-size blocks after release" {
+    const scope = try current();
+    cuda.memory.emptyCache();
+    defer cuda.memory.emptyCache();
+    const first = try cuda.memory.Block.allocate(scope, 4096);
+    first.release();
+    const id = first.contextId() orelse return error.SkipZigTest;
+    try std.testing.expectEqual(4096, cuda.memory.stats().cached_bytes);
+    try std.testing.expectError(error.DeviceMismatch, scope.canEnqueue(&.{id +% 1}));
+    try std.testing.expect(!try scope.canEnqueue(&.{ id, null }));
+    const different = try cuda.memory.Block.allocate(scope, 2048);
+    defer different.release();
+    try std.testing.expect(different.ptr != first.ptr);
+    const same = try cuda.memory.Block.allocate(scope, 4096);
+    defer same.release();
+    try std.testing.expectEqual(first.ptr, same.ptr);
+    cuda.memory.emptyCache();
+    try std.testing.expectEqual(0, cuda.memory.stats().cached_bytes);
+    try scope.zero(same.ptr, same.size);
+    try scope.synchronizeDefault();
+}

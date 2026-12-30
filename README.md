@@ -198,7 +198,7 @@ ARVON_NUM_THREADS=8 .venv/bin/python benchmarks/bench_dispatch.py
 ### 设备和执行计划
 
 `Tensor.device` 返回 `"cpu"`、`"cuda:0"` 或 `"metal:0"` 等位置。
-`.to(device=None, *, copy=False)`、`.cpu()`、`.cuda(index)` 和 `.metal()` 执行同步传输。
+`.to(device=None, *, copy=False)`、`.cpu()`、`.cuda(index)` 和 `.metal()` 执行显式传输。主机与设备之间的传输会等待完成。
 省略设备或指定当前设备时默认返回原对象，可用 `.to(copy=True)` 请求独立副本。跨设备运算需要显式搬移数据。
 CPU 和 CUDA 都注册了 18 个原语。CUDA 的逐元素运算、归约和矩阵乘法支持
 float16、bfloat16、float32 和 float64，包括混合浮点输入。整数和复数计算请使用 CPU。
@@ -221,6 +221,8 @@ if z.cuda_available():
 
 `explain` 只进行静态选择，返回内核名称或拒绝原因、输出规格、累加类型和临时输出需求。
 `output_temporary_bytes` 仅统计写回前的临时输出字节数，不含库工作区和输入转换。
+`dtype` 为输出类型，`compute_dtype` 为计算类型。逐元素运算的 `accumulator` 为 `None`。
+例如 float16 加法按 float32 计算后舍入，int64 求和使用 int128 累加并检查最终结果。
 实际执行时才检查设备运行库和分配资源。省略 `out` 或传入不同布局的目标都可能改变计划。
 仅做形状推导时可以传入无存储的抽象值。
 
@@ -269,6 +271,29 @@ assert mapped(w, v).tolist() == [5, 11]
 映射轴移到首位后，解释器调整广播、归约和矩阵乘法的轴，函数只调用一次。
 输入轴可以是整数或逐参数序列，`None` 表示共享输入。支持负轴、嵌套映射和逐输出指定轴。
 追踪期间不能按 Tensor 值执行 Python 分支。
+
+### 组合算子
+
+`@composite` 将纯张量函数包装为支持 `bind` 和 `abstract_eval` 的组合算子。每一步仍按原语逐次执行。
+内置的 `square(x)` 返回 `x * x`，`mean_square(x, dim=None, keepdim=False)` 先平方再求均值。
+平方步骤按乘法的输出类型处理舍入和溢出。
+
+```python
+import arvon as z
+
+@z.composite
+def row_error(x, y):
+    return z.mean_square(x - y, dim=-1)
+
+a = z.Tensor([[1.0, 2.0], [3.0, 4.0]])
+b = z.Tensor([1.0, 1.0])
+assert row_error(a, b).tolist() == [0.5, 6.5]
+assert row_error.abstract_eval(a, b) == z.AbstractValue((2,), "float64")
+assert z.eval_shape(lambda x: x[:, ::-1].flatten(), a).shape == (4,)
+```
+
+`eval_shape` 和 `batch` 复用 Tensor 的索引、切片、转置、广播、`view`、`reshape` 和 `flatten` 规则。
+传入真实张量时保留视图的步长，单独传入 `AbstractValue` 时按连续布局推导。
 
 ### 注册自定义原语
 
@@ -369,7 +394,7 @@ assert b.astype("int32").tolist() == [0, 1, 2]
 
 `dtype` 可传表中的名称、Python 的 `int`、`float`、`complex`、`bool` 类型，以及受支持的
 NumPy 标量类型或原生字节序的 `np.dtype` 实例。`a.dtype` 返回规范名称字符串。
-`a.astype(dtype)` 始终创建独立副本。浮点到整数向零截断，越界、NaN 或无穷大
+`a.astype(dtype)` 始终创建独立副本。CUDA 支持通过 cuDNN 在设备内转换上述四种浮点类型。浮点到整数向零截断，越界、NaN 或无穷大
 转整数时抛出 OverflowError。缩小浮点精度时可能发生舍入。
 
 混合张量运算按类型提升。例如 `int16 + uint16` 得到 `int32`，
@@ -559,7 +584,11 @@ Linux x86_64 和 aarch64 可按需安装 CUDA 13 用户态库。默认安装不�
 Linux 下按需加载 17 个 CUDA 动态库。Python 可用 `arvon.cuda_libraries("nvrtc", "cufft")` 检查指定组件，
 或用 `arvon.cuda_libraries()` 查看全部组件。
 [CUDA 运行时指南](docs/cuda.md) 包含库清单、路径策略、Zig 示例与多流同步说明。
-Python 的张量运算仍同步返回。
+Arvon 自有 CUDA 张量支持异步提交。矩阵乘法可直接读取兼容的转置和带行间距的矩阵。
+读取数值、主机传输、外部缓冲区交接和除零检查仍可能等待 GPU。计时前后调用
+`arvon.cuda_synchronize(device=0)`，确保计入实际执行时间。异步错误可能在后续同步时报告。
+`arvon.cuda_memory_stats()` 返回各设备合计的显存占用、缓存容量和复用计数。
+显存缓存最多保留 128 个块，合计上限 128 MiB，按大小、设备和主上下文匹配。
 
 ## CPU 内存管理
 
@@ -600,7 +629,7 @@ arvon.empty_cache()
 
 `reset_peak_memory_stats()` 将两个峰值重置为当前值，保留命中和未命中次数。
 `empty_cache()` 将空闲 Storage 和空闲线程池的 GEMM 缓冲区交还原生分配器，
-释放空闲 CUDA 句柄，保留使用中的数据。分配器可能继续保留内存，因此进程常驻内存不一定立即下降。
+释放空闲 CUDA 显存和句柄，保留使用中的数据。分配器可能继续保留内存，因此进程常驻内存不一定立即下降。
 
 ### 构建开关与内存基准
 
@@ -836,8 +865,11 @@ uv run --isolated --no-project --python 3.14 --with "$wheel" \
 - `src/dimensions.zig` 解析嵌套序列、维度参数和多维索引。
 - `src/tensor.zig` 管理张量对象、布局、根引用、视图权限和槽位组装。
 - `src/bindings/` 分别处理构造、索引、写入、属性和设备操作等 Python 接口。
-- `src/bindings/dispatch.zig` 生成 Python 方法表和数值槽，处理参数、结果分配和写回。
-- `src/dispatch/` 管理前后端注册表、类型提升、设备选择和执行计划。
+- `src/bindings/dispatch.zig` 生成 Python 方法表和数值槽，处理参数和结果对象分配。
+- `src/dispatch/primitive.zig` 声明内置算子并生成稳定的 Operator 枚举。
+- `src/dispatch/` 管理前后端注册表、类型提升、设备选择、执行计划和写回。
+- `src/bindings/view.zig` 为 Tensor 和函数变换提供共用的视图操作。
+- `src/kernels/cpu/elementwise.zig` 统一逐元素内核的并行遍历、SIMD 前缀和标量尾部。
 - `python/arvon/batching.py` 实现批量映射和轴变换。
 - `src/ops/` 声明内置原语并完成抽象求值。
 - `src/core/iterator.zig` 合并可连续遍历的轴，为二元内核生成带步长的区间。

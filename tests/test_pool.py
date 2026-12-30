@@ -25,6 +25,9 @@ def probe(package_root):
             assert out[0, 0] == out[-1, -1] == 128
             assert a.copy().shape == a.shape
 
+    # Strided copies also use the shared pool. Keep setup single-threaded
+    # so exercise() is the first call allowed to start a worker.
+    os.environ["ARVON_NUM_THREADS"] = "1"
     x = arvon.Tensor([1], "float32").expand(524_288)
     y = x.copy()
     a = arvon.Tensor([1], "float16").expand(128, 128).copy()

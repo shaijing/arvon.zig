@@ -3,7 +3,6 @@ const py = @import("py");
 const pyz = @import("../python.zig");
 const core = @import("arvon");
 const DType = core.DType;
-const nd = @import("../dimensions.zig");
 const binding = @import("dispatch.zig");
 const scalar = @import("../scalar.zig");
 const Object = pyz.Object;
@@ -23,145 +22,28 @@ pub fn Api(comptime T: type) type {
         }
 
         pub fn reinterpret(obj: Object, dtype: DType) Object {
-            var spill: Layout.Spill = undefined;
-            const view = T.header(obj).layout.reinterpret(dtype, &spill) orelse
-                return pyz.fail(py.PyExc_ValueError, "changing itemsize requires contiguous data and a whole number of elements");
-            return T.share(obj, view);
+            return ViewOp.eager(obj).reinterpret(dtype);
         }
 
-        fn viewAs(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
-            if (kwargs == null and py.PyTuple_Size(args) > 0) {
-                const first = py.PyTuple_GetItem(args, 0);
-                if (nd.sequence(first) or py.PyIndex_Check(first) != 0 or py.PyTuple_Size(args) > 1) {
-                    var buf: core.Shape.Axes = undefined;
-                    return shapeChange(obj, nd.parse(args, &buf) orelse return null, false);
+        const views = @import("view.zig");
+        const ViewOp = views.Api(T);
+        pub const traced = ViewOp.traced;
+
+        fn method(comptime op: views.Kind, comptime doc: [:0]const u8) py.PyMethodDef {
+            return pyz.keywords(@tagName(op), struct {
+                fn run(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
+                    return ViewOp.eager(obj).apply(op, args, kwargs);
                 }
-            }
-            const names = pyz.keywordNames(&.{"dtype"});
-            var arg: Object = null;
-            if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "O:view", &names, &arg) == 0) return null;
-            return reinterpret(obj, scalar.dtype(arg) orelse return null);
+            }.run, 0, doc);
         }
 
-        fn shapeChange(obj: Object, dims: []isize, allow_copy: bool) Object {
-            const src = T.header(obj).layout;
-            if (!nd.infer(dims, src)) return pyz.fail(py.PyExc_ValueError, "invalid shape or element count");
-            var spill: Layout.Spill = undefined;
-            if (src.reshaped(dims, &spill)) |v| return T.share(obj, v);
-            if (!allow_copy) return pyz.fail(py.PyExc_ValueError, "incompatible strides for view; use reshape()");
-            return T.Devices.copyTo(obj, T.location(obj), dims);
-        }
-
-        fn reshape(obj: Object, args: Object) callconv(.c) Object {
-            var buf: core.Shape.Axes = undefined;
-            return shapeChange(obj, nd.parse(args, &buf) orelse return null, true);
-        }
-
-        fn expand(obj: Object, args: Object) callconv(.c) Object {
-            const v = T.header(obj).layout;
-            var buf: core.Shape.Axes = undefined;
-            const dims = nd.parse(args, &buf) orelse return null;
-            for (dims, 0..) |*d, i| {
-                if (d.* == -1 and i + v.shape.rank >= dims.len) d.* = v.dims()[i + v.shape.rank - dims.len];
-            }
-            return broadcastView(obj, dims, false);
+        pub fn reversedAxes(obj: Object) Object {
+            return ViewOp.eager(obj).apply(.reverse, null, null);
         }
 
         fn expandAs(obj: Object, other: Object) callconv(.c) Object {
             if (!T.isTensor(other)) return pyz.fail(py.PyExc_TypeError, "expand_as expects a Tensor");
-            return broadcastView(obj, T.header(other).layout.dims(), false);
-        }
-
-        fn broadcastTo(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
-            const names = pyz.keywordNames(&.{"shape"});
-            var shape: Object = null;
-            if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "O:broadcast_to", &names, &shape) == 0) return null;
-            var buf: core.Shape.Axes = undefined;
-            const dims = nd.shapeArg(shape, &buf) orelse return null;
-            return broadcastView(obj, dims, true);
-        }
-
-        fn broadcastView(obj: Object, dims: []const isize, readonly: bool) Object {
-            const v = T.header(obj).layout;
-            var spill: Layout.Spill = undefined;
-            const result = v.broadcastTo(dims, &spill) orelse return pyz.fail(py.PyExc_ValueError, "invalid expansion shape");
-            const expanded = T.share(obj, result);
-            // An expanded axis stays read-only even when another axis is empty.
-            if (expanded != null and (readonly or result.hasBroadcastAxis())) T.header(expanded).makeReadOnly();
-            return expanded;
-        }
-
-        fn transpose(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
-            const src = &T.header(obj).layout;
-            const names = pyz.keywordNames(&.{ "dim0", "dim1" });
-            var a: isize = 0;
-            var b: isize = 0;
-            if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "nn:transpose", &names, &a, &b) == 0) return null;
-            const i = nd.axis(a, src.shape.rank) orelse return null;
-            const j = nd.axis(b, src.shape.rank) orelse return null;
-            var spill: Layout.Spill = undefined;
-            const result = src.transpose(i, j, &spill);
-            return T.share(obj, result);
-        }
-
-        pub fn reversedAxes(obj: Object) Object {
-            const src = &T.header(obj).layout;
-            var spill: Layout.Spill = undefined;
-            const result = src.reverseAxes(&spill);
-            return T.share(obj, result);
-        }
-
-        fn permute(obj: Object, args: Object) callconv(.c) Object {
-            const src = &T.header(obj).layout;
-            var axes: core.Shape.Axes = undefined;
-            const order = nd.parse(args, &axes) orelse return null;
-            if (order.len != src.shape.rank) return pyz.fail(py.PyExc_ValueError, "expected one index per dimension");
-            var normalized: [core.Shape.max_rank]usize = undefined;
-            for (order, 0..) |axis, i| normalized[i] = nd.axis(axis, order.len) orelse return null;
-            const indices = normalized[0..order.len];
-            var spill: Layout.Spill = undefined;
-            const result = src.permute(indices, &spill) orelse return pyz.fail(py.PyExc_ValueError, "duplicate dimension");
-            return T.share(obj, result);
-        }
-
-        fn flatten(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
-            const v = T.header(obj).layout;
-            var start: isize = 0;
-            var end: isize = -1;
-            const names = pyz.keywordNames(&.{ "start_dim", "end_dim" });
-            if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "|nn:flatten", &names, &start, &end) == 0) return null;
-            const a = nd.axis(start, @max(1, v.shape.rank)) orelse return null;
-            const b = nd.axis(end, @max(1, v.shape.rank)) orelse return null;
-            if (a > b) return pyz.fail(py.PyExc_ValueError, "start_dim exceeds end_dim");
-            var dims: core.Shape.Axes = undefined;
-            @memcpy(dims[0..v.shape.rank], v.dims());
-            if (v.shape.rank == 0) {
-                dims[0] = 1;
-                return shapeChange(obj, dims[0..1], true);
-            }
-            for (a + 1..b + 1) |k| dims[a] *= v.dims()[k];
-            for (b + 1..v.shape.rank) |k| dims[k - b + a] = v.dims()[k];
-            return shapeChange(obj, dims[0 .. v.shape.rank - (b - a)], true);
-        }
-
-        fn squeeze(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
-            const layout = &T.header(obj).layout;
-            var arg: Object = &py._Py_NoneStruct;
-            const names = pyz.keywordNames(&.{"dim"});
-            if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "|O:squeeze", &names, &arg) == 0) return null;
-            const axis = if (arg == &py._Py_NoneStruct) null else nd.axis(nd.integer(arg) orelse return null, @max(layout.shape.rank, 1)) orelse return null;
-            var spill: Layout.Spill = undefined;
-            return T.share(obj, layout.squeeze(axis, &spill));
-        }
-
-        fn unsqueeze(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
-            const v = T.header(obj).layout;
-            var dim: isize = 0;
-            const names = pyz.keywordNames(&.{"dim"});
-            if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "n:unsqueeze", &names, &dim) == 0) return null;
-            const k = nd.axis(dim, v.shape.rank + 1) orelse return null;
-            var spill: Layout.Spill = undefined;
-            return T.share(obj, v.unsqueeze(k, &spill) orelse return pyz.fail(py.PyExc_ValueError, "too many dimensions"));
+            return ViewOp.eager(obj).broadcastView(T.header(other).layout.dims(), false);
         }
 
         fn contiguous(obj: Object, _: Object) callconv(.c) Object {
@@ -187,7 +69,7 @@ pub fn Api(comptime T: type) type {
             return readAt(obj, view, @intCast(index));
         }
 
-        fn readAt(obj: Object, view: Layout, index: usize) Object {
+        pub fn readAt(obj: Object, view: Layout, index: usize) Object {
             if (T.location(obj) == .cpu) return boxAt(T.header(obj).borrow(&view), index);
             var bytes: [16]u8 = undefined;
             const out = bytes[0..view.dtype.width()];
@@ -202,26 +84,22 @@ pub fn Api(comptime T: type) type {
         }
 
         pub fn subscript(obj: Object, key: Object) callconv(.c) Object {
-            const h = T.header(obj);
-            var spill: Layout.Spill = undefined;
-            const view = nd.selected(h.layout, key, &spill) orelse return null;
-            if (view.shape.rank > 0 or key == &py._Py_EllipsisObject) return T.share(obj, view);
-            return readAt(obj, view, 0);
+            return ViewOp.eager(obj).select(key);
         }
 
         pub const methods = [_]py.PyMethodDef{
-            .{ .ml_name = "reshape", .ml_meth = reshape, .ml_flags = py.METH_VARARGS, .ml_doc = "Reshape in logical order, copying only if necessary." },
+            method(.reshape, "Reshape in logical order, copying only if necessary."),
             pyz.unaryMethod("expand_as", expandAs, "Expand to the shape of another Tensor."),
-            pyz.keywords("broadcast_to", broadcastTo, 0, "Return a read-only broadcast view with the requested shape."),
-            .{ .ml_name = "expand", .ml_meth = expand, .ml_flags = py.METH_VARARGS, .ml_doc = "Broadcast singleton dimensions without copying." },
-            .{ .ml_name = "permute", .ml_meth = permute, .ml_flags = py.METH_VARARGS, .ml_doc = "Reorder axes without copying." },
-            pyz.keywords("transpose", transpose, 0, "Swap two dimensions."),
-            pyz.keywords("flatten", flatten, 0, "Merge a range of dimensions."),
-            pyz.keywords("squeeze", squeeze, 0, "Remove singleton dimensions."),
-            pyz.keywords("unsqueeze", unsqueeze, 0, "Insert a singleton dimension."),
+            method(.broadcast_to, "Return a read-only broadcast view with the requested shape."),
+            method(.expand, "Broadcast singleton dimensions without copying."),
+            method(.permute, "Reorder axes without copying."),
+            method(.transpose, "Swap two dimensions."),
+            method(.flatten, "Merge a range of dimensions."),
+            method(.squeeze, "Remove singleton dimensions."),
+            method(.unsqueeze, "Insert a singleton dimension."),
             pyz.noArgs("item", singleItem, "Return the sole element."),
             pyz.noArgs("contiguous", contiguous, "Return a C-contiguous tensor."),
-            pyz.keywords("view", viewAs, 0, "Reinterpret the same bytes as a new dtype."),
+            method(.view, "Reinterpret the same bytes as a new dtype."),
             pyz.noArgs("bf16_bits", bf16Bits, "View bfloat16 storage as raw uint16 bits without copying."),
         };
     };

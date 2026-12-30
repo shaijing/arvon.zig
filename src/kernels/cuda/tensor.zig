@@ -20,13 +20,13 @@ pub const Scratch = struct {
     dnn: ?Dnn = null,
     cutensor: ?pointwise.Lease = null,
     completed: bool = false,
-    buffers: [12]Ptr = undefined,
+    buffers: [12]cuda.memory.Block = undefined,
     count: usize = 0,
 
     pub fn deinit(self: *Scratch) void {
         if (self.dnn) |d| d.deinit(self.completed);
         if (self.cutensor) |lease| lease.release(self.completed);
-        for (self.buffers[0..self.count]) |ptr| self.scope.free(ptr);
+        for (self.buffers[0..self.count]) |block| block.release();
     }
 
     fn handle(self: *Scratch) Error!Dnn {
@@ -36,10 +36,10 @@ pub const Scratch = struct {
 
     pub fn alloc(self: *Scratch, dtype: DType, n: usize) Error!Ptr {
         if (self.count == self.buffers.len) return error.OutOfMemory;
-        const ptr = try self.scope.allocate(try std.math.mul(usize, n, dtype.width()));
-        self.buffers[self.count] = ptr;
+        const block = try cuda.memory.Block.allocate(self.scope, try std.math.mul(usize, n, dtype.width()));
+        self.buffers[self.count] = block;
         self.count += 1;
-        return ptr;
+        return block.ptr;
     }
 
     pub fn input(self: *Scratch, view: CudaView, layout: *const Layout, dtype: DType) Error!Ptr {
@@ -51,7 +51,7 @@ pub const Scratch = struct {
             const dev = device.Device{ .location = view.data.location };
             var spill: Layout.Spill = undefined;
             const dense = Layout.dense(layout.dtype, layout.dims(), &spill);
-            try dev.copy(.{ .location = dev.location, .handle = ptr, .size = layout.nbytes() }, &dense, view.data, layout);
+            try dev.copy(.{ .location = dev.location, .handle = ptr, .size = layout.nbytes(), .cuda_context_id = self.buffers[self.count - 1].contextId() }, &dense, view.data, layout);
             break :blk ptr;
         };
         if (layout.dtype == dtype) return raw;
@@ -60,6 +60,29 @@ pub const Scratch = struct {
         return cast;
     }
 };
+
+/// Cast into an independent dense device allocation. Input packing and
+/// conversion share the same storage and handle policy as numerical kernels.
+pub fn castInto(dst: CudaView, src: CudaView) Error!void {
+    if (!dst.data.location.eql(src.data.location)) return error.DeviceMismatch;
+    if (!dst.layout.dtype.isFloat() or !src.layout.dtype.isFloat() or !dst.isContiguous() or
+        !dst.data.aligned(dst.layout) or dst.len() != src.len()) return error.InvalidOperation;
+    if (dst.len() == 0) return;
+    if (dst.len() > std.math.maxInt(c_int)) return error.Overflow;
+    const scope = try cuda.Scope.enter(dst.data.location.cuda);
+    defer scope.exit();
+    const enqueue = try scope.canEnqueue(&.{ dst.data.cuda_context_id, src.data.cuda_context_id });
+    var s = Scratch{ .scope = scope };
+    defer s.deinit();
+    errdefer scope.synchronizeDefault() catch {};
+    const from = src.layout.dtype;
+    const to = dst.layout.dtype;
+    const intermediate = if (from.width() == 2 and to.width() == 2) DType.float32 else from;
+    const input = try s.input(src, src.layout, intermediate);
+    try (try s.handle()).convert(input, intermediate, address(dst), to, dst.len());
+    if (!enqueue) try scope.synchronizeDefault();
+    s.completed = true;
+}
 
 pub fn address(view: CudaView) Ptr {
     return @as(Ptr, @ptrCast(view.data.handle)) + @as(usize, @intCast(view.layout.offset));
@@ -135,20 +158,20 @@ fn binary(s: *Scratch, op: api.Operator, a: CudaView, b: CudaView, dtype: DType,
 
 fn compute(comptime op: api.Operator, s: *Scratch, args: anytype, dtype: DType, out: Ptr) Error!void {
     const kind = comptime frontend.get(op).kind;
-    const n = args.a.len();
+    const n = args.inputs[0].len();
     if (n == 0) {
         if (kind == .reduction) try s.scope.zero(out, args.detail.outer.len() * dtype.width());
         return;
     }
     if (kind == .binary and op != .div and op != .floor_div)
-        return binary(s, op, args.a, args.b.?, dtype, out);
+        return binary(s, op, args.inputs[0], args.inputs[1], dtype, out);
     var spill: Layout.Spill = undefined;
-    const layout = if (kind == .reduction) grouped(args.detail, &spill) else args.a.layout.*;
-    const x = try s.input(args.a, &layout, dtype);
+    const layout = if (kind == .reduction) grouped(args.detail, &spill) else args.inputs[0].layout.*;
+    const x = try s.input(args.inputs[0], &layout, dtype);
     switch (kind) {
         .unary => if (op == .abs) try pointwise.absolute(s.scope, dtype, n, x, out) else try pointwise.unary(s.scope, &s.cutensor, @field(pointwise.Unary, @tagName(op)), dtype, n, x, out),
         .binary => {
-            const y = try s.input(args.b.?, args.b.?.layout, dtype);
+            const y = try s.input(args.inputs[1], args.inputs[1].layout, dtype);
             try checkDivisor(s, dtype, n, y);
             const quotient = if (op == .floor_div) try s.alloc(dtype, n) else out;
             try pointwise.divide(s.scope, dtype, n, x, y, quotient);
@@ -183,18 +206,18 @@ pub fn Kernel(comptime id: api.Operator) type {
         pub const name = "cuda." ++ library ++ "." ++ @tagName(id) ++ ".resident";
 
         pub fn probe(q: *const api.Query(op)) ?api.RejectReason {
-            if (!q.a.dtype.isFloat() or (q.b != null and !q.b.?.dtype.isFloat())) return .dtype;
-            if (kind == .binary and q.b.?.len() != q.a.len()) return .layout;
+            if (!q.inputs[0].dtype.isFloat() or (kind == .binary and !q.inputs[1].dtype.isFloat())) return .dtype;
+            if (kind == .binary and q.inputs[1].len() != q.inputs[0].len()) return .layout;
             const dst = q.dst;
-            if (kind != .reduction and dst.len() != q.a.len()) return .layout;
-            if (!dst.dtype.isFloat()) return .dtype;
+            if (kind != .reduction and dst.len() != q.inputs[0].len()) return .layout;
+            if (!dst.dtype.isFloat() or q.compute != .dtype or (q.compute.dtype != .float32 and q.compute.dtype != .float64)) return .dtype;
             if (!dst.isContiguous()) return .layout;
-            if (q.a.len() > std.math.maxInt(c_int)) return .layout;
+            if (q.inputs[0].len() > std.math.maxInt(c_int)) return .layout;
             return null;
         }
 
         pub fn run(args: *const api.Prepared(op, backend)) Error!void {
-            const scope = try cuda.Scope.enter(args.a.data.location.cuda);
+            const scope = try cuda.Scope.enter(args.inputs[0].data.location.cuda);
             defer scope.exit();
             var s = Scratch{ .scope = scope };
             defer s.deinit();
@@ -202,12 +225,16 @@ pub fn Kernel(comptime id: api.Operator) type {
             const dst = args.output;
             const n = dst.len();
             if (n == 0) return;
-            const dtype: DType = if (kind == .reduction or dst.layout.dtype == .float64 or args.a.layout.dtype == .float64 or (kind == .binary and args.b.?.layout.dtype == .float64)) .float64 else .float32;
+            const dtype = args.compute.dtype;
+            var contexts: [args.inputs.len + 1]?u64 = undefined;
+            contexts[0] = dst.data.cuda_context_id;
+            inline for (args.inputs, 1..) |v, i| contexts[i] = v.data.cuda_context_id;
+            const enqueue = try scope.canEnqueue(&contexts);
             const out = address(dst);
             const temp = if (dtype == dst.layout.dtype) out else try s.alloc(dtype, n);
             try compute(op, &s, args, dtype, temp);
             if (dtype != dst.layout.dtype) try (try s.handle()).convert(temp, dtype, out, dst.layout.dtype, n);
-            try scope.synchronizeDefault();
+            if (!enqueue) try scope.synchronizeDefault();
             s.completed = true;
         }
     };

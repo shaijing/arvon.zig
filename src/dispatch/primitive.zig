@@ -1,10 +1,85 @@
-//! Stable compile-time identities and the frontend contract. Slot names are
-//! semantic identifiers. Only the binding maps them to CPython constants.
-const Value = @import("abstract.zig").AbstractValue;
+//! Built-in frontend declarations. Append new IDs without renumbering existing ones.
+//! The same schema drives runtime metadata and comptime specialization.
+pub const Kind = enum { binary, unary, reduction, matmul, mutation };
+pub const Promotion = enum { standard, floating, preserve, magnitude, reduction };
+pub const Slot = enum { add, subtract, multiply, true_divide, floor_divide, matrix_multiply, negative, absolute };
 
-const catalog = @import("../ops/primitives.zig");
+pub const Schema = struct {
+    id: u16,
+    tag: [:0]const u8,
+    name: [:0]const u8,
+    kind: Kind,
+    promotion: Promotion,
+    slot: ?Slot,
+
+    pub fn operator(self: Schema) Operator {
+        return @fromBackingInt(@intCast(self.id));
+    }
+
+    pub fn arity(self: Schema) usize {
+        return switch (self.kind) {
+            .unary, .reduction => 1,
+            .binary, .mutation, .matmul => 2,
+        };
+    }
+
+    pub fn supports(self: Schema, mode: Mode) bool {
+        return switch (mode) {
+            .functional, .out => self.kind != .mutation,
+            .inplace => self.kind == .binary or self.kind == .mutation or self.kind == .unary,
+        };
+    }
+
+    pub fn effects(self: Schema) Effects {
+        return if (self.kind == .mutation) .write_lhs else .pure;
+    }
+
+    pub fn alias(self: Schema) Alias {
+        return if (self.kind == .mutation) .must_alias else .fresh;
+    }
+
+    pub fn autocast(self: Schema) Autocast {
+        return if (self.kind == .matmul) .matmul_fp32_pair else .none;
+    }
+
+    pub fn inplaceSlot(self: Schema) bool {
+        return self.slot != null and self.kind == .binary;
+    }
+
+    fn named(self: Schema, name: [:0]const u8) Schema {
+        var result = self;
+        result.name = name;
+        return result;
+    }
+};
+
+fn op(id: u16, tag: [:0]const u8, kind: Kind, promotion: Promotion, slot: ?Slot) Schema {
+    return .{ .id = id, .tag = tag, .name = tag, .kind = kind, .promotion = promotion, .slot = slot };
+}
+
+pub const declarations = [_]Schema{
+    op(0, "add", .binary, .standard, .add),
+    op(1, "sub", .binary, .standard, .subtract),
+    op(2, "mul", .binary, .standard, .multiply),
+    op(3, "div", .binary, .floating, .true_divide),
+    op(4, "floor_div", .binary, .standard, .floor_divide).named("floor_divide"),
+    op(5, "neg", .unary, .preserve, .negative),
+    op(6, "abs", .unary, .magnitude, .absolute),
+    op(7, "sqrt", .unary, .floating, null),
+    op(8, "exp", .unary, .floating, null),
+    op(9, "log", .unary, .floating, null),
+    op(10, "sum", .reduction, .reduction, null),
+    op(11, "squares", .reduction, .reduction, null).named("sum_squares"),
+    op(12, "mean", .reduction, .reduction, null),
+    op(13, "min", .reduction, .reduction, null),
+    op(14, "max", .reduction, .reduction, null),
+    op(15, "matmul", .matmul, .standard, .matrix_multiply),
+    op(16, "fill", .mutation, .preserve, null),
+    op(17, "copy", .mutation, .preserve, null),
+};
+
 pub const Operator = blk: {
-    const rows = catalog.declarations;
+    const rows = declarations;
     var tags: [rows.len][]const u8 = undefined;
     var ids: [rows.len]u16 = undefined;
     for (rows, 0..) |row, i| {
@@ -22,66 +97,9 @@ pub const Mode = enum { functional, inplace, out };
 /// Execution location. A metadata-only query never enters a kernel.
 pub const Backend = @import("../core/resource.zig").Backend;
 
-pub const Kind = catalog.Kind;
-pub const Promotion = catalog.Promotion;
 pub const Effects = enum { pure, write_lhs };
 pub const Alias = enum { fresh, must_alias, may_alias };
 pub const Autocast = enum { none, matmul_fp32_pair };
-pub const Slot = catalog.Slot;
-pub const Slots = struct {
-    functional: ?Slot = null,
-    inplace: bool = false,
-};
-
-pub const Primitive = struct {
-    id: Operator,
-    name: [:0]const u8,
-    kind: Kind,
-    promotion: Promotion,
-    supports_inplace: bool,
-    supports_out: bool,
-    effects: Effects = .pure,
-    alias: Alias = .fresh,
-    autocast: Autocast = .none,
-    slots: Slots = .{},
-
-    pub fn arity(self: Primitive) usize {
-        return switch (self.kind) {
-            .unary, .reduction => 1,
-            else => 2,
-        };
-    }
-
-    /// A static primitive cannot be invoked with a missing or extra operand.
-    pub fn Inputs(comptime self: Primitive) type {
-        return if (self.arity() == 2)
-            struct { lhs: Value, rhs: Value }
-        else
-            struct { input: Value };
-    }
-
-    pub fn supports(self: Primitive, mode: Mode) bool {
-        return switch (mode) {
-            .functional => self.effects == .pure,
-            .inplace => self.supports_inplace,
-            .out => self.supports_out,
-        };
-    }
-
-    pub fn define(comptime op: Operator) Primitive {
-        const row = catalog.declarations[@backingInt(op)];
-        const kind = row.kind;
-        return .{
-            .id = op,
-            .name = row.name,
-            .kind = kind,
-            .promotion = row.promotion,
-            .supports_inplace = kind == .binary or kind == .mutation or kind == .unary,
-            .supports_out = kind != .mutation,
-            .effects = if (kind == .mutation) .write_lhs else .pure,
-            .alias = if (kind == .mutation) .must_alias else .fresh,
-            .autocast = if (kind == .matmul) .matmul_fp32_pair else .none,
-            .slots = .{ .functional = row.slot, .inplace = row.slot != null and kind == .binary },
-        };
-    }
-};
+pub fn get(operator: Operator) Schema {
+    return declarations[@backingInt(operator)];
+}

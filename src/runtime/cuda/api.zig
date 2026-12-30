@@ -170,7 +170,7 @@ pub const Context = struct {
 
     /// Cleanup may happen on another thread. Temporarily push the creating
     /// context without replacing the caller's current device or context.
-    pub fn destroy(self: Context, handle: Handle, release: *const fn (Handle) callconv(.c) Status) void {
+    pub fn destroy(self: Context, handle: Handle, release: anytype) void {
         if (!self.valid() or self.driver.ctx.cuCtxPushCurrent_v2(self.handle) != 0) return;
         defer {
             var popped: ?Handle = null;

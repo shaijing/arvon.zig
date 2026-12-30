@@ -7,6 +7,11 @@ const Layout = @import("layout.zig").Layout;
 
 pub const AccessPattern = enum { contiguous, scalar_broadcast, inner_contiguous, strided };
 
+pub inline fn load(comptime T: type, ptr: [*]const u8) T {
+    if (T == bool) return ptr[0] != 0;
+    return @as(*align(1) const T, @ptrCast(ptr)).*;
+}
+
 pub fn TensorIterator(comptime operands: usize) type {
     if (operands == 0) @compileError("expected at least one output view");
     return struct {
@@ -27,11 +32,6 @@ pub fn TensorIterator(comptime operands: usize) type {
             ptr: [operands][*]const u8,
             step: [operands]isize,
             len: usize,
-
-            pub inline fn load(comptime T: type, ptr: [*]const u8) T {
-                if (T == bool) return ptr[0] != 0;
-                return @as(*align(1) const T, @ptrCast(ptr)).*;
-            }
 
             pub inline fn read(self: *const Span, comptime T: type, comptime operand: usize, i: usize) T {
                 return load(T, self.at(operand, i));

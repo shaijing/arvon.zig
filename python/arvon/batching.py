@@ -2,12 +2,11 @@
 
 from functools import wraps
 
-from ._native import Tensor, broadcast_shapes
+from ._native import Tensor, _view
 from .tracing import (
     Tracer,
     _axis,
-    _dims,
-    _reshape_dims,
+    _dispatch,
     at_level,
     is_tracer,
     require_rule,
@@ -40,12 +39,14 @@ def _contract(op, a, b, frame):
     if not a.ndim or not b.ndim:
         raise ValueError("matmul requires at least one logical dimension")
     left, right = a.ndim == 1, b.ndim == 1
-    if left:
+    rank = max(a.ndim, b.ndim, 2)
+    a = _align(a, rank, frame)
+    b = _align(b, rank - int(right), frame)
+    if left and a.ndim == 1:
         a = a.unsqueeze(-2)
     if right:
         b = b.unsqueeze(-1)
-    rank = max(a.ndim, b.ndim)
-    result = op(_align(a, rank, frame), _align(b, rank, frame))
+    result = op(a, b)
     if left:
         result = result.squeeze(-2)
     if right:
@@ -111,50 +112,15 @@ class _Batch(Tracer):
             raise TypeError("mutation cannot be batched")
         return self._wrap(result)
 
-    def __getitem__(self, key):
-        key = key if isinstance(key, tuple) else (key,)
-        return self._wrap(self.data[(slice(None), *key)])
-
-    def reshape(self, *shape):
-        shape = _dims(shape)
-        if self.data.shape[0] == 0:
-            shape = _reshape_dims(self.shape, shape)
-        return self._wrap(self.data.reshape(self.data.shape[0], *shape))
-
-    def broadcast_to(self, shape):
-        shape = broadcast_shapes(shape)
-        data = _align(self, len(shape), self.frame)
-        return self._wrap(data.broadcast_to((self.data.shape[0], *shape)))
-
-    def expand(self, *shape):
-        shape = _dims(shape)
-        if len(shape) > self.ndim and -1 in shape[: len(shape) - self.ndim]:
-            raise ValueError("cannot infer a new leading dimension in expand")
-        return self._wrap(
-            _align(self, len(shape), self.frame).expand(self.data.shape[0], *shape)
-        )
-
-    def transpose(self, dim0, dim1):
-        return self._wrap(
-            self.data.transpose(_axis(dim0, self.ndim) + 1, _axis(dim1, self.ndim) + 1)
-        )
-
-    def permute(self, *dims):
-        return self._wrap(
-            self.data.permute(0, *(_axis(i, self.ndim) + 1 for i in _dims(dims)))
-        )
-
-    @property
-    def T(self):
-        return self.permute(*reversed(range(self.ndim)))
-
-    def unsqueeze(self, dim):
-        return self._wrap(self.data.unsqueeze(1 + _axis(dim, self.ndim + 1)))
-
-    def squeeze(self, dim=None):
-        if dim is not None:
-            return self._wrap(self.data.squeeze(1 + _axis(dim, self.ndim)))
-        return self.reshape(tuple(n for n in self.shape if n != 1))
+    def _apply_view(self, name, _, params):
+        args, kwargs, hidden = params
+        if is_tracer(self.data):
+            result = _dispatch(
+                (self.data,), "_apply_view", name, (args, kwargs, hidden + 1)
+            )
+        else:
+            result = _view(self.data, name, args, kwargs, hidden + 1)
+        return self._wrap(result)
 
     def astype(self, dtype):
         return self._wrap(self.data.astype(dtype))

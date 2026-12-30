@@ -57,13 +57,11 @@ pub fn Api(comptime T: type) type {
                 return writeDevice(op, obj, &layout, source, src.layout);
             }
             const dst = T.header(obj).borrow(&layout);
-            var plan = core.dispatch.bind(op, layout.abstractify(), src.layout.abstractify(), .{ .mode = .inplace }) catch |err| return failedWrite(err);
-            defer plan.deinit();
             const dest = core.dispatch.Operand.host(dst) catch |err| return failedWrite(err);
             const source = core.dispatch.Operand.host(src) catch |err| return failedWrite(err);
-            plan.prepare(dest, source, dest) catch |err| return failedWrite(err);
-            plan.select() catch |err| return failedWrite(err);
-            plan.run(null) catch |err| return failedWrite(err);
+            var call = core.dispatch.plan(op, .{ dest, source }, dest, .{ .mode = .inplace }) catch |err| return failedWrite(err);
+            defer call.deinit();
+            call.run(null) catch |err| return failedWrite(err);
             return true;
         }
 

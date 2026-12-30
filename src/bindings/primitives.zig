@@ -26,16 +26,18 @@ pub fn primitives(_: Obj, _: Obj) callconv(.c) Obj {
             }
         }
         const row = py.Py_BuildValue(
-            "(ssssssOOO)",
+            "(ssssssOOOzi)",
             p.name.ptr,
             @tagName(p.kind).ptr,
             @tagName(p.promotion).ptr,
-            @tagName(p.effects).ptr,
-            @tagName(p.alias).ptr,
-            @tagName(p.autocast).ptr,
-            if (p.supports_out) &py._Py_TrueStruct else &py._Py_FalseStruct,
-            if (p.supports_inplace) &py._Py_TrueStruct else &py._Py_FalseStruct,
+            @tagName(p.effects()).ptr,
+            @tagName(p.alias()).ptr,
+            @tagName(p.autocast()).ptr,
+            if (p.supports(.out)) &py._Py_TrueStruct else &py._Py_FalseStruct,
+            if (p.supports(.inplace)) &py._Py_TrueStruct else &py._Py_FalseStruct,
             support,
+            if (p.slot) |slot| @as([*c]const u8, @tagName(slot).ptr) else @as([*c]const u8, null),
+            @as(c_int, @intCast(p.arity())),
         );
         if (row == null or py.PyTuple_SetItem(result, i, row) != 0) {
             pyz.decref(result);

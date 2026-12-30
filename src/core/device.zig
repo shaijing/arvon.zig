@@ -1,5 +1,5 @@
-//! Physical placement, scoped device selection and explicit synchronous
-//! transfers. Device memory is opaque to CPU kernels and Python buffers.
+//! Physical placement, scoped device selection and stream-ordered
+//! transfers. Host and externally owned buffers synchronize before return. Device memory is opaque to CPU kernels and Python buffers.
 const std = @import("std");
 const Layout = @import("layout.zig").Layout;
 const resource = @import("resource.zig");
@@ -140,6 +140,8 @@ pub const Device = struct {
         const to = try address(dst);
         const from = try address(src);
         const direction: cuda_api.Copy = if (src.location == .cpu) .upload else if (dst.location == .cpu) .download else .local;
+        const enqueue = if (scope.cuda) |active| try active.canEnqueue(&.{ dst.cuda_context_id, src.cuda_context_id }) else false;
+        errdefer if (scope.cuda) |active| active.synchronizeDefault() catch {};
         const dense_cuda_dst = dst.location == .cuda and out.isContiguous();
         // Materialize leading broadcast axes by doubling a packed prefix.
         // A scalar fill then needs only logarithmically many CUDA copies.
@@ -169,7 +171,7 @@ pub const Device = struct {
         if (scope.cuda) |active| {
             const start = to + @as(usize, @intCast(out.offset));
             if (count < in.len()) try repeatRows(active, start, count * out.dtype.width(), out.nbytes(), 1);
-            try active.synchronizeDefault();
+            if (!enqueue) try active.synchronizeDefault();
         }
     }
 };

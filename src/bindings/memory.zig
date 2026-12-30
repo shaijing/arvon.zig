@@ -40,5 +40,29 @@ pub fn emptyCache(_: Object, _: Object) callconv(.c) Object {
     cache.emptyCache();
     core.emptyScratchCache();
     core.dispatch.kernels.clearIdleHandles();
+    core.cuda.memory.emptyCache();
+    return py.Py_NewRef(&py._Py_NoneStruct);
+}
+
+pub fn cudaStats(_: Object, _: Object) callconv(.c) Object {
+    const dict = py.PyDict_New();
+    if (dict == null) return null;
+    const snapshot = core.cuda.memory.stats();
+    inline for (@typeInfo(@TypeOf(snapshot)).@"struct".field_names) |field| {
+        if (!insert(dict, field, py.PyLong_FromSize_t(@field(snapshot, field)))) {
+            pyz.decref(dict);
+            return null;
+        }
+    }
+    return dict;
+}
+
+pub fn cudaSynchronize(_: Object, args: Object, kwargs: Object) callconv(.c) Object {
+    const names = pyz.keywordNames(&.{"device"});
+    var index: c_int = 0;
+    if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "|i:cuda_synchronize", &names, &index) == 0) return null;
+    if (index < 0) return pyz.fail(py.PyExc_ValueError, "CUDA device index must be non-negative");
+    const device = core.Device{ .location = .{ .cuda = @intCast(index) } };
+    device.synchronize() catch return pyz.fail(py.PyExc_RuntimeError, "CUDA synchronization failed or device unavailable");
     return py.Py_NewRef(&py._Py_NoneStruct);
 }

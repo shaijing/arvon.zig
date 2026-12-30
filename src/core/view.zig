@@ -14,6 +14,7 @@ pub const Buffer = struct {
     handle: *anyopaque,
     size: usize,
     writable: bool = true,
+    cuda_context_id: ?u64 = null,
 
     pub fn host(view: View(.cpu)) Error!Buffer {
         return .{ .location = .cpu, .handle = @ptrCast(@constCast(view.data)), .size = try span(view.layout), .writable = view.writable };

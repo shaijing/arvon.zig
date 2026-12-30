@@ -1,4 +1,4 @@
-//! cuBLAS consumes CUDA views, packing non-contiguous inputs on the GPU.
+//! cuBLAS accepts row-major and transposed views with a valid leading dimension.
 const std = @import("std");
 const Layout = @import("../../core/layout.zig").Layout;
 const View = @import("../../core/view.zig").View(.cpu);
@@ -15,6 +15,64 @@ pub fn available() bool {
     return true;
 }
 
+const DType = @import("../../dtype.zig").DType;
+
+const Operand = struct {
+    ptr: [*]const u8,
+    layout: Layout,
+    transpose: c_int,
+    ld: c_int,
+
+    fn prepare(s: *tensor.Scratch, v: CudaView, dtype: DType, lhs: bool, spill: *Layout.Spill) Error!Operand {
+        const rank = v.dims().len;
+        const cols = if (rank == 1 and !lhs) 1 else v.dims()[rank - 1];
+        const ld = std.math.cast(c_int, cols) orelse return error.Overflow;
+        const width: isize = @intCast(dtype.width());
+        // Leave the offset in the batch iterator. Packed inputs start at
+        // byte zero, while direct operands retain their allocation origin.
+        if (v.layout.dtype == dtype and v.data.aligned(v.layout) and rank > 1) {
+            const rows = v.dims()[rank - 2];
+            const steps = v.layout.steps();
+            const row = steps[rank - 2];
+            const col = steps[rank - 1];
+            var aligned = true;
+            for (steps[0 .. rank - 2]) |stride| {
+                if (@mod(stride, width) != 0) aligned = false;
+            }
+            const direct = col == width and row >= cols * width and @mod(row, width) == 0;
+            const transposed = row == width and col >= rows * width and @mod(col, width) == 0;
+            if (aligned and (direct or transposed)) {
+                const pitch = @divExact(if (direct) row else col, width);
+                if (std.math.cast(c_int, pitch)) |leading| return .{
+                    .ptr = @ptrCast(v.data.handle),
+                    .layout = v.layout.*,
+                    .transpose = @intFromBool(!direct),
+                    .ld = leading,
+                };
+            }
+        }
+        return .{ .ptr = try s.input(v, v.layout, dtype), .layout = Layout.dense(dtype, v.dims(), spill), .transpose = 0, .ld = ld };
+    }
+};
+
+// For irregular or broadcast batches, keep the actual byte positions and
+// issue a single GEMM per batch. Uniform strides include padded matrices.
+fn batchStride(layout: *const Layout, fallback: usize) ?usize {
+    if (layout.len() <= 1) return fallback;
+    const width: isize = @intCast(layout.dtype.width());
+    const step = layout.position(1) - layout.offset;
+    if (step <= 0 or @mod(step, width) != 0) return null;
+    var expected: i128 = step;
+    var i = layout.dims().len;
+    while (i > 0) {
+        i -= 1;
+        if (layout.dims()[i] == 1) continue;
+        if (layout.steps()[i] != expected) return null;
+        expected *= layout.dims()[i];
+    }
+    return @intCast(@divExact(step, width));
+}
+
 pub fn runResident(dst: CudaView, a: CudaView, b: CudaView) Error!void {
     const scope = try cuda.Scope.enter(dst.data.location.cuda);
     defer scope.exit();
@@ -25,34 +83,38 @@ pub fn runResident(dst: CudaView, a: CudaView, b: CudaView) Error!void {
     errdefer scope.synchronizeDefault() catch {};
     const dtype = dst.layout.dtype;
     const dc = tensor.address(dst);
+    const enqueue = try scope.canEnqueue(&.{ dst.data.cuda_context_id, a.data.cuda_context_id, b.data.cuda_context_id });
     if (a.dims()[a.dims().len - 1] == 0) {
         try scope.zero(dc, dst.nbytes());
-        try scope.synchronizeDefault();
+        if (!enqueue) try scope.synchronizeDefault();
     } else {
-        const da = try scratch.input(a, a.layout, dtype);
-        const db = try scratch.input(b, b.layout, dtype);
-        // Batch strides refer to the packed, promoted operands.
         var spill: matrix.Spill = undefined;
-        const left = Layout.dense(dtype, a.dims(), &spill.left);
-        const right = Layout.dense(dtype, b.dims(), &spill.right);
-        const plan = matrix.Plan.initPrepared(left, right, dtype, dst.dims(), &spill.plan);
-        try launch(scope, api, &plan, da, db, dc);
+        const left = try Operand.prepare(&scratch, a, dtype, true, &spill.left);
+        const right = try Operand.prepare(&scratch, b, dtype, false, &spill.right);
+        const plan = matrix.Plan.initPrepared(left.layout, right.layout, dtype, dst.dims(), &spill.plan);
+        try launch(scope, api, &plan, &left, &right, dc, enqueue);
         scratch.completed = true;
     }
 }
 
-fn launch(scope: cuda.Scope, api: *const blas.Api, plan: *const matrix.Plan, da: [*]const u8, db: [*]const u8, dc: [*]u8) Error!void {
+fn launch(scope: cuda.Scope, api: *const blas.Api, plan: *const matrix.Plan, a: *const Operand, b: *const Operand, dc: [*]u8, enqueue: bool) Error!void {
     const lease = try blas.Lease.acquire(scope, api);
     var completed = false;
     defer lease.release(completed);
     // A later batch can fail after earlier launches have been submitted.
-    const outcome = submit(api, lease, plan, da, db, dc);
-    try lease.synchronize(scope);
-    try outcome;
+    errdefer lease.synchronize(scope) catch {};
+    try submit(api, lease, plan, a, b, dc);
+    if (enqueue) {
+        // The blocking cuBLAS stream follows legacy default-stream writes.
+        // Publish a dependency back to the default stream before returning
+        // any scratch or inputs to the pool, even if the next GEMM uses a
+        // different leased stream.
+        if (lease.stream) |stream| try (try scope.defaultStream()).join(stream);
+    } else try lease.synchronize(scope);
     completed = true;
 }
 
-fn submit(api: *const blas.Api, lease: blas.Lease, plan: *const matrix.Plan, da: [*]const u8, db: [*]const u8, dc: [*]u8) Error!void {
+fn submit(api: *const blas.Api, lease: blas.Lease, plan: *const matrix.Plan, a: *const Operand, b: *const Operand, dc: [*]u8) Error!void {
     const dtype: blas.DataType = switch (plan.dtype) {
         .float16 => .f16,
         .bfloat16 => .bf16,
@@ -67,16 +129,18 @@ fn submit(api: *const blas.Api, lease: blas.Lease, plan: *const matrix.Plan, da:
     // may repeat inputs in an irregular pattern, so reuse uploaded matrices
     // by offset for those batches instead of expanding either operand.
     const batches = plan.left.len();
-    const stride_a = plan.rows * plan.inner;
-    const stride_b = plan.inner * plan.cols;
+    const step_a = batchStride(&plan.left, plan.rows * plan.inner);
+    const step_b = batchStride(&plan.right, plan.inner * plan.cols);
+    const stride_a = step_a orelse plan.rows * plan.inner;
+    const stride_b = step_b orelse plan.inner * plan.cols;
     const stride_c = plan.rows * plan.cols;
-    const regular = !plan.left.hasBroadcastAxis() and !plan.right.hasBroadcastAxis();
+    const regular = step_a != null and step_b != null;
     const group = if (regular) @min(batches, std.math.maxInt(c_int)) else 1;
     var i: usize = 0;
     while (i < batches) : (i += group) {
         const count: c_int = @intCast(@min(group, batches - i));
-        const ai = da + @as(usize, @intCast(plan.left.position(i)));
-        const bi = db + @as(usize, @intCast(plan.right.position(i)));
+        const ai = a.ptr + @as(usize, @intCast(plan.left.position(i)));
+        const bi = b.ptr + @as(usize, @intCast(plan.right.position(i)));
         const ci = dc + i * stride_c * plan.dtype.width();
         // Row-major C = A @ B is the column-major C^T = B^T @ A^T.
         // Half and BF16 use float32 coefficients and accumulation.
@@ -85,7 +149,7 @@ fn submit(api: *const blas.Api, lease: blas.Lease, plan: *const matrix.Plan, da:
                 const Acc = if (d == .f64) f64 else f32;
                 const alpha: Acc = 1;
                 const beta: Acc = 0;
-                if (api.cublasGemmStridedBatchedEx(lease.handle, 0, 0, n, m, k, &alpha, bi, d, n, @intCast(stride_b), ai, d, k, @intCast(stride_a), &beta, ci, d, n, @intCast(stride_c), count, if (d == .f64) .f64 else .f32, -1) != 0) return error.CudaFailure;
+                if (api.cublasGemmStridedBatchedEx(lease.handle, b.transpose, a.transpose, n, m, k, &alpha, bi, d, b.ld, @intCast(stride_b), ai, d, a.ld, @intCast(stride_a), &beta, ci, d, n, @intCast(stride_c), count, if (d == .f64) .f64 else .f32, -1) != 0) return error.CudaFailure;
             },
         }
     }

@@ -20,16 +20,17 @@ fn Transfer(comptime id: api.Operator) type {
         pub const name = "cuda.runtime." ++ @tagName(op);
 
         pub fn probe(q: *const api.Query(op)) ?api.RejectReason {
-            if (q.b.?.dtype != q.dst.dtype) return .dtype;
+            if (q.inputs[1].dtype != q.dst.dtype) return .dtype;
             return null;
         }
 
         pub fn run(args: *const api.Prepared(op, backend)) api.KernelError!void {
             const dev = device.Device{ .location = args.output.data.location };
-            try dev.copy(args.output.data, args.output.layout, args.b.?.data, args.b.?.layout);
+            try dev.copy(args.output.data, args.output.layout, args.inputs[1].data, args.inputs[1].layout);
         }
     };
 }
+pub const castInto = tensors.castInto;
 pub const available = matmul.available;
 pub const clearIdleHandles = @import("handles.zig").clearIdleHandles;
 
@@ -41,14 +42,14 @@ const Cublas = struct {
 
     pub fn probe(q: *const api.Query(op)) ?api.RejectReason {
         const dst = q.dst;
-        const b = q.b.?;
-        if (!q.a.dtype.isFloat() or !b.dtype.isFloat() or dst.dtype != q.a.dtype.promote(b.dtype))
+        const b = q.inputs[1];
+        if (!q.inputs[0].dtype.isFloat() or !b.dtype.isFloat() or dst.dtype != q.inputs[0].dtype.promote(b.dtype))
             return .dtype;
         if (!dst.isContiguous()) return .layout;
         return null;
     }
 
     pub fn run(args: *const api.Prepared(op, backend)) api.KernelError!void {
-        try matmul.runResident(args.output, args.a, args.b.?);
+        try matmul.runResident(args.output, args.inputs[0], args.inputs[1]);
     }
 };
