@@ -5,6 +5,7 @@ const cast = @import("../../dtype.zig").cast;
 const frontend = @import("../../dispatch/registry.zig");
 const promote = @import("../../dispatch/promotion.zig").unary;
 const Operator = @import("../../dispatch/primitive.zig").Operator;
+const Iterator = @import("../../core/iterator.zig").TensorIterator(2);
 const cm = std.math.complex;
 
 fn evaluate(comptime op: Operator, comptime D: DType, x: D.Type()) !((promote(frontend.get(op), D) catch D).Type()) {
@@ -42,11 +43,15 @@ fn evaluate(comptime op: Operator, comptime D: DType, x: D.Type()) !((promote(fr
 }
 
 pub fn run(comptime op: Operator, dst: View, src: View) !void {
+    const it = Iterator.init(.{ &dst, &src });
+    var cursor = it.range(0, it.len);
     switch (src.layout.dtype) {
         inline else => |d| {
-            for (0..src.len()) |i| {
-                const value = try evaluate(op, d, src.read(d.Type(), i));
-                @memcpy(dst.mutableBytesAt(i), std.mem.asBytes(&value));
+            while (cursor.next()) |span| {
+                for (0..span.len) |i| {
+                    const value = try evaluate(op, d, span.read(d.Type(), 1, i));
+                    @memcpy(span.output(i)[0..dst.layout.dtype.width()], std.mem.asBytes(&value));
+                }
             }
         },
     }

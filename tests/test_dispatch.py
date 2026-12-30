@@ -115,7 +115,7 @@ class DispatchTests(unittest.TestCase):
                 out = Tensor(expected).zero_().reshape(2, 1)
                 self.assertIs(fn(a, dim=-1, keepdim=True, out=out), out)
                 self.assertEqual(out.tolist(), [[value] for value in expected])
-                self.assertEqual(fn(a), getattr(a, name)())
+                self.assertEqual(fn(a).item(), getattr(a, name)().item())
                 out.zero_()
                 self.assertIs(getattr(a, name)(dim=1, keepdim=True, out=out), out)
                 self.assertEqual(out.flatten().tolist(), expected)
@@ -146,8 +146,8 @@ class DispatchTests(unittest.TestCase):
         b[-1] = -4
         self.assertIs(arvon.mul(a, b, out=a), a)
         self.assertEqual((a[0], a[n // 2], a[-1]), (3, 3, -6))
-        self.assertEqual(a.sum(), (n - 1) * 3 - 6)
-        self.assertEqual(b.sum(), (n - 1) * 2 - 4)
+        self.assertEqual(a.sum().item(), (n - 1) * 3 - 6)
+        self.assertEqual(b.sum().item(), (n - 1) * 2 - 4)
 
     def test_numpy_broadcast(self):
         try:

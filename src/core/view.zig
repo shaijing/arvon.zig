@@ -100,7 +100,7 @@ pub fn View(comptime backend: Backend) type {
 
         pub fn device(layout: *const Layout, buf: Buffer, writable: bool) !Self {
             if (backend == .cpu) @compileError("host views take a host address");
-            if (std.meta.activeTag(buf.location) != backend) return error.DeviceMismatch;
+            if (buf.location.backend() != backend) return error.DeviceMismatch;
             if (writable and (!buf.writable or layout.hasInternalOverlap())) return error.InvalidOperation;
             try buf.validate(layout);
             return .{ .layout = layout, .data = buf, .writable = writable };

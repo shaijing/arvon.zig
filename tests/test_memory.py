@@ -107,8 +107,8 @@ class MemoryTests(unittest.TestCase):
             for value in (0, 1, 2):
                 b.fill_(value)
                 arvon.matmul(a, b, out=out)
-                self.assertEqual(out.min(), 2 * value * n)
-                self.assertEqual(out.max(), 2 * value * n)
+                self.assertEqual(out.min().item(), 2 * value * n)
+                self.assertEqual(out.max().item(), 2 * value * n)
                 if value == 1:
                     arvon.empty_cache()
                 self.assertEqual(arvon.memory_stats()["allocated_bytes"], before)

@@ -57,19 +57,13 @@ pub fn Api(comptime T: type) type {
                 return writeDevice(op, obj, &layout, source, src.layout);
             }
             const dst = T.header(obj).borrow(&layout);
-            var plan = core.dispatch.Call(op).init(&layout, src.layout, .{ .mode = .inplace }) catch |err| return failedWrite(err);
+            var plan = core.dispatch.bind(op, layout.abstractify(), src.layout.abstractify(), .{ .mode = .inplace }) catch |err| return failedWrite(err);
             defer plan.deinit();
-            const mode = plan.hostOutput(dst, dst, src) catch |err| return failedWrite(err);
-            if (mode == .temporary) {
-                const snapshot = T.convert(obj.*.ob_type, plan.input(1, src), layout.dtype);
-                if (snapshot == null) return false;
-                defer pyz.decref(snapshot);
-                if (!checkWritable(obj)) return false;
-                core.mutation.copy(dst, T.header(snapshot).view());
-                return true;
-            }
-            const selected = plan.select(&layout) catch |err| return failedWrite(err);
-            plan.execute(selected, dst, dst, src) catch |err| return failedWrite(err);
+            const dest = core.dispatch.Operand.host(dst) catch |err| return failedWrite(err);
+            const source = core.dispatch.Operand.host(src) catch |err| return failedWrite(err);
+            plan.prepare(dest, source, dest) catch |err| return failedWrite(err);
+            plan.select() catch |err| return failedWrite(err);
+            plan.run(null) catch |err| return failedWrite(err);
             return true;
         }
 

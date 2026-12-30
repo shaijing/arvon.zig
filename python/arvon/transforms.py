@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from . import _native
+from .abstract import AbstractValue
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,7 +34,7 @@ class Primitive:
     __call__ = bind
 
     def abstract_eval(self, *args, **params):
-        return self.bind(*args, backend="meta", **params)
+        return AbstractValue(**self.bind(*args, backend="meta", **params))
 
 
 primitives = MappingProxyType(

@@ -4,6 +4,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
+from math import prod
+from operator import index
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -69,7 +71,7 @@ def validate_result(spec, value):
 
     if not isinstance(value, Tensor) and not is_tracer(value):
         raise TypeError("a custom rule must return a Tensor")
-    if value.shape != spec["shape"] or value.dtype != spec["dtype"]:
+    if value.shape != spec.shape or value.dtype != spec.dtype:
         raise ValueError("custom rule result disagrees with abstract evaluation")
 
 
@@ -78,6 +80,35 @@ def require_rule(primitive, kind):
     if rule is None:
         raise NotImplementedError(f"{primitive.name} has no {kind} rule")
     return rule
+
+
+def _axis(axis, rank):
+    i = index(axis)
+    if not -rank <= i < rank:
+        raise ValueError("batch or operand axis out of range")
+    return i % rank
+
+
+def _dims(args):
+    return (
+        tuple(args[0])
+        if len(args) == 1 and isinstance(args[0], (tuple, list))
+        else args
+    )
+
+
+def _reshape_dims(original, shape):
+    """Resolve a reshape when storage cannot supply the logical element count."""
+    shape = tuple(map(index, shape))
+    size = prod(original)
+    if shape.count(-1) == 1:
+        known = -prod(shape)
+        if known <= 0:
+            raise ValueError("cannot infer the logical dimension")
+        shape = tuple(size // known if d == -1 else d for d in shape)
+    if any(n < 0 for n in shape) or prod(shape) != size:
+        raise ValueError("incompatible logical shape")
+    return shape
 
 
 class Tracer:

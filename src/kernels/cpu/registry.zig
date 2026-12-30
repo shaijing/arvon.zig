@@ -8,42 +8,28 @@ const unary = @import("unary.zig");
 const reduction = @import("reduction.zig");
 const matmul = @import("matmul.zig");
 
-// Register implementations explicitly so a new frontend ID without a CPU
-// kernel fails the coverage check. The frontend determines each signature.
-pub const entries = .{
-    Cpu(.add),    Cpu(.sub),     Cpu(.mul),  Cpu(.div), Cpu(.floor_div),
-    Cpu(.neg),    Cpu(.abs),     Cpu(.sqrt), Cpu(.exp), Cpu(.log),
-    Cpu(.sum),    Cpu(.squares), Cpu(.mean), Cpu(.min), Cpu(.max),
-    Cpu(.matmul), Cpu(.fill),    Cpu(.copy),
-};
-
-fn Cpu(comptime id: api.Operator) type {
+pub fn Kernel(comptime id: api.Operator) type {
     const kind = frontend.definition(id).schema.kind;
     return struct {
         pub const op = id;
         pub const backend = api.Backend.cpu;
         pub const coverage = api.Coverage.full;
         pub const name = "cpu." ++ @tagName(op);
-        pub const priority: u16 = 100;
 
-        pub fn probe(q: *const api.Query(op)) api.Decision {
-            if (q.resident) return .{ .reject = .placement };
+        pub fn probe(q: *const api.Query(op)) ?api.RejectReason {
             if (kind == .matmul or kind == .reduction) {
-                if (q.dst) |d| if (!d.isContiguous()) return .{ .reject = .layout };
+                if (!q.dst.isContiguous()) return .layout;
             }
-            return .{ .accept = .{} };
+            return null;
         }
 
-        pub fn run(args: *const api.Prepared(op, backend), _: *api.Workspace) api.KernelError!void {
+        pub fn run(args: *const api.Prepared(op, backend)) api.KernelError!void {
             const dst = args.output;
             switch (kind) {
                 .binary => try binary.run(op, dst.layout.dtype, dst, args.a, args.b.?),
                 .unary => try unary.run(op, dst, args.a),
                 .matmul => try matmul.run(args.detail, .{ args.a.data, args.b.?.data }, dst),
-                .reduction => switch (dst) {
-                    .tensor => |result| try reduction.run(op, args.a.data, args.detail, result),
-                    .scalar => |result| result.* = try reduction.reduce(args.a, op),
-                },
+                .reduction => try reduction.run(op, args.a.data, args.detail, dst),
                 .mutation => switch (op) {
                     .fill => mutation.fill(dst, args.b.?),
                     .copy => mutation.copy(dst, args.b.?),

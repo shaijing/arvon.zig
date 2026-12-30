@@ -97,7 +97,7 @@ class LayoutTests(unittest.TestCase):
                 z.AbstractValue(left, "float32"), z.AbstractValue(right, "float32")
             )
             result = a @ b
-        self.assertEqual(meta, {"shape": expected, "dtype": "bfloat16"})
+        self.assertEqual(meta, z.AbstractValue(expected, "bfloat16"))
         self.assertEqual((result.shape, result.dtype), (expected, "bfloat16"))
         self.assertEqual(result.squeeze().tolist(), [[[3, 12]] * 4, [[21, 30]] * 4])
 
@@ -107,7 +107,7 @@ class LayoutTests(unittest.TestCase):
         permuted = expanded.permute(4, 2, 3, 1, 0)
         picked = permuted[::-2, 1:, :3, None, :, ::-1]
         self.assertEqual(picked.shape, (2, 1, 3, 1, 1, 2))
-        total = picked.sum()
+        total = picked.sum().item()
         self.assertEqual(total, 60)
 
     @unittest.skipUnless(z.cuda_available(), "requires CUDA and cuBLAS")

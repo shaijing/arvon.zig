@@ -51,7 +51,6 @@ test {
     _ = dispatch.placement;
     _ = dispatch.promotion;
     _ = dispatch.autocast;
-    _ = dispatch.custom;
     _ = device;
     _ = @import("runtime/cuda_test.zig");
     _ = @import("runtime/cuda_bindings_test.zig");

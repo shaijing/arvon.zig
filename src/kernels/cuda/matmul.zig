@@ -37,6 +37,7 @@ pub fn runResident(dst: CudaView, a: CudaView, b: CudaView) Error!void {
         const right = Layout.dense(dtype, b.dims(), &spill.right);
         const plan = matrix.Plan.initPrepared(left, right, dtype, dst.dims(), &spill.plan);
         try launch(scope, api, &plan, da, db, dc);
+        scratch.completed = true;
     }
 }
 

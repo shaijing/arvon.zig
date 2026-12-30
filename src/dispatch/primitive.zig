@@ -19,7 +19,7 @@ pub const Operator = blk: {
 pub const DispatchKey = enum { cpu, meta, cuda, metal, auto };
 pub const Mode = enum { functional, inplace, out };
 
-/// Execution location. A metadata-only query never enters a kernel bucket.
+/// Execution location. A metadata-only query never enters a kernel.
 pub const Backend = @import("../core/resource.zig").Backend;
 
 pub const Kind = catalog.Kind;

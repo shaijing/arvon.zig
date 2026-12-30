@@ -1,39 +1,25 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+from . import _native
 from ._native import (
     Tensor,
-    abs,
-    add,
     broadcast_shapes,
     configure_cuda_libraries,
     cuda_available,
     cuda_libraries,
-    div,
     empty_cache,
-    exp,
     explain,
-    floor_divide,
-    log,
-    matmul,
-    max,
-    mean,
     memory_stats,
-    min,
-    mul,
-    neg,
     reset_peak_memory_stats,
-    sqrt,
-    sub,
-    sum,
-    sum_squares,
 )
-from .abstract import AbstractValue
+from .abstract import AbstractValue, eval_shape
 from .batching import batch, vmap
 from .broadcasting import broadcast_arrays, broadcast_tensors, broadcast_to
 from .custom import (
     CustomPrimitive,
     CustomSchema,
+    custom_op,
     custom_primitives,
     register_kernel,
     register_primitive,
@@ -48,8 +34,6 @@ __all__ = [
     "CustomSchema",
     "Primitive",
     "Tensor",
-    "abs",
-    "add",
     "autocast",
     "batch",
     "broadcast_arrays",
@@ -59,32 +43,25 @@ __all__ = [
     "configure_cuda_libraries",
     "cuda_available",
     "cuda_libraries",
+    "custom_op",
     "custom_primitives",
-    "div",
     "empty_cache",
-    "exp",
+    "eval_shape",
     "explain",
-    "floor_divide",
-    "log",
-    "matmul",
-    "max",
-    "mean",
     "memory_stats",
-    "min",
-    "mul",
-    "neg",
     "primitives",
     "register_kernel",
     "register_primitive",
     "register_rule",
     "reset_peak_memory_stats",
-    "sqrt",
-    "sub",
-    "sum",
-    "sum_squares",
     "unregister",
     "vmap",
 ]
+
+for _name, _op in primitives.items():
+    if _op.kind != "mutation":
+        globals()[_name] = getattr(_native, _name)
+        __all__.append(_name)
 
 _autocast_dtype = ContextVar("arvon_autocast_dtype", default=None)
 

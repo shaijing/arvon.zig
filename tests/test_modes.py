@@ -51,7 +51,7 @@ class DispatchModeTests(unittest.TestCase):
             self.assertFalse(hasattr(x, name))
         for name in ("jvp", "vjp", "jet", "trans", "linear_transpose", "traceable"):
             self.assertFalse(hasattr(arvon, name))
-        self.assertIsInstance((x * x).sum(), float)
+        self.assertIsInstance((x * x).sum().item(), float)
 
     def test_cuda_never_moves_host_inputs(self):
         x = Tensor([[1, 2], [3, 4]], "float32")
@@ -72,6 +72,19 @@ class DispatchModeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             x.add(2, out=x, backend="cuda")
         self.assertEqual(x.tolist(), [[1, 2], [3, 4]])
+
+    def test_full_reductions_return_typed_scalar_tensors(self):
+        x = Tensor([1, 2, 3], "float32")
+        for name, expected in (("sum", 6), ("sum_squares", 14), ("mean", 2), ("min", 1), ("max", 3)):
+            with self.subTest(name=name):
+                for result in (getattr(x, name)(), getattr(arvon, name)(x)):
+                    self.assertIsInstance(result, Tensor)
+                    self.assertEqual((result.shape, result.dtype, result.device), ((), "float32", "cpu"))
+                    self.assertEqual(result.item(), expected)
+                    self.assertEqual((result + 1).item(), expected + 1)
+        self.assertEqual(Tensor([16777216, 1], "float32").sum().item(), 16777216)
+        self.assertEqual(Tensor(3).sum().shape, ())
+        self.assertEqual(arvon.sum(array("i", [2, 3])).shape, ())
 
     def test_buffer_reduction(self):
         x = array("i", [2, 3])

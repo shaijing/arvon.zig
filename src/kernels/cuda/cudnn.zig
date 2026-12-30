@@ -8,10 +8,11 @@ const Error = @import("../../dispatch/kernel_api.zig").KernelError;
 const Handle = *anyopaque;
 const Ptr = [*]u8;
 const Self = @This();
+const Lease = @import("handles.zig").Lease(.cudnn);
 
 scope: cuda.Scope,
 api: *const cuda.bindings.Cudnn,
-handle: Handle,
+lease: Lease,
 
 fn check(status: c_int) Error!void {
     if (status != 0) return error.CudaFailure;
@@ -19,13 +20,11 @@ fn check(status: c_int) Error!void {
 
 pub fn init(scope: cuda.Scope) Error!Self {
     const api = cuda.bindings.get(.cudnn) catch return error.CudnnUnavailable;
-    var handle: Handle = undefined;
-    try check(api.cudnnCreate(&handle));
-    return .{ .scope = scope, .api = api, .handle = handle };
+    return .{ .scope = scope, .api = api, .lease = try Lease.acquire(scope, api) };
 }
 
-pub fn deinit(self: Self) void {
-    _ = self.api.cudnnDestroy(self.handle);
+pub fn deinit(self: Self, completed: bool) void {
+    self.lease.release(completed);
 }
 
 fn dataType(dtype: DType) c_int {
@@ -40,10 +39,14 @@ fn dataType(dtype: DType) c_int {
 
 fn tensor(self: Self, dtype: DType, rows: usize, cols: usize) Error!Handle {
     if (rows > std.math.maxInt(c_int) / cols) return error.Overflow;
+    return self.tensor4d(dtype, .{ @intCast(rows), 1, 1, @intCast(cols) });
+}
+
+fn tensor4d(self: Self, dtype: DType, dims: [4]c_int) Error!Handle {
     var desc: Handle = undefined;
     try check(self.api.cudnnCreateTensorDescriptor(&desc));
     errdefer _ = self.api.cudnnDestroyTensorDescriptor(desc);
-    try check(self.api.cudnnSetTensor4dDescriptor(desc, 0, dataType(dtype), @intCast(rows), 1, 1, @intCast(cols)));
+    try check(self.api.cudnnSetTensor4dDescriptor(desc, 0, dataType(dtype), dims[0], dims[1], dims[2], dims[3]));
     return desc;
 }
 
@@ -58,12 +61,23 @@ pub fn convert(self: Self, src: Ptr, from: DType, dst: Ptr, to: DType, n: usize)
     const one: f64 = 1;
     const single: f32 = 1;
     const zero: f64 = 0;
-    try check(self.api.cudnnTransformTensor(self.handle, if (wide) &one else &single, a, src, &zero, c, dst));
+    try check(self.api.cudnnTransformTensor(self.lease.handle, if (wide) &one else &single, a, src, &zero, c, dst));
 }
 
-pub fn binary(self: Self, op: Operator, dtype: DType, n: usize, x: Ptr, y: Ptr, dst: Ptr) Error!void {
-    const desc = try self.tensor(dtype, 1, n);
+pub const Broadcast = struct {
+    full: [4]c_int = @splat(1),
+    compact: [4]c_int = @splat(1),
+    swapped: bool,
+};
+
+pub fn binary(self: Self, op: Operator, dtype: DType, n: usize, x: Ptr, y: Ptr, dst: Ptr, broadcast: ?Broadcast) Error!void {
+    const desc = if (broadcast) |b| try self.tensor4d(dtype, b.full) else try self.tensor(dtype, 1, n);
     defer _ = self.api.cudnnDestroyTensorDescriptor(desc);
+    const rhs = if (broadcast) |b| try self.tensor4d(dtype, b.compact) else desc;
+    defer if (broadcast != null) {
+        _ = self.api.cudnnDestroyTensorDescriptor(rhs);
+    };
+    const swapped = if (broadcast) |b| b.swapped else false;
     var operation: Handle = undefined;
     try check(self.api.cudnnCreateOpTensorDescriptor(&operation));
     defer _ = self.api.cudnnDestroyOpTensorDescriptor(operation);
@@ -75,10 +89,10 @@ pub fn binary(self: Self, op: Operator, dtype: DType, n: usize, x: Ptr, y: Ptr, 
     try check(self.api.cudnnSetOpTensorDescriptor(operation, code, dataType(dtype), 1));
     inline for (.{ f32, f64 }) |F| {
         if ((F == f64) == (dtype == .float64)) {
-            const one: F = 1;
-            const sign: F = if (op == .sub) -1 else 1;
+            const alpha: F = if (op == .sub and swapped) -1 else 1;
+            const beta: F = if (op == .sub and !swapped) -1 else 1;
             const zero: F = 0;
-            try check(self.api.cudnnOpTensor(self.handle, operation, &one, desc, x, &sign, desc, y, &zero, desc, dst));
+            try check(self.api.cudnnOpTensor(self.lease.handle, operation, &alpha, desc, x, &beta, rhs, y, &zero, desc, dst));
         }
     }
 }
@@ -96,11 +110,11 @@ pub fn reduce(self: Self, op: Reduction, dtype: DType, rows: usize, cols: usize,
     defer _ = self.api.cudnnDestroyReduceTensorDescriptor(operation);
     try check(self.api.cudnnSetReduceTensorDescriptor(operation, @backingInt(op), dataType(dtype), @intFromBool(nan), 0, 0));
     var size: usize = 0;
-    try check(self.api.cudnnGetReductionWorkspaceSize(self.handle, operation, a, c, &size));
+    try check(self.api.cudnnGetReductionWorkspaceSize(self.lease.handle, operation, a, c, &size));
     const ws: ?Handle = if (size == 0) null else try self.scope.allocate(size);
     defer if (ws) |ptr| self.scope.free(ptr);
     const one: f64 = 1;
     const single: f32 = 1;
     const zero: f64 = 0;
-    try check(self.api.cudnnReduceTensor(self.handle, operation, null, 0, ws, size, if (dtype == .float64) &one else &single, a, src, &zero, c, dst));
+    try check(self.api.cudnnReduceTensor(self.lease.handle, operation, null, 0, ws, size, if (dtype == .float64) &one else &single, a, src, &zero, c, dst));
 }

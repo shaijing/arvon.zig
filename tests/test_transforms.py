@@ -12,7 +12,7 @@ class TransformTests(unittest.TestCase):
         self.assertEqual(p.kind, "matmul")
         a = T([[2.0, 3.0]])
         b = T([1.0, 2.0])
-        self.assertEqual(p.abstract_eval(a, b), {"shape": (1,), "dtype": "float64"})
+        self.assertEqual(p.abstract_eval(a, b), z.AbstractValue((1,), "float64"))
         self.assertEqual(p.bind(a, b).tolist(), [8])
         with self.assertRaises(TypeError):
             z.primitives["fill"](a, 1)

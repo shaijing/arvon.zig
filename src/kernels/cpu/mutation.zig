@@ -1,6 +1,6 @@
-//! Writes to validated, non-overlapping destinations. The Python binding
-//! handles conversions and snapshots of aliased operands before entry.
+//! Writes to validated destinations. The execution plan isolates unsafe aliases.
 const std = @import("std");
+const TensorIterator = @import("../../core/iterator.zig").TensorIterator;
 const View = @import("../../core/view.zig").View(.cpu);
 
 pub fn fill(dst: View, value: View) void {
@@ -9,7 +9,11 @@ pub fn fill(dst: View, value: View) void {
         @memset(@constCast(dst.first()[0..dst.nbytes()]), bytes[0]);
         return;
     }
-    for (0..dst.len()) |i| @memcpy(dst.mutableBytesAt(i), bytes);
+    const it = TensorIterator(1).init(.{&dst});
+    var cursor = it.range(0, it.len);
+    while (cursor.next()) |span| {
+        for (0..span.len) |i| @memcpy(span.output(i)[0..bytes.len], bytes);
+    }
 }
 
 pub fn copy(dst: View, src: View) void {
@@ -26,4 +30,23 @@ pub fn copy(dst: View, src: View) void {
         const j = if (src.len() == 1) 0 else i;
         @memcpy(dst.mutableBytesAt(i), src.bytesAt(j)[0..width]);
     }
+}
+
+/// A narrowing in-place operation must leave the destination untouched
+/// if any element overflows. Convert into independent storage first.
+pub fn writeBack(dst: View, src: View) !void {
+    if (dst.layout.dtype == src.layout.dtype) return copy(dst, src);
+    const cache = @import("../../core/storage_cache.zig").allocator;
+    const Layout = @import("../../core/layout.zig").Layout;
+    var spill: Layout.Spill = undefined;
+    const dense = Layout.dense(dst.layout.dtype, dst.dims(), &spill);
+    const bytes = try cache.alignedAlloc(u8, .@"64", dense.nbytes());
+    defer cache.free(bytes);
+    switch (dst.layout.dtype) {
+        inline else => |d| {
+            const ptr: [*]d.Type() = @ptrCast(bytes.ptr);
+            for (0..src.len()) |i| ptr[i] = try src.readAs(d.Type(), i);
+        },
+    }
+    copy(dst, .{ .layout = &dense, .data = bytes.ptr });
 }

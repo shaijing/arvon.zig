@@ -10,15 +10,41 @@ from arvon import Tensor as T
 
 
 class FrontendTests(unittest.TestCase):
+    def test_native_exports_match_registry(self):
+        for name, op in z.primitives.items():
+            if op.kind == "mutation":
+                self.assertNotIn(name, z.__all__)
+            else:
+                self.assertIn(name, z.__all__)
+                self.assertIs(getattr(z, name), getattr(z._native, name))
+
+    def test_composed_inference(self):
+        a, b = A((20_000_000, 3), "float32"), A((3, 5), "float32")
+        product = z.primitives["matmul"].abstract_eval(a, b)
+        expected = z.primitives["sum"].abstract_eval(product, dim=1)
+        z.reset_peak_memory_stats()
+        peak = z.memory_stats()["peak_allocated_bytes"]
+        result = z.eval_shape(lambda x, y: (z.abs(x @ y) + 1).sum(1), a, b)
+        self.assertEqual(result, expected)
+        self.assertEqual(result, A((20_000_000,), "float32"))
+        self.assertEqual(z.memory_stats()["peak_allocated_bytes"], peak)
+
+    def test_eval_shape_tracks_views_batching_and_nested_outputs(self):
+        x = T(range(6), "float32").reshape(2, 3)
+        result = z.eval_shape(
+            lambda a: (z.batch(z.sum)(a), {"flat": a.T.reshape(-1)}), x
+        )
+        self.assertEqual(result, (A((2,), "float32"), {"flat": A((6,), "float32")}))
+        with self.assertRaisesRegex(TypeError, "branching"):
+            z.eval_shape(lambda a: a if a else 0, x)
+
     def test_abstract_eval_does_not_require_storage(self):
         p = z.primitives["matmul"]
         a = A((2, 1, 2000000, 0), "float32")
         b = A((3, 0, 6000000), "float32")
         with z.autocast("bf16"):
             result = p.abstract_eval(a, b)
-        self.assertEqual(
-            result, {"shape": (2, 3, 2000000, 6000000), "dtype": "bfloat16"}
-        )
+        self.assertEqual(result, A((2, 3, 2000000, 6000000), "bfloat16"))
         self.assertEqual(z.sum(a, dim=(1, 3), backend="meta")["shape"], (2, 2000000))
         self.assertEqual(
             z.abs(A((3,), "complex64"), backend="meta")["dtype"], "float32"
@@ -30,7 +56,7 @@ class FrontendTests(unittest.TestCase):
         self.assertEqual(z.add(A((), "float64"), a, backend="meta")["dtype"], "float64")
         self.assertEqual(
             z.primitives["sum"].abstract_eval(A((4,), "int8")),
-            {"shape": (), "dtype": "int64"},
+            A((), "int64"),
         )
         with self.assertRaises(ValueError):
             p.abstract_eval(a, a)
@@ -49,6 +75,7 @@ class FrontendTests(unittest.TestCase):
         info = z.explain("matmul", a, a, out=a)
         self.assertEqual((info["kernel"], info["backend"]), ("cpu.matmul", "cpu"))
         self.assertTrue(info["staged"])
+        self.assertEqual(info["output_temporary_bytes"], a.nbytes)
         self.assertEqual(info["shape"], a.shape)
         self.assertEqual(a.tolist(), before)
         with z.autocast("bf16"):
@@ -77,10 +104,11 @@ class FrontendTests(unittest.TestCase):
             self.assertEqual(a.tolist(), before)
             self.assertEqual(info["dtype"], out.dtype)
             self.assertFalse(info["staged"])
+            self.assertEqual(info["output_temporary_bytes"], 0)
             self.assertIs(z.matmul(a, a, out=out), out)
         self.assertEqual(out.tolist(), [[7, 10], [15, 22]])
 
-    def test_rejected_candidate_does_not_allocate_result(self):
+    def test_device_mismatch_does_not_allocate_result(self):
         a = T([[1], [2]], "float32")
         b = T([[1, 2]], "float32")
         z.reset_peak_memory_stats()
@@ -122,6 +150,48 @@ class CustomTests(unittest.TestCase):
         )
         return op
 
+    def test_custom_decorators(self):
+        calls = []
+
+        @z.custom_op("demo::twice")
+        def twice(x, *, factor=2):
+            calls.append(factor)
+            return x * factor
+
+        self.addCleanup(z.unregister, twice)
+        x = T([1.0, 2.0])
+        with self.assertRaisesRegex(NotImplementedError, "meta"):
+            twice(x)
+
+        @twice.register_meta
+        def infer(x, *, factor=2):
+            return z.primitives["mul"].abstract_eval(x, factor)
+
+        @twice.register_batch
+        def mapped(xs, axes, **params):
+            return twice(*xs, **params), axes[0]
+
+        self.assertEqual(twice.schema.arity, 1)
+        self.assertEqual(twice(x, backend="meta"), {"shape": x.shape, "dtype": x.dtype})
+        self.assertEqual(z.eval_shape(lambda t: twice(t).sum(), x), A((), x.dtype))
+        self.assertEqual(z.eval_shape(z.batch(twice), x), A(x.shape, x.dtype))
+        self.assertEqual(calls, [])
+        self.assertEqual(twice(x, factor=3).tolist(), [3, 6])
+        self.assertEqual(z.vmap(twice)(x).tolist(), [2, 4])
+        self.assertEqual(calls, [3, 2])
+        with self.assertRaises(ValueError):
+            twice.register_meta(infer)
+        with self.assertRaises(ValueError):
+            twice.register_batch(mapped)
+
+    def test_custom_signature_validation(self):
+        with self.assertRaises(TypeError):
+            z.custom_op("test::invalid")(lambda *xs: xs[0])
+        self.assertNotIn("test::invalid", z.custom_primitives)
+        op = self.register()
+        with self.assertRaises(NotImplementedError):
+            z.register_kernel(op, "unknown", lambda x: x)
+
     def test_priority_and_lifetime(self):
         op = self.register()
         x = T([2.0, 3.0])
@@ -129,7 +199,7 @@ class CustomTests(unittest.TestCase):
             self.register()
         with self.assertRaises(NotImplementedError):
             op(x)
-        self.assertEqual(op.abstract_eval(A((10,), "bf16"))["dtype"], "bfloat16")
+        self.assertEqual(op.abstract_eval(A((10,), "bf16")).dtype, "bfloat16")
         z.register_kernel(op, "cpu", lambda x: x + x, name="general")
         z.register_kernel(
             op,

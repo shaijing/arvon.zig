@@ -36,10 +36,13 @@ def build_and_sum(values):
 
 
 def compare(label, values, functions, repeat):
-    expected = functions[0](values)
+    def scalar(result):
+        return result.item() if isinstance(result, arvon.Tensor) else result
+
+    expected = scalar(functions[0](values))
     timers = {}
     for fn in functions:
-        if fn(values) != expected:
+        if scalar(fn(values)) != expected:
             raise ValueError(f"{fn.__name__} failed for {label}, n={len(values)}")
         timer = Timer("f(xs)", "f, xs = case", globals={"case": (fn, values)})
         timer.timeit(3)

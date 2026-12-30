@@ -132,12 +132,12 @@ fn parseAbstract(data: Obj, sizes: *core.Shape.Axes) ?D.AbstractValue {
     return a;
 }
 
-fn diagnostic(comptime op: Operator, plan: *const D.Call(op), dst: *const core.Layout, mode: D.OutputMode) Obj {
-    const report = D.kernels.explain(op, plan.target.backend, &plan.query(dst));
+fn diagnostic(comptime op: Operator, plan: *const D.ExecutionPlan(op)) Obj {
+    const report = plan.explain();
     const rejected = py.PyList_New(0);
     if (rejected == null) return null;
     defer pyz.decref(rejected);
-    for (report.rejected[0..report.count]) |r| {
+    if (report.rejection) |r| {
         const entry = py.Py_BuildValue("(ss)", r.name.ptr, @tagName(r.reason).ptr);
         if (entry == null) return null;
         defer pyz.decref(entry);
@@ -147,7 +147,8 @@ fn diagnostic(comptime op: Operator, plan: *const D.Call(op), dst: *const core.L
     if (shape == null) return null;
     defer pyz.decref(shape);
     const kernel: [*c]const u8 = if (report.name) |name| name.ptr else null;
-    return py.Py_BuildValue("{s:s,s:s,s:O,s:s,s:s,s:z,s:O,s:O,s:O,s:K}", "operator", D.registry.get(op).name.ptr, "backend", @tagName(plan.target.backend).ptr, "shape", shape, "dtype", plan.output.dtype.name().ptr, "accumulator", plan.types.accumulator.name().ptr, "kernel", kernel, "rejected", rejected, "staged", if (mode == .temporary) &py._Py_TrueStruct else &py._Py_FalseStruct, "fallback", if (report.fallback) &py._Py_TrueStruct else &py._Py_FalseStruct, "workspace_bytes", @as(c_ulonglong, report.needs.shared_bytes));
+    const staged = plan.output_mode == .temporary;
+    return py.Py_BuildValue("{s:s,s:s,s:O,s:s,s:s,s:z,s:O,s:O,s:K}", "operator", D.registry.get(op).name.ptr, "backend", @tagName(plan.target.backend()).ptr, "shape", shape, "dtype", plan.output.dtype.name().ptr, "accumulator", plan.types.accumulator.name().ptr, "kernel", kernel, "rejected", rejected, "staged", if (staged) &py._Py_TrueStruct else &py._Py_FalseStruct, "output_temporary_bytes", @as(c_ulonglong, if (staged) plan.destination().nbytes() else 0));
 }
 
 const Params = struct {
@@ -166,6 +167,11 @@ const Params = struct {
 // No CPython type object or Python reference is cached across interpreters.
 pub fn Api(comptime T: type) type {
     return struct {
+        fn operand(obj: Obj) !D.Operand {
+            const h = T.header(obj);
+            return .{ .layout = &h.layout, .buffer = try h.resource() };
+        }
+
         fn execute(comptime op: Operator, p: Params) Obj {
             const schema = comptime D.registry.get(op);
             const kind = schema.kind;
@@ -235,74 +241,28 @@ pub fn Api(comptime T: type) type {
             if (out != null) options.dst = T.header(out).storage.backing.location();
             var call = D.bind(op, av.?, bv, options) catch |err| return failure(err);
             defer call.deinit();
-            var a: ?View = null;
-            var b: ?View = null;
+            var a: ?D.Operand = if (lhs) operand(p.left) catch |err| return failure(err) else null;
+            var b: ?D.Operand = if (rhs) operand(p.right) catch |err| return failure(err) else null;
+            if (borrowed) a = D.Operand.host(.{ .data = @ptrFromInt(origin), .layout = &temporary }) catch |err| return failure(err);
             var bytes: [16]u8 = undefined;
-            const resident = call.target.resident();
-            if (!resident) {
-                if (lhs) a = T.header(p.left).view() else if (borrowed) a = .{ .data = @ptrFromInt(origin), .layout = &temporary };
-                if (rhs) b = T.header(p.right).view();
-            }
             if (kind == .binary and (!lhs or !rhs)) {
                 temporary = core.Layout.dense(if (!lhs) call.types.lhs else call.types.rhs.?, &.{}, null);
                 const sv = scalarView(&bytes, &temporary, if (!lhs) p.left else p.right) orelse return null;
-                if (!lhs) a = sv else b = sv;
+                const weak = D.Operand.host(sv) catch |err| return failure(err);
+                if (!lhs) a = weak else b = weak;
             }
             if (out != null and !T.checkWritable(out)) return null;
-            const left = if (resident and lhs) &T.header(p.left).layout else a.?.layout;
-            const right = if (resident and rhs) &T.header(p.right).layout else if (b) |v| v.layout else null;
-            call.prepare(left, right) catch |err| return failure(err);
-            if (kind == .reduction and !resident and !p.explain and (p.dim == null or p.dim == &py._Py_NoneStruct) and !options.keep and out == null) {
-                const value = call.scalar(a.?) catch |err| return failure(err);
-                return switch (value) {
-                    inline else => |x| scalar.box(x),
-                };
-            }
-            const host_out = if (out != null and !resident) T.header(out).view() else null;
-            var device_a = if (resident and lhs) T.buffer(p.left) else null;
-            var device_b = if (resident and rhs) T.buffer(p.right) else null;
-            const device_out = if (resident and out != null) T.buffer(out) else null;
-            const output_mode: D.OutputMode = if (out == null)
-                .allocate
-            else if (resident)
-                call.deviceOutput(&T.header(out).layout, device_out.?, device_a, device_b) catch |err| return failure(err)
-            else
-                call.hostOutput(host_out.?, a.?, b) catch |err| return failure(err);
-            var dense: core.Layout = undefined;
-            var output_spill: core.Layout.Spill = undefined;
-            const dst = if (output_mode == .direct) &T.header(out).layout else blk: {
-                // Device kernels cast promoted in-place results before the byte copy.
-                dense = if (resident and kind == .binary and output_mode == .temporary)
-                    core.Layout.dense(T.header(out).layout.dtype, call.output.dims(), &output_spill)
-                else
-                    call.outputLayout(&output_spill);
-                break :blk &dense;
-            };
-            if (p.explain) return diagnostic(op, &call, dst, output_mode);
-            const choice = call.select(dst) catch |err| return failure(err);
-            var uploaded: ?core.Storage = null;
-            defer if (uploaded) |*storage| storage.deinit(core.memory.allocator);
-            if (resident and kind == .binary and (!lhs or !rhs)) {
-                const dev = core.Device{ .location = call.target.location };
-                const sv = if (!lhs) a.? else b.?;
-                const host = core.device.Buffer.host(sv) catch |err| return failure(err);
-                uploaded = dev.allocate(sv.nbytes()) catch |err| return failure(err);
-                const buffer = uploaded.?.buffer().?;
-                dev.copy(buffer, sv.layout, host, sv.layout) catch |err| return failure(err);
-                if (!lhs) device_a = buffer else device_b = buffer;
-            }
-            call.materialize(&a, &b) catch |err| return failure(err);
-            if (output_mode == .direct) {
-                const done = if (resident)
-                    call.executeResident(choice, dst, device_a.?, device_b, device_out.?)
-                else
-                    call.execute(choice, host_out.?, a.?, b);
-                done catch |err| return failure(err);
+            const dest = if (out != null) operand(out) catch |err| return failure(err) else null;
+            call.prepare(a.?, b, dest) catch |err| return failure(err);
+            if (p.explain) return diagnostic(op, &call);
+            call.select() catch |err| return failure(err);
+            if (out != null) {
+                call.run(null) catch |err| return failure(err);
                 return T.retain(out);
             }
             var cls: Obj = null;
             defer if (cls != null) pyz.decref(cls);
-            const typ = if (owner != null) owner.*.ob_type else if (out != null) out.*.ob_type else blk: {
+            const typ = if (owner != null) owner.*.ob_type else blk: {
                 const mod = py.PyImport_AddModule("arvon._native");
                 if (mod == null) return null;
                 cls = py.PyObject_GetAttrString(mod, "Tensor");
@@ -310,23 +270,16 @@ pub fn Api(comptime T: type) type {
                 if (!T.isTensorType(cls)) return pyz.fail(py.PyExc_TypeError, "expected native Tensor type");
                 break :blk @as([*c]py.PyTypeObject, @ptrCast(cls));
             };
-            const result = T.allocatePlanned(typ, dst, call.target.location);
+            const result = T.allocatePlanned(typ, call.destination(), call.target);
             if (result == null) return null;
-            const h = T.header(result);
-            const done = if (resident) call.executeResident(choice, &h.layout, device_a.?, device_b, T.buffer(result).?) else call.execute(choice, h.view(), a.?, b);
-            done catch |err| {
+            const output = T.header(result).resource() catch |err| {
                 pyz.decref(result);
                 return failure(err);
             };
-            if (output_mode == .temporary) {
-                defer pyz.decref(result);
-                if (!resident) return T.copyInPlace(out, result);
-                // The result is a fresh allocation. A general assignment
-                // would snapshot it again to protect potentially aliased imports.
-                const dev = core.Device{ .location = call.target.location };
-                dev.copy(device_out.?, &T.header(out).layout, T.buffer(result).?, &h.layout) catch |err| return failure(err);
-                return T.retain(out);
-            }
+            call.run(output) catch |err| {
+                pyz.decref(result);
+                return failure(err);
+            };
             return result;
         }
 

@@ -136,7 +136,7 @@ class GemmTests(unittest.TestCase):
                         self.assertEqual(out.tolist(), reference.tolist())
                         b.fill_(0)
                         self.assertIs(arvon.matmul(a, b, out=out), out)
-                        self.assertEqual(out.abs().max(), 0)
+                        self.assertEqual(out.abs().max().item(), 0)
 
     def test_transposed_panels_with_unaligned_inputs(self):
         # Odd extents exercise the row, column and depth tails. Alternating

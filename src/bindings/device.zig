@@ -64,14 +64,17 @@ pub fn Api(comptime T: type) type {
                 const broadcast = layout.broadcastTo(out.dims(), &axes) orelse return error.IncompatibleShape;
                 return dev.copy(dst, out, buffer, &broadcast);
             }
-            var call = try core.dispatch.Call(op).init(out, layout, .{
+            var call = try core.dispatch.bind(op, out.abstractify(), layout.abstractify(), .{
                 .mode = .inplace,
                 .lhs = dst.location,
                 .rhs = dst.location,
                 .dst = dst.location,
             });
             defer call.deinit();
-            try call.executeResident(try call.select(out), out, dst, buffer, dst);
+            const dest = core.dispatch.Operand{ .layout = out, .buffer = dst };
+            try call.prepare(dest, .{ .layout = layout, .buffer = buffer }, dest);
+            try call.select();
+            try call.run(null);
         }
 
         pub fn copyHost(t: Type, view: Host, shape: []const isize) Object {

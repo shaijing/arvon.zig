@@ -22,7 +22,7 @@ Zig 单元测试与对应的 Zig 源码放在一起。`uv sync` 通过 setuptool
 
 ```sh
 uv sync
-.venv/bin/python -c 'import arvon; print(arvon.Tensor([40, 2]).sum())'
+.venv/bin/python -c 'import arvon; print(arvon.Tensor([40, 2]).sum().item())'
 zig build test
 ```
 
@@ -46,9 +46,9 @@ assert (a + b).tolist() == [1, 3, 5]
 assert (10 - 2 * a).tolist() == [8, 6, 4]
 assert (a // 2).tolist() == [0, 1, 1]
 assert a[-1] == 3 and list(a[::-1]) == [3, 2, 1]
-assert (a.min(), a.max(), a.mean()) == (1, 3, 2.0)
-assert a.sum() == arvon.sum(a) == 6
-assert a.sum_squares() == 14
+assert (a.min().item(), a.max().item(), a.mean().item()) == (1, 3, 2.0)
+assert a.sum().item() == arvon.sum(a).item() == 6
+assert a.sum_squares().item() == 14
 view = memoryview(a)
 assert not view.readonly and view.format == "q"
 ```
@@ -135,8 +135,9 @@ assert not z.broadcast_to(y, (2, 3)).writable
 - `broadcast_to(x, shape)` 和 `x.broadcast_to(shape)` 返回只读视图，目标形状必须非负。
   `broadcast_arrays(*arrays)` 也接受数值和列表，返回同形状的只读视图元组。需要独立写入时调用 `.copy()`。
 
-`sum`、`sum_squares`、`mean`、`min` 和 `max` 在 CUDA 上无参数调用时返回同设备的零维张量。
-结果可直接参与后续 GPU 运算，调用 `.item()` 可取回 Python 标量。CPU 全量归约默认返回 Python 标量。
+`sum`、`sum_squares`、`mean`、`min` 和 `max` 在 CPU 和 CUDA 上全量归约时都返回同设备的零维张量。
+结果可直接参与后续运算，调用 `.item()` 可取回 Python 标量。外部缓冲区的归约返回 CPU 张量。
+浮点结果按输出 dtype 舍入。例如两个 65504 的 float16 求和会得到 `inf`，需要更大范围时可在 CPU 上先调用 `.astype("float32")`。
 指定 `dim` 或 `keepdim=True` 时返回张量。`dim` 可以是负数或多个轴的元组。
 `min` 和 `max` 只返回值。整数求和使用 64 位输出，整数均值返回 float64。
 
@@ -166,7 +167,7 @@ out = arvon.Tensor([[0, 0], [0, 0]], "float32")
 assert arvon.add(x, y, out=out) is out
 assert out.tolist() == [[4, 5], [5, 6]]
 assert out.neg_() is out
-assert (-out).sum() == 20
+assert (-out).sum().item() == 20
 ```
 
 - `out` 必须是形状和 dtype 与推断结果一致、可写且内部无重叠的张量。
@@ -218,7 +219,8 @@ if z.cuda_available():
     assert result.cpu().tolist() == [[7, 10], [15, 22]]
 ```
 
-`explain` 只进行静态选择，返回候选拒绝原因、输出规格、累加类型、工作区大小和临时输出需求。
+`explain` 只进行静态选择，返回内核名称或拒绝原因、输出规格、累加类型和临时输出需求。
+`output_temporary_bytes` 仅统计写回前的临时输出字节数，不含库工作区和输入转换。
 实际执行时才检查设备运行库和分配资源。省略 `out` 或传入不同布局的目标都可能改变计划。
 仅做形状推导时可以传入无存储的抽象值。
 
@@ -228,7 +230,9 @@ import arvon as z
 a = z.AbstractValue((4, 2, 3), "float32")
 b = z.AbstractValue((3, 5), "float32")
 op = z.primitives["matmul"]
-assert op.abstract_eval(a, b) == {"shape": (4, 2, 5), "dtype": "float32"}
+product = op.abstract_eval(a, b)
+assert product == z.AbstractValue((4, 2, 5), "float32")
+assert z.eval_shape(lambda x, y: (x @ y).sum(-1), a, b) == z.AbstractValue((4, 2), "float32")
 assert op.coverage["cpu"] == "full"
 ```
 
@@ -243,7 +247,9 @@ bfloat16，也可以指定 `"float16"`。两者都用 float32 累加。上下文
 `arvon.primitives` 是从 Zig 静态注册表生成的只读映射。每条记录包含公开名称、
 算子类别 `kind`、类型提升策略 `promotion` 和后端覆盖情况 `coverage`。函数式算子可通过 `bind` 执行，通过
 `abstract_eval` 推断形状和类型。原地写入算子仅提供描述信息。
-普通的模块函数、Tensor 方法和运算符仍调用原生扩展。
+`abstract_eval` 返回的 `AbstractValue` 可以继续传给其他原语推导。`backend="meta"` 保留字典返回值。
+`eval_shape` 执行纯 Python 函数，用抽象值追踪支持的算子和视图操作。请避免在函数中创建真实张量或依赖张量数据分支。
+模块从原语表自动导出原生函数，Tensor 方法和运算符仍调用原生扩展。
 
 ```python
 import arvon as z
@@ -252,7 +258,7 @@ x = z.Tensor([2.0, 3.0])
 v = z.Tensor([1.0, 2.0])
 mul = z.primitives["mul"]
 assert mul.bind(x, v).tolist() == [2, 6]
-assert mul.abstract_eval(x, v) == {"shape": (2,), "dtype": "float64"}
+assert mul.abstract_eval(x, v) == z.AbstractValue((2,), "float64")
 
 w = z.Tensor([[1.0, 2.0], [3.0, 4.0]])
 mapped = z.batch(lambda row, weight: row @ weight, in_axes=(0, None))
@@ -273,16 +279,26 @@ Tensor 和关键字属性，返回一个使用独立存储的 Tensor。内核按
 ```python
 import arvon as z
 
-twice = z.register_primitive("demo::twice", z.CustomSchema(1), lambda x: x)
+@z.custom_op("demo::twice")
+def twice(x):
+    return x * 2
+
+@twice.register_meta
+def twice_meta(x):
+    return x
+
+@twice.register_batch
+def twice_batch(xs, axes):
+    return twice(*xs), axes[0]
+
 try:
-    z.register_kernel(twice, "cpu", lambda x: x * 2)
-    z.register_rule(twice, "batch", lambda xs, axes: (twice(*xs), axes[0]))
     x = z.Tensor([2.0, 3.0])
     assert z.vmap(twice)(x).tolist() == [4, 6]
 finally:
     z.unregister(twice)
 ```
 
+`custom_op` 自动注册 CPU 内核，位置参数为 Tensor，关键字专用参数为属性。执行前需注册形状推导规则。
 在 `batch` 或 `vmap` 中调用自定义原语需要注册批处理规则。更多细节见[算子设计](docs/op.md)。
 
 ## 修改张量与写权限
@@ -478,7 +494,7 @@ z = Tensor([1+2j, 3-4j], dtype="complex64")
 assert z.real.tolist() == [1.0, 3.0]
 assert z.imag.tolist() == [2.0, -4.0]
 assert z.conj().tolist() == [1-2j, 3+4j]
-assert z.sum_squares() == -10-20j
+assert z.sum_squares().item() == -10-20j
 assert (z * z.conj()).real.tolist() == [5.0, 25.0]
 ```
 
@@ -515,7 +531,7 @@ assert b.shape == (5,) and b.strides == (-16,)
 assert b.offset == 72                    # 首元素在原存储中的字节偏移
 assert b.nbytes == 40                    # 5 个逻辑元素各占 8 字节
 assert memoryview(b).strides == (-16,)
-assert b.sum() == 25
+assert b.sum().item() == 25
 c = b.copy()
 assert c.base is None and c.strides == (8,)
 ```
@@ -584,7 +600,7 @@ arvon.empty_cache()
 
 `reset_peak_memory_stats()` 将两个峰值重置为当前值，保留命中和未命中次数。
 `empty_cache()` 将空闲 Storage 和空闲线程池的 GEMM 缓冲区交还原生分配器，
-保留使用中的数据。分配器可能继续保留内存，因此进程常驻内存不一定立即下降。
+释放空闲 CUDA 句柄，保留使用中的数据。分配器可能继续保留内存，因此进程常驻内存不一定立即下降。
 
 ### 构建开关与内存基准
 
@@ -626,7 +642,7 @@ assert not np.asarray(a.readonly(), copy=False).flags.writeable
 source[0] = 10
 assert a[0] == view[0] == 10
 assert snapshot[0] == 0
-assert a.sum() == arvon.sum(source) == 20
+assert a.sum().item() == arvon.sum(source).item() == 20
 view[1] = 42
 assert source[1] == a[1] == 42
 ```
@@ -649,8 +665,8 @@ from array import array
 import arvon
 
 values = array("q", [-3, 4])
-assert arvon.sum(values) == 1
-assert arvon.sum_squares(values) == 25
+assert arvon.sum(values).item() == 1
+assert arvon.sum_squares(values).item() == 25
 ```
 
 `arvon.sum`、`arvon.sum_squares` 和张量方法 `a.sum()`、`a.sum_squares()`
@@ -793,7 +809,7 @@ wheel=./dist/arvon-0.1.0-cp314-cp314-manylinux_2_35_x86_64.whl
 uvx auditwheel show "$wheel"
 unzip -p "$wheel" '*.dist-info/WHEEL'
 uv run --isolated --no-project --python 3.14 --with "$wheel" \
-  python -I -c 'from arvon import Tensor; assert Tensor([40, 2]).sum() == 42'
+  python -I -c 'from arvon import Tensor; assert Tensor([40, 2]).sum().item() == 42'
 ```
 
 发布前确认目标仓库中的项目名和上传权限。用 `uv publish --dry-run "$wheel"`
@@ -812,7 +828,7 @@ uv run --isolated --no-project --python 3.14 --with "$wheel" \
 - `src/core/resource.zig` 定义设备位置和外部资源接口，`src/core/device.zig` 管理分配与传输。
 - `src/core/storage/` 管理各设备的存储，`src/storage.zig` 适配 Python 资源。
 - `src/runtime/cuda.zig` 和 `src/runtime/cuda/` 提供 CUDA 运行时及驱动接口，`src/runtime/metal.zig` 封装 Metal 运行时。
-- `src/kernels/cuda/cublas.zig` 管理 cuBLAS 句柄及专用流。
+- `src/kernels/cuda/handles.zig` 管理 cuBLAS、cuDNN 和 cuTENSOR 句柄及 cuBLAS 专用流。
 - `src/dlpack.zig` 处理 CPU、CUDA 张量与 DLPack 胶囊之间的导入和导出。
 - `src/core/shape.zig` 和 `src/core/layout.zig` 负责维度校验、广播、切片组合和字节偏移计算。
 - `src/core/view.zig` 定义各后端借用的视图和 CPU 元素访问接口。

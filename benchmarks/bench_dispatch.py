@@ -28,7 +28,7 @@ def bench(n, repeat):
     calls = max(1, min(20_000, 1_000_000 // n))
     for label, fn in cases.items():
         out.zero_()
-        if fn().sum() != 3.75 * n:
+        if fn().sum().item() != 3.75 * n:
             raise ValueError(f"incorrect result in {label}")
         samples = Timer(fn).repeat(repeat=repeat, number=calls)
         ns = median(samples) * 1e9 / calls

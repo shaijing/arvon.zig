@@ -95,14 +95,27 @@ class CudaTensorTests(unittest.TestCase):
                     self.check_tensor(op(a.cuda()[:, ::-1], b.cuda()), expected)
                     self.check_tensor(op(a.to("cuda")[:, ::-1], b.to("cuda"), backend="cuda"), expected)
 
+    def test_broadcast_operands_in_both_orders(self):
+        a = arvon.Tensor(range(48), "float32").reshape(2, 3, 2, 4)
+        for shape in ((4,), (3, 1, 1), (2, 1, 2, 1), (1, 3, 1, 4), (1,)):
+            b = arvon.Tensor(range(math.prod(shape)), "float64").reshape(shape)
+            for op in (arvon.add, arvon.sub, arvon.mul):
+                with self.subTest(shape=shape, op=op):
+                    x, y = a.cuda(), b.cuda()[::-1]
+                    self.check_tensor(op(x, y), op(a, b[::-1]))
+                    self.check_tensor(op(y, x), op(b[::-1], a))
+        self.check_tensor(a.cuda()[:1] - a.cuda()[:, :1], a[:1] - a[:, :1])
+
     def test_reductions(self):
         for dtype in ("float16", "bfloat16", "float32", "float64"):
             a = arvon.Tensor(range(24), dtype).reshape(2, 3, 4)
             x, y = a[:, ::-1, 1:], a.cuda()[:, ::-1, 1:]
             for op in (arvon.sum, arvon.sum_squares, arvon.min, arvon.max, arvon.mean):
                 with self.subTest(dtype=dtype, op=op):
-                    self.assertIsInstance(op(x), float)
-                    expected_scalar = op(x, dim=(0, 1, 2))
+                    expected_scalar = op(x)
+                    self.assertIsInstance(expected_scalar, arvon.Tensor)
+                    self.assertEqual(expected_scalar.shape, ())
+                    self.assertEqual(expected_scalar.item(), op(x, dim=(0, 1, 2)).item())
                     for result in (op(y), op(y, dim=None, backend="cuda")):
                         self.assertIsInstance(result, arvon.Tensor)
                         self.assertEqual(result.shape, ())

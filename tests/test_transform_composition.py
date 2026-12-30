@@ -68,4 +68,4 @@ class CompositionTests(unittest.TestCase):
 
         values = T(range(24), "float32").reshape(2, 3, 4)
         self.assertEqual(z.batch(z.batch(inspect))(values).shape, (2, 3))
-        self.assertEqual(seen, [{"shape": (), "dtype": "float32"}])
+        self.assertEqual(seen, [z.AbstractValue((), "float32")])

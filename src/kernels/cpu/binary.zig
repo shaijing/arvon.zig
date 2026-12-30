@@ -8,7 +8,7 @@ const Layout = @import("../../core/layout.zig").Layout;
 const BFloat16 = @import("../../dtype.zig").BFloat16;
 const isComplex = @import("../../complex.zig").isComplex;
 const toType = @import("../../dtype.zig").cast;
-const iterator = @import("../../core/iterator.zig");
+const Iterator = @import("../../core/iterator.zig").TensorIterator(3);
 const vectorized = @import("vectorized.zig");
 const parallel = @import("parallel.zig");
 const Error = parallel.Error;
@@ -62,11 +62,6 @@ test "tensor arithmetic" {
     try std.testing.expectError(error.InvalidOperation, arithmetic(i64, .sum, 3, 7));
 }
 
-inline fn load(comptime T: type, ptr: [*]const u8) T {
-    if (T == bool) return ptr[0] != 0;
-    return @as(*align(1) const T, @ptrCast(ptr)).*;
-}
-
 // Select conversion callbacks once for mixed operands. Same-dtype spans
 // inline both loads and do not pay for dynamic casts or indirect calls.
 fn Reader(comptime T: type) type {
@@ -77,7 +72,7 @@ fn reader(comptime T: type, dtype: DType) Reader(T) {
     return switch (dtype) {
         inline else => |d| struct {
             fn cast(ptr: [*]const u8) error{Overflow}!T {
-                return toType(T, load(d.Type(), ptr));
+                return toType(T, Iterator.Span.load(d.Type(), ptr));
             }
         }.cast,
     };
@@ -85,7 +80,7 @@ fn reader(comptime T: type, dtype: DType) Reader(T) {
 
 fn Kernel(comptime T: type, comptime op: Operator) type {
     return struct {
-        it: *const iterator.TensorIterator,
+        it: *const Iterator,
         lhs: Reader(T),
         rhs: Reader(T),
         mixed: bool,
@@ -104,12 +99,12 @@ fn Kernel(comptime T: type, comptime op: Operator) type {
             }
         }
 
-        fn tail(self: *const @This(), s: *const iterator.Span, start: usize, comptime mixed: bool) Error!void {
+        fn tail(self: *const @This(), s: *const Iterator.Span, start: usize, comptime mixed: bool) Error!void {
             for (start..s.len) |i| {
-                const a = if (mixed) try self.lhs(s.at(1, i)) else load(T, s.at(1, i));
-                const b = if (mixed) try self.rhs(s.at(2, i)) else load(T, s.at(2, i));
+                const a = if (mixed) try self.lhs(s.at(1, i)) else s.read(T, 1, i);
+                const b = if (mixed) try self.rhs(s.at(2, i)) else s.read(T, 2, i);
                 const value = try arithmetic(T, op, a, b);
-                if (!self.check) @as(*align(1) T, @ptrCast(@constCast(s.at(0, i)))).* = value;
+                if (!self.check) @as(*align(1) T, @ptrCast(s.output(i))).* = value;
             }
         }
     };
@@ -118,7 +113,7 @@ fn Kernel(comptime T: type, comptime op: Operator) type {
 pub fn run(comptime op: Operator, dtype: DType, dst: View, a: View, b: View) Error!void {
     if (comptime @import("../../dispatch/registry.zig").get(op).kind != .binary) @compileError("expected binary operator");
     std.debug.assert(dst.layout.dtype == dtype);
-    const it = iterator.TensorIterator.init(&dst, &a, &b);
+    const it = Iterator.init(.{ &dst, &a, &b });
     if (it.len == 0) return;
     switch (dtype) {
         inline else => |d| {

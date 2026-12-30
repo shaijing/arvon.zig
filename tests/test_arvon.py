@@ -29,24 +29,24 @@ class ExtensionTests(unittest.TestCase):
     def test_reductions(self):
         for data in [[], [-3, 4], list(range(-1000, 1000))]:
             values = array("q", data)
-            self.assertEqual(arvon.sum(values), sum(data))
-            self.assertEqual(arvon.sum_squares(values), sum(x*x for x in data))
+            self.assertEqual(arvon.sum(values).item(), sum(data))
+            self.assertEqual(arvon.sum_squares(values).item(), sum(x*x for x in data))
             values.append(0)  # Resizing requires that the export was released.
         raw = bytearray(17)
         view = memoryview(raw)[1:].cast("q")
         view[0], view[1] = 3, -2
-        self.assertEqual(arvon.sum(view.toreadonly()), 1)
+        self.assertEqual(arvon.sum(view.toreadonly()).item(), 1)
 
     def test_buffer_errors(self):
         for fn in [arvon.sum, arvon.sum_squares]:
             with self.assertRaises(TypeError):
                 fn([])
-            self.assertEqual(fn(memoryview(array("q", range(4)))[::2]), fn(array("q", [0, 2])))
-            self.assertEqual(fn(memoryview(bytearray(32)).cast("q", shape=[2, 2])), 0)
+            self.assertEqual(fn(memoryview(array("q", range(4)))[::2]).item(), fn(array("q", [0, 2])).item())
+            self.assertEqual(fn(memoryview(bytearray(32)).cast("q", shape=[2, 2])).item(), 0)
 
     def test_reduction_overflow(self):
         maximum = 2**63 - 1
-        self.assertEqual(arvon.sum(array("q", [maximum, 1, -1])), maximum)
+        self.assertEqual(arvon.sum(array("q", [maximum, 1, -1])).item(), maximum)
         for fn, data in [(arvon.sum, [maximum, 1]),
                          (arvon.sum, [-2**63, -1]),
                          (arvon.sum_squares, [maximum]),
@@ -97,13 +97,13 @@ class DTypeTests(unittest.TestCase):
                 self.assertEqual((b.strides, b.offset), ((-2 * width,), 3 * width))
                 self.assertEqual(b.copy().dtype, dtype)
                 self.assertEqual(b.copy().tolist(), [1, 1])
-                self.assertEqual(b.sum_squares(), 2)
-                self.assertEqual(b.sum(), 2)
-                self.assertEqual(b.mean(), 1.0)
-                self.assertEqual((a.min(), a.max()), (0, 1))
-                self.assertEqual(arvon.sum_squares(a), 2)
+                self.assertEqual(b.sum_squares().item(), 2)
+                self.assertEqual(b.sum().item(), 2)
+                self.assertEqual(b.mean().item(), 1.0)
+                self.assertEqual((a.min().item(), a.max().item()), (0, 1))
+                self.assertEqual(arvon.sum_squares(a).item(), 2)
                 self.assertEqual(arvon.Tensor.from_buffer(memoryview(a)).dtype, dtype)
-                self.assertEqual(arvon.Tensor([], dtype).sum(), 0)
+                self.assertEqual(arvon.Tensor([], dtype).sum().item(), 0)
 
     def test_float16(self):
         a = arvon.Tensor([1.0001, 65504, 2**-24, -0.0], "float16")
@@ -114,7 +114,7 @@ class DTypeTests(unittest.TestCase):
         self.assertEqual((a + 0.5).dtype, "float16")
         self.assertEqual((a + 1j).dtype, "complex64")
         self.assertEqual(a.astype("float32").tolist(), a.tolist())
-        self.assertEqual(arvon.Tensor([65504, 65504], "float16").sum(), 131008.0)
+        self.assertEqual(arvon.Tensor([65504, 65504], "float16").sum().item(), math.inf)
         self.assertTrue(math.isinf(arvon.Tensor([1e6], "float16")[0]))
 
     def test_complex_math(self):
@@ -131,12 +131,12 @@ class DTypeTests(unittest.TestCase):
             self.assertEqual((a / 1j).tolist(), [2-1j, -3-2j, -3j])
             self.assertEqual((2j - a).tolist(), [-1, -2+5j, -3+2j])
             self.assertAlmostEqual((1 / a)[1], 1 / (2-3j), places=6)
-            self.assertEqual(a[::-1].sum(), 6-1j)
-            self.assertEqual(a.sum_squares(), 1-8j)
-            self.assertEqual(arvon.sum_squares(a), 1-8j)
-            self.assertEqual(a.mean(), (6-1j)/3)
+            self.assertEqual(a[::-1].sum().item(), 6-1j)
+            self.assertEqual(a.sum_squares().item(), 1-8j)
+            self.assertEqual(arvon.sum_squares(a).item(), 1-8j)
+            self.assertAlmostEqual(a.mean().item(), (6-1j)/3)
             b = Tensor([1-3j, 1+2j, 1-5j], dtype)
-            self.assertEqual((b.min(), b.max()), (1-5j, 1+2j))
+            self.assertEqual((b.min().item(), b.max().item()), (1-5j, 1+2j))
             with self.assertRaises(TypeError):
                 a // 2
             with self.assertRaises(ZeroDivisionError):
@@ -156,7 +156,7 @@ class DTypeTests(unittest.TestCase):
             self.assertEqual(a.real.tolist(), [1, 3, 5])
             del a
             self.assertEqual(v.tolist(), [6, 4, 2])
-            self.assertEqual(v.sum(), 12)
+            self.assertEqual(v.sum().item(), 12)
             self.assertEqual(v.copy().tolist(), v.tolist())
             self.assertEqual(arvon.Tensor([], dtype).imag.tolist(), [])
 
@@ -174,8 +174,8 @@ class DTypeTests(unittest.TestCase):
         self.assertEqual((a + a.astype("uint64")).dtype, "float64")
         with self.assertRaises(ZeroDivisionError):
             b / 0.0
-        self.assertEqual(arvon.sum(a), 3)
-        self.assertEqual(arvon.sum(array("d", [1.5])), 1.5)
+        self.assertEqual(arvon.sum(a).item(), 3)
+        self.assertEqual(arvon.sum(array("d", [1.5])).item(), 1.5)
 
     def test_checked_integers(self):
         for bits in [8, 16, 32, 64]:
@@ -192,7 +192,7 @@ class DTypeTests(unittest.TestCase):
                     a + 1
                 with self.assertRaises(OverflowError):
                     a - 1
-        self.assertEqual(arvon.Tensor([250, 250], "uint8").sum(), 500)
+        self.assertEqual(arvon.Tensor([250, 250], "uint8").sum().item(), 500)
         with self.assertRaises(OverflowError):
             arvon.Tensor([256]).astype("uint8")
         with self.assertRaises(OverflowError):
@@ -203,12 +203,12 @@ class DTypeTests(unittest.TestCase):
     def test_float_values(self):
         a = arvon.Tensor([0.5, 1.25], "float32")
         self.assertIsInstance(a[0], float)
-        self.assertEqual(a.sum_squares(), 1.8125)
+        self.assertEqual(a.sum_squares().item(), 1.8125)
         for value in [math.nan, math.inf, -math.inf]:
             with self.assertRaises(OverflowError):
                 arvon.Tensor([value]).astype("int32")
         b = arvon.Tensor([2.0, math.nan])
-        self.assertTrue(math.isnan(b.min()) and math.isnan(b.max()))
+        self.assertTrue(math.isnan(b.min().item()) and math.isnan(b.max().item()))
 
     def test_bool(self):
         a = arvon.Tensor([True, False])
@@ -241,13 +241,13 @@ class BFloat16Tests(unittest.TestCase):
         self.assertEqual((a * a[::-1]).tolist(), [6, 4, 6])
         self.assertEqual((6 / a).tolist(), [4, -3, 1.5])
         self.assertEqual((a // 1.5).tolist(), [1, -2, 2])
-        self.assertEqual((a.min(), a.max(), a.sum()), (-2, 4, 3.5))
-        self.assertEqual(a.mean(), 3.5 / 3)
-        self.assertEqual(a.sum_squares(), 22.25)
-        self.assertEqual(arvon.sum_squares(a[::-1]), 22.25)
-        self.assertEqual(arvon.Tensor([256, 1, -256], "bf16").sum(), 1)
-        self.assertEqual(arvon.Tensor(dtype="bf16").sum(), 0.0)
-        self.assertTrue(math.isnan(arvon.Tensor([1, math.nan], "bf16").max()))
+        self.assertEqual((a.min().item(), a.max().item(), a.sum().item()), (-2, 4, 3.5))
+        self.assertEqual(a.mean().item(), 1.1640625)
+        self.assertEqual(a.sum_squares().item(), 22.25)
+        self.assertEqual(arvon.sum_squares(a[::-1]).item(), 22.25)
+        self.assertEqual(arvon.Tensor([256, 1, -256], "bf16").sum().item(), 1)
+        self.assertEqual(arvon.Tensor(dtype="bf16").sum().item(), 0.0)
+        self.assertTrue(math.isnan(arvon.Tensor([1, math.nan], "bf16").max().item()))
         with self.assertRaises(ZeroDivisionError):
             a / 0
 
@@ -342,8 +342,8 @@ class TensorTests(unittest.TestCase):
         self.assertEqual(view.shape, (3,))
         self.assertEqual(view.strides, (8,))
         self.assertEqual(view.tolist(), [-1, 0, 1])
-        self.assertEqual(arvon.sum_squares(view), 2)
-        self.assertEqual(arvon.sum(view.obj), 0)
+        self.assertEqual(arvon.sum_squares(view).item(), 2)
+        self.assertEqual(arvon.sum(view.obj).item(), 0)
         view[0] = 9
         self.assertEqual(view.obj[0], 9)
 
@@ -373,14 +373,14 @@ class TensorTests(unittest.TestCase):
 
     def test_stats(self):
         a = arvon.Tensor([-4, 2, 5])
-        self.assertEqual((a.min(), a.max(), a.sum(), a.mean()), (-4, 5, 3, 1.0))
-        self.assertEqual(a.sum_squares(), 45)
+        self.assertEqual((a.min().item(), a.max().item(), a.sum().item(), a.mean().item()), (-4, 5, 3, 1.0))
+        self.assertEqual(a.sum_squares().item(), 45)
         large = arvon.Tensor([2**62, 2**62])
-        self.assertEqual(large.mean(), float(2**62))
+        self.assertEqual(large.mean().item(), float(2**62))
         with self.assertRaises(OverflowError):
             large.sum()
         empty = arvon.Tensor()
-        self.assertEqual(empty.sum(), 0)
+        self.assertEqual(empty.sum().item(), 0)
         self.assertEqual(memoryview(empty).tolist(), [])
         for method in [empty.min, empty.max, empty.mean]:
             with self.assertRaises(ValueError):
@@ -491,7 +491,7 @@ class MultiDimensionalTests(unittest.TestCase):
 
     def test_reductions(self):
         t = arvon.Tensor(range(24), "int16").reshape(2, 3, 4)
-        self.assertEqual(t.sum(), 276)
+        self.assertEqual(t.sum().item(), 276)
         self.assertEqual(t.sum(dim=0).dtype, "int64")
         self.assertEqual(t.sum(-1).tolist(), [[6, 22, 38], [54, 70, 86]])
         self.assertEqual(t[..., ::-1].mean((0, 2), keepdim=True).tolist(), [[[7.5], [11.5], [15.5]]])
@@ -715,9 +715,9 @@ class TensorViewTests(unittest.TestCase):
         self.assertEqual((a + b).tolist(), [10] * 5)
         self.assertEqual((2 * a - 1).tolist(), [17, 13, 9, 5, 1])
         self.assertEqual((20 // b).tolist(), [20, 6, 4, 2, 2])
-        self.assertEqual((a.sum(), a.sum_squares()), (25, 165))
-        self.assertEqual((a.min(), a.max(), a.mean()), (1, 9, 5.0))
-        self.assertEqual((arvon.sum(a), arvon.sum_squares(a)), (25, 165))
+        self.assertEqual((a.sum().item(), a.sum_squares().item()), (25, 165))
+        self.assertEqual((a.min().item(), a.max().item(), a.mean().item()), (1, 9, 5.0))
+        self.assertEqual((arvon.sum(a).item(), arvon.sum_squares(a).item()), (25, 165))
         with self.assertRaises(OverflowError):
             arvon.Tensor([2**63 - 1, 0, 1])[::2].sum()
 
@@ -749,7 +749,7 @@ class TensorViewTests(unittest.TestCase):
             self.assertEqual(b.tolist(), list(range(6))[::step][::-1])
         for b in [a[4:2], a[1:1:-1][::-1], arvon.Tensor()[::-1]]:
             self.assertEqual(memoryview(b).tolist(), [])
-            self.assertEqual(b.sum(), 0)
+            self.assertEqual(b.sum().item(), 0)
             self.assertEqual(b.copy().tolist(), [])
 
     def test_cycle_through_slice(self):
@@ -864,7 +864,7 @@ class InteropTests(unittest.TestCase):
         self.assertEqual(a[0], 4)
         del t
         gc.collect()
-        self.assertEqual(a.sum(), 7)
+        self.assertEqual(a.sum().item(), 7)
 
 
 class BorrowTests(unittest.TestCase):
@@ -901,7 +901,7 @@ class BorrowTests(unittest.TestCase):
         wrong.append(2.0)
         a = arvon.Tensor.from_buffer(array("q"))
         self.assertEqual(a.tolist(), [])
-        self.assertEqual(a.sum(), 0)
+        self.assertEqual(a.sum().item(), 0)
 
 
 @unittest.skipIf(np is None, "install arvon[numpy] for NumPy interoperability tests")
@@ -1009,7 +1009,7 @@ class NumPyTests(unittest.TestCase):
             self.assertEqual(v[0], -7)
             np.testing.assert_allclose(np.asarray(a / (2+4j)), source / (2+4j))
             np.testing.assert_allclose(np.asarray((3+2j) / a), (3+2j) / source)
-            self.assertEqual(a.sum_squares(), np.sum(source**2))
+            self.assertEqual(a.sum_squares().item(), np.sum(source**2))
 
     def test_unaligned_complex_and_half_buffers(self):
         for dtype in [np.float16, np.complex64, np.complex128]:
@@ -1071,9 +1071,9 @@ class NumPyTests(unittest.TestCase):
         self.assertEqual(borrowed[0], -1)
         self.assertEqual(exported[0], -1)
         self.assertEqual(copied[0], 1)
-        self.assertEqual(borrowed.sum(), 8)
-        self.assertEqual(arvon.sum(source), 8)
-        self.assertEqual(arvon.sum_squares(source), 30)
+        self.assertEqual(borrowed.sum().item(), 8)
+        self.assertEqual(arvon.sum(source).item(), 8)
+        self.assertEqual(arvon.sum_squares(source).item(), 30)
         self.assertEqual((borrowed * 2).tolist(), [-2, 4, 6, 8])
         self.assertEqual(borrowed[::-1].tolist(), [4, 3, 2, -1])
 
@@ -1110,7 +1110,7 @@ class NumPyTests(unittest.TestCase):
         source = np.frombuffer(bytearray(17), offset=1, dtype=np.int64)
         a = arvon.Tensor.from_buffer(source)
         source[:] = [3, -5]
-        self.assertEqual(a.sum(), -2)
+        self.assertEqual(a.sum().item(), -2)
         self.assertTrue(np.shares_memory(source, np.asarray(a, copy=False)))
 
     def test_incompatible(self):

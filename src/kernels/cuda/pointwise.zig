@@ -11,11 +11,12 @@ fn check(status: c_int) Error!void {
 
 pub const Unary = enum(c_int) { sqrt = 2, exp = 22, log = 23, neg = 25, floor = 38 };
 
-pub fn unary(op: Unary, dtype: DType, n: usize, src: Ptr, dst: Ptr) Error!void {
+pub const Lease = @import("handles.zig").Lease(.cutensor);
+
+pub fn unary(scope: cuda.Scope, lease: *?Lease, op: Unary, dtype: DType, n: usize, src: Ptr, dst: Ptr) Error!void {
     const api = cuda.bindings.get(.cutensor) catch return error.CutensorUnavailable;
-    var handle: Handle = undefined;
-    try check(api.cutensorCreate(&handle));
-    defer _ = api.cutensorDestroy(handle);
+    if (lease.* == null) lease.* = try Lease.acquire(scope, api);
+    const handle = lease.*.?.handle;
     var desc: Handle = undefined;
     const extent = [_]i64{@intCast(n)};
     const mode = [_]i32{0};

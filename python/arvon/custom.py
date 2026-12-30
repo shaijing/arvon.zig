@@ -3,13 +3,13 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from inspect import Parameter, signature
 from types import MappingProxyType
 
 from . import _native
 from .abstract import AbstractValue
 from .tracing import dispatch_custom, is_tracer
 
-_catalog = _native._new_registry()
 _registered = {}
 custom_primitives = MappingProxyType(_registered)
 _active = ContextVar("arvon_custom_callbacks", default=())
@@ -56,16 +56,13 @@ class _Kernel:
 
 
 class CustomPrimitive:
-    """The native id protects stale handles when the same name is reused."""
+    """An interpreter-local operator. Identity distinguishes reused names."""
 
-    __slots__ = ("_id", "_infer", "_kernels", "_name", "_rules", "_schema")
+    __slots__ = ("_infer", "_kernels", "_name", "_rules", "_schema")
 
     def __init__(self, name, schema, infer):
         self._name, self._schema, self._infer = name, schema, infer
         self._kernels, self._rules = {}, {}
-        self._id = _native._custom(
-            _catalog, "primitive", name, schema.version, schema.arity
-        )
 
     @property
     def name(self):
@@ -75,23 +72,37 @@ class CustomPrimitive:
     def schema(self):
         return self._schema
 
-    def _command(self, command, field="", arity=None):
-        return _native._custom(
-            _catalog,
-            command,
-            self.name,
-            self._id,
-            self.schema.arity if arity is None else arity,
-            field,
-        )
+    def _check(self, args=None):
+        if _registered.get(self.name) is not self:
+            raise RuntimeError(f"{self.name} has been unregistered")
+        if args is not None and len(args) != self.schema.arity:
+            raise TypeError(f"{self.name} expects {self.schema.arity} inputs")
 
     def get_rule(self, name):
-        self._command("acquire")
+        self._check()
         return self._rules.get(name)
 
+    def register_meta(self, infer):
+        """Attach a storage-free inference function to a decorated kernel."""
+        self._check()
+        if not callable(infer):
+            raise TypeError("expected callable infer")
+        if self._infer is not None:
+            raise ValueError("duplicate meta rule")
+        self._infer = infer
+        return infer
+
+    def register_batch(self, rule):
+        """Attach a rule taking input values and their mapped axes."""
+        register_rule(self, "batch", rule)
+        return rule
+
     def _output(self, args, params):
+        infer = self._infer
+        if infer is None:
+            raise NotImplementedError(f"{self.name} has no meta rule")
         with _callback(self, "inference"):
-            out = self._infer(*args, **params)
+            out = infer(*args, **params)
         if isinstance(out, dict):
             out = AbstractValue(**out)
         if not isinstance(out, AbstractValue) or out.weak_type:
@@ -101,15 +112,15 @@ class CustomPrimitive:
         return out
 
     def abstract_eval(self, *args, **params):
-        _lease = self._command("acquire", arity=len(args))
-        out = self._output(tuple(map(AbstractValue.from_value, args)), params)
-        return {"shape": out.shape, "dtype": out.dtype}
+        self._check(args)
+        return self._output(tuple(map(AbstractValue.from_value, args)), params)
 
     def bind(self, *args, backend=None, **params):
         if backend == "meta":
-            return self.abstract_eval(*args, **params)
+            out = self.abstract_eval(*args, **params)
+            return {"shape": out.shape, "dtype": out.dtype}
+        self._check(args)
         if any(map(is_tracer, args)):
-            _lease = self._command("acquire", arity=len(args))
             if backend is not None:
                 raise TypeError("custom transforms use the input device")
             return dispatch_custom(self, args, params)
@@ -121,10 +132,11 @@ class CustomPrimitive:
             x.device != device for x in args
         ):
             raise ValueError("custom operator device mismatch")
-        _lease = self._command("acquire", target, len(args))
         # Snapshot callbacks before running user code. Unregistering during
         # inference invalidates future calls without aborting this execution.
-        candidates = self._kernels[target]
+        candidates = self._kernels.get(target)
+        if not candidates:
+            raise NotImplementedError(f"no {target} kernel for {self.name}")
         inputs = tuple(map(AbstractValue.from_value, args))
         out = self._output(inputs, params)
         with _callback(self, "kernel"):
@@ -144,10 +156,36 @@ class CustomPrimitive:
     __call__ = bind
 
 
+def custom_op(name):
+    """Decorate a CPU kernel. Positional parameters are Tensor inputs."""
+
+    def decorate(kernel):
+        parameters = signature(kernel).parameters.values()
+        if any(p.kind == Parameter.VAR_POSITIONAL for p in parameters):
+            raise TypeError("custom operators need a fixed number of inputs")
+        arity = sum(
+            p.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
+            for p in parameters
+        )
+        primitive = _register(name, CustomSchema(arity), None)
+        try:
+            register_kernel(primitive, "cpu", kernel)
+        except BaseException:
+            unregister(primitive)
+            raise
+        return primitive
+
+    return decorate
+
+
 def register_primitive(name, schema, infer):
     """Register a namespace::name with an abstract inference callback."""
     if not isinstance(schema, CustomSchema) or not callable(infer):
         raise TypeError("expected CustomSchema and callable infer")
+    return _register(name, schema, infer)
+
+
+def _register(name, schema, infer):
     if (
         not isinstance(name, str)
         or len(parts := name.split("::")) != 2
@@ -155,7 +193,8 @@ def register_primitive(name, schema, infer):
     ):
         raise ValueError("expected namespace::name")
     primitive = CustomPrimitive(name, schema, infer)
-    _registered[name] = primitive
+    if _registered.setdefault(name, primitive) is not primitive:
+        raise ValueError(f"duplicate primitive {name}")
     return primitive
 
 
@@ -170,11 +209,13 @@ def register_kernel(
     name = name or getattr(kernel, "__name__", None)
     if not isinstance(name, str) or not name:
         raise ValueError("kernel name is required")
+    primitive._check()
+    if backend not in ("cpu", "cuda", "metal"):
+        raise NotImplementedError(f"unsupported backend {backend}")
     current = primitive._kernels.get(backend, ())
     if any(k.name == name or k.priority == priority for k in current):
         raise ValueError("duplicate kernel name or priority")
     entries = (*current, _Kernel(name, priority, supports, kernel))
-    primitive._command("kernel", backend)
     primitive._kernels[backend] = tuple(sorted(entries, key=lambda k: -k.priority))
 
 
@@ -182,13 +223,14 @@ def register_rule(primitive, transform, rule):
     """Attach a batching rule."""
     if transform != "batch" or not callable(rule):
         raise ValueError("expected a callable batch rule")
-    primitive._command("rule", transform)
+    if primitive.get_rule(transform) is not None:
+        raise ValueError(f"duplicate {transform} rule")
     primitive._rules[transform] = rule
 
 
 def unregister(primitive):
     """Remove the named operator. In-flight calls retain their callbacks."""
-    primitive._command("unregister")
+    primitive._check()
     del _registered[primitive.name]
     primitive._kernels.clear()
     primitive._rules.clear()

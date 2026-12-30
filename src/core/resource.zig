@@ -9,6 +9,14 @@ pub const DeviceLocation = union(Backend) {
     cuda: u32,
     metal: u32,
 
+    pub fn backend(self: DeviceLocation) Backend {
+        return std.meta.activeTag(self);
+    }
+
+    pub fn resident(self: DeviceLocation) bool {
+        return self != .cpu;
+    }
+
     pub fn eql(self: DeviceLocation, other: DeviceLocation) bool {
         return std.meta.eql(self, other);
     }

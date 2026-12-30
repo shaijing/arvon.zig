@@ -39,5 +39,6 @@ pub fn resetPeak(_: Object, _: Object) callconv(.c) Object {
 pub fn emptyCache(_: Object, _: Object) callconv(.c) Object {
     cache.emptyCache();
     core.emptyScratchCache();
+    core.dispatch.kernels.clearIdleHandles();
     return py.Py_NewRef(&py._Py_NoneStruct);
 }

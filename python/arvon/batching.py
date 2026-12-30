@@ -1,18 +1,19 @@
 """Batching interpreter. Only the tracer sees a hidden leading dimension."""
 
 from functools import wraps
-from math import prod
-from operator import index
 
 from ._native import Tensor, broadcast_shapes
-from .tracing import Tracer, at_level, is_tracer, require_rule, trace, validate_result
-
-
-def _axis(axis, rank):
-    i = index(axis)
-    if not -rank <= i < rank:
-        raise ValueError("batch or operand axis out of range")
-    return i % rank
+from .tracing import (
+    Tracer,
+    _axis,
+    _dims,
+    _reshape_dims,
+    at_level,
+    is_tracer,
+    require_rule,
+    trace,
+    validate_result,
+)
 
 
 def _move(x, src, dst):
@@ -21,14 +22,6 @@ def _move(x, src, dst):
     order = list(range(x.ndim))
     order.insert(dst, order.pop(src))
     return x.permute(order)
-
-
-def _dims(args):
-    return (
-        tuple(args[0])
-        if len(args) == 1 and isinstance(args[0], (tuple, list))
-        else args
-    )
 
 
 def _align(x, rank, frame):
@@ -125,16 +118,7 @@ class _Batch(Tracer):
     def reshape(self, *shape):
         shape = _dims(shape)
         if self.data.shape[0] == 0:
-            # An empty batch hides the logical element count from reshape.
-            if shape.count(-1) == 1:
-                known = -prod(shape)
-                if known <= 0:
-                    raise ValueError("cannot infer the logical dimension")
-                shape = tuple(
-                    prod(self.shape) // known if d == -1 else d for d in shape
-                )
-            if prod(shape) != prod(self.shape):
-                raise ValueError("incompatible logical shape")
+            shape = _reshape_dims(self.shape, shape)
         return self._wrap(self.data.reshape(self.data.shape[0], *shape))
 
     def broadcast_to(self, shape):

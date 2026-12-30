@@ -12,9 +12,7 @@ const ops = tensor.Ops.methods(true);
 const methods = ops[0..ops.len].* ++ [_]py.PyMethodDef{
     .{ .ml_name = "broadcast_shapes", .ml_meth = @import("dimensions.zig").broadcastShapes, .ml_flags = py.METH_VARARGS, .ml_doc = "Return the common shape of zero or more shapes without allocating tensors." },
     pyz.unaryMethod("_normalize_aval", binding.normalizeAbstract, "Validate a logical shape and normalize dtype."),
-    pyz.noArgs("_new_registry", custom.create, "Create an isolated runtime operator registry."),
     .{ .ml_name = "_check_custom_result", .ml_meth = custom.checkResult, .ml_flags = py.METH_VARARGS },
-    .{ .ml_name = "_custom", .ml_meth = custom.command, .ml_flags = py.METH_VARARGS },
     pyz.keywords("explain", tensor.Ops.explain, 0, "Inspect operator and kernel selection without executing."),
     pyz.noArgs("_primitives", primitives.primitives, "Return the native primitive descriptors."),
     .{ .ml_name = "cuda_libraries", .ml_meth = cuda.libraries, .ml_flags = py.METH_VARARGS, .ml_doc = "Probe named CUDA libraries, or all registered components if no names are given." },
@@ -22,7 +20,7 @@ const methods = ops[0..ops.len].* ++ [_]py.PyMethodDef{
     pyz.noArgs("cuda_available", binding.cudaAvailable, "Check availability of the optional CUDA matmul backend."),
     pyz.noArgs("memory_stats", memory.stats, "Return process-wide byte counts and cache statistics for owned CPU Tensor storage."),
     pyz.noArgs("reset_peak_memory_stats", memory.resetPeak, "Reset both CPU storage peaks to their current values."),
-    pyz.noArgs("empty_cache", memory.emptyCache, "Return unused Tensor storage and idle GEMM scratch buffers to the allocator."),
+    pyz.noArgs("empty_cache", memory.emptyCache, "Release unused Tensor storage, idle GEMM scratch buffers and idle CUDA handles."),
 };
 const native = pyz.Module("arvon._native", &methods);
 

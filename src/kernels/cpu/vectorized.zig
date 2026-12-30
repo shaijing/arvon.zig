@@ -2,7 +2,7 @@
 //! Return the processed prefix length so the caller can run a scalar tail.
 const std = @import("std");
 const Operator = @import("../../dispatch/primitive.zig").Operator;
-const Span = @import("../../core/iterator.zig").Span;
+const Span = @import("../../core/iterator.zig").TensorIterator(3).Span;
 
 fn load(comptime V: type, span: *const Span, comptime operand: usize, i: usize) V {
     const T = std.meta.Child(V);
@@ -37,7 +37,7 @@ pub fn prefix(comptime T: type, comptime op: Operator, span: *const Span, check:
             },
             else => @compileError("expected a supported SIMD operator"),
         };
-        if (!check) @as(*align(1) V, @ptrCast(@constCast(span.at(0, i)))).* = result;
+        if (!check) @as(*align(1) V, @ptrCast(span.output(i))).* = result;
     }
     return stop;
 }
