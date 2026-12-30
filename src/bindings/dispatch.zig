@@ -249,7 +249,7 @@ pub fn Api(comptime T: type) type {
             }
             if (kind == .reduction and !axesFor(av.?.shape.rank, p.dim, &options)) return null;
             if (schema.autocast() != .none) {
-                options.precision = autocastDtype();
+                options.precision = autocastDtype(owner != null and T.header(owner).storage.backing.location() == .cuda);
                 if (py.PyErr_Occurred() != null) return null;
             }
             if (options.backend == .meta) {
@@ -282,6 +282,10 @@ pub fn Api(comptime T: type) type {
             }
             var call = D.plan(op, inputs, dest, options) catch |err| return failure(err);
             defer call.deinit();
+            if (core.cuda.isCapturing()) {
+                if (call.target != .cuda or call.destination != .direct) return pyz.fail(py.PyExc_RuntimeError, "CUDA graph capture requires a direct CUDA out= tensor");
+                for ([_]Obj{ p.left, p.right, out }) |obj| if (!@import("cuda_control.zig").captureTensor(obj)) return null;
+            }
             if (out != null) {
                 call.run(null) catch |err| return failure(err);
                 return T.retain(out);
@@ -409,7 +413,7 @@ pub fn Api(comptime T: type) type {
     };
 }
 
-fn autocastDtype() ?core.DType {
+fn autocastDtype(on_cuda: bool) ?core.DType {
     const module = py.PyImport_AddModule("arvon");
     if (module == null) return null;
     var ctx: Obj = null;
@@ -419,6 +423,13 @@ fn autocastDtype() ?core.DType {
     if (py.PyContextVar_Get(ctx, &py._Py_NoneStruct, &val) < 0 or val == null) return null;
     defer pyz.decref(val);
     if (val == &py._Py_NoneStruct) return null;
+    const key = py.PyObject_GetAttrString(module, "_autocast_device");
+    if (key == null) return null;
+    defer pyz.decref(key);
+    var device: Obj = null;
+    if (py.PyContextVar_Get(key, &py._Py_NoneStruct, &device) < 0 or device == null) return null;
+    defer pyz.decref(device);
+    if (py.PyUnicode_CompareWithASCIIString(device, if (on_cuda) "cuda" else "cpu") != 0) return null;
     const dtype = scalar.dtype(val) orelse return null;
     if (dtype == .float16 or dtype == .bfloat16) return dtype;
     _ = pyz.fail(py.PyExc_ValueError, "invalid autocast dtype");
@@ -427,4 +438,19 @@ fn autocastDtype() ?core.DType {
 
 pub fn cudaAvailable(_: Obj, _: Obj) callconv(.c) Obj {
     return py.PyBool_FromLong(@intFromBool(D.kernels.cudaAvailable()));
+}
+
+pub fn setMatmulPrecision(_: Obj, value: Obj) callconv(.c) Obj {
+    if (py.PyUnicode_Check(value) != 0) {
+        inline for (std.meta.tags(core.cuda.MatmulPrecision)) |mode| {
+            if (py.PyUnicode_CompareWithASCIIString(value, @tagName(mode)) == 0) {
+                core.cuda.precision = mode;
+                return py.Py_NewRef(&py._Py_NoneStruct);
+            }
+        }
+    }
+    return pyz.fail(py.PyExc_ValueError, "expected highest, high or medium");
+}
+pub fn getMatmulPrecision(_: Obj, _: Obj) callconv(.c) Obj {
+    return py.PyUnicode_FromString(@tagName(core.cuda.precision));
 }

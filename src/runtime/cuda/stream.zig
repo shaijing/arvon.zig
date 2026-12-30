@@ -5,6 +5,7 @@ const Handle = abi.Handle;
 const Error = abi.Error;
 
 pub const Stream = struct {
+    pub const Capture = Graph;
     context: abi.Context,
     api: *const abi.Async,
     handle: ?Handle,
@@ -168,5 +169,56 @@ pub const Event = struct {
         var ms: f32 = undefined;
         if (!try abi.ready(self.api.cudaEventElapsedTime(&ms, self.handle, end.handle))) return null;
         return ms;
+    }
+};
+
+/// Graph symbols are optional. Resolve them only for explicit capture.
+const GraphApi = struct {
+    cudaStreamBeginCapture: *const fn (Handle, c_int) callconv(.c) c_int,
+    cudaStreamEndCapture: *const fn (Handle, *?Handle) callconv(.c) c_int,
+    cudaGraphInstantiateWithFlags: *const fn (*Handle, Handle, u64) callconv(.c) c_int,
+    cudaGraphDestroy: *const fn (Handle) callconv(.c) c_int,
+    cudaGraphExecDestroy: *const fn (Handle) callconv(.c) c_int,
+    cudaGraphLaunch: *const fn (Handle, ?Handle) callconv(.c) c_int,
+};
+
+pub const Graph = struct {
+    context: abi.Context,
+    api: GraphApi,
+    stream: Handle,
+    executable: ?Handle = null,
+
+    pub fn begin(stream: Stream) Error!Graph {
+        const handle = stream.handle orelse return error.InvalidOperation;
+        try stream.context.checkCurrent();
+        const lib = @import("loader.zig").LibraryId.runtime.open() catch return error.CudaUnavailable;
+        const api = lib.table(GraphApi) catch return error.CudaUnavailable;
+        const thread_local_capture = 1;
+        try abi.check(api.cudaStreamBeginCapture(handle, thread_local_capture));
+        return .{ .context = stream.context, .api = api, .stream = handle };
+    }
+
+    pub fn end(self: *Graph, commit: bool) Error!void {
+        var raw: ?Handle = null;
+        const status = self.api.cudaStreamEndCapture(self.stream, &raw);
+        defer if (raw) |graph| {
+            _ = self.api.cudaGraphDestroy(graph);
+        };
+        if (!commit) return;
+        try abi.check(status);
+        var exe: Handle = undefined;
+        try abi.check(self.api.cudaGraphInstantiateWithFlags(&exe, raw orelse return error.CudaFailure, 0));
+        self.executable = exe;
+    }
+
+    pub fn launch(self: Graph, stream: Stream) Error!void {
+        if (!self.context.same(stream.context)) return error.DeviceMismatch;
+        try self.context.checkCurrent();
+        try abi.check(self.api.cudaGraphLaunch(self.executable orelse return error.InvalidOperation, stream.handle));
+    }
+
+    pub fn deinit(self: *Graph) void {
+        if (self.executable) |exe| self.context.destroy(exe, self.api.cudaGraphExecDestroy);
+        self.* = undefined;
     }
 };

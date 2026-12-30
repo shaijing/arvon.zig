@@ -13,7 +13,7 @@ pub const CudaStorage = struct {
         const scope = try cuda.Scope.enter(index);
         defer scope.exit();
         const block = try cuda.memory.Block.allocate(scope, size);
-        return .{ .block = block, .buffer = .{ .location = .{ .cuda = index }, .handle = block.ptr, .size = size, .cuda_context_id = block.contextId() } };
+        return .{ .block = block, .buffer = .{ .location = .{ .cuda = index }, .handle = block.ptr, .size = size, .cuda_context_id = block.contextId(), .cuda_fence = block.fence } };
     }
 
     pub fn writable(self: *const CudaStorage) bool {
@@ -22,6 +22,6 @@ pub const CudaStorage = struct {
 
     pub fn deinit(self: *CudaStorage) void {
         if (self.external) |owned| return owned.release();
-        self.block.?.release();
+        self.block.?.releaseTracked();
     }
 };

@@ -152,7 +152,7 @@ pub const Storage = union(enum) {
 
 **与 Candle 的取舍**　Candle 的 [CpuStorage](https://github.com/huggingface/candle/blob/e3e84bdddd7166561f862054a54a82fa49bde1b8/candle-core/src/cpu_backend/mod.rs#L23-L40) 按元素类型保存向量，[BackendStorage](https://github.com/huggingface/candle/blob/e3e84bdddd7166561f862054a54a82fa49bde1b8/candle-core/src/backend.rs#L6-L33) 还定义了算子接口。Arvon 将 dtype 留在 `Layout`，让同一块内存支持 `view(dtype)` 和 BF16 位重解释。Storage 只提供设备查询、受控借用和释放等资源操作。分配和传输由设备实现负责，`add`、`matmul` 等计算统一在第 6.1 节的 Kernel Registry 注册。
 
-**生命周期**　视图持有根对象，根对象负责释放底层资源。[Python 资源适配器](../src/storage.zig) 管理 Buffer 和 DLPack 生产方的释放回调。只有主机视图可以导出 Python buffer。[DLPack](../src/dlpack.zig) 支持 CPU 和 CUDA，CUDA 交接时同步设备，拒绝不合法的流标识。Metal 暂未接入 DLPack。
+**生命周期**　视图持有根对象，根对象负责释放底层资源。[Python 资源适配器](../src/storage.zig) 管理 Buffer 和 DLPack 生产方的释放回调。只有主机视图可以导出 Python buffer。[DLPack](../src/dlpack.zig) 支持 CPU 和 CUDA，CUDA 交接时传递当前流并用事件建立依赖，对无流信息的胶囊同步设备，拒绝不合法的流标识。Metal 暂未接入 DLPack。
 
 **常驻计算**　`Tensor(..., device="cuda:0")` 和 `t.to("metal:0")` 等入口按设备分配存储。同设备计算复用常驻输入，输出留在原设备。跨设备传输需要明确请求。CPU 侧可复用原有 Storage 缓存，自有 CUDA 存储和设备工作区可以进入显存缓存。
 
@@ -259,7 +259,7 @@ flowchart TD
 
 ### 5.2 混合精度
 
-`autocast` 在 Python 上下文中保存目标精度。`plan` 通过类型推导生成输入转换计划，内核选择成功后才转换 CPU 输入。转换缓冲区随调用释放。自动转换设备张量时会在分配输出前报错。显式调用 `astype` 时，`dispatch.castInto` 让 CPU 复用逐元素转换内核，CUDA 复用 cuDNN 的浮点转换和显存缓存。
+`autocast` 在 Python 上下文中保存目标精度。`plan` 通过类型推导生成输入转换计划，内核选择成功后才转换 CPU 输入。转换缓冲区随调用释放。CUDA 自动混合精度由设备端 cuDNN 转换输入，保留原始张量及布局。显式调用 `astype` 时，`dispatch.castInto` 让 CPU 复用逐元素转换内核，CUDA 复用 cuDNN 的浮点转换和显存缓存。
 
 ## 6. 后端实现与 Kernel Registry
 
@@ -309,7 +309,7 @@ fn Kernel(comptime op: Operator, comptime backend: Backend) ?type {
 
 #### CUDA 广播
 
-[CUDA 张量运算](../src/kernels/cuda/tensor.zig) 的加、减、乘利用 cuDNN 第二个输入的广播能力。相邻的同类广播轴可合并到四维描述符中，广播侧只需准备未重复的数据。必要时交换输入并调整减法符号。双方都需要广播或布局超过描述符能力时，仍可能需要展开输入。
+[CUDA 张量运算](../src/kernels/cuda/tensor.zig) 的加、减、乘利用 cuDNN 第二个输入的广播能力。相邻的同类广播轴可合并到四维描述符中，广播侧只需准备未重复的数据。必要时交换输入并调整减法符号。双边广播或高秩布局优先使用 cuTENSOR，超出库支持范围时在设备上展开。
 
 ### 6.2 Device 自动识别
 
@@ -360,11 +360,11 @@ finally:
 
 ### 6.5 异步执行、缓存与可观测性
 
-同一主上下文内，自有 CUDA 张量的逐元素运算、归约、矩阵乘法和设备内复制通常在提交后返回。默认流按序执行，cuBLAS 专用流通过事件把依赖传回默认流。主机传输、读取数值、除零检查、DLPack 交接和使用外部缓冲区时可能等待完成。异步错误可能在后续调用或显式同步时报告，计时前后应调用 `arvon.cuda_synchronize(device=0)`。详见[异步执行与显存缓存](cuda.md#异步执行与显存缓存)。
+同一主上下文内，自有 CUDA 张量的逐元素运算、归约、矩阵乘法和设备内复制通常在提交后返回。执行上下文选择设备与当前流，CUDA 计算库共享这条流，跨流访问由存储上的事件排序。主机传输、读取数值、除零检查、DLPack 交接和使用外部缓冲区时可能等待完成。异步错误可能在后续调用或显式同步时报告，计时前后应调用 `arvon.cuda_synchronize(device=0)`。详见[异步执行与显存缓存](cuda.md#异步执行与显存缓存)。
 
-- [CUDA 显存缓存](../src/runtime/cuda/memory.zig) 只复用设备、主上下文和大小一致的块。`arvon.cuda_memory_stats()` 汇总自有张量和临时工作区的已用、缓存字节及命中信息。`arvon.empty_cache()` 释放空闲块和句柄，仍被引用的存储继续有效。
+- [CUDA 显存缓存](../src/runtime/cuda/memory.zig) 只复用设备、主上下文和容量等级一致的块。`arvon.cuda_memory_stats()` 汇总自有张量和临时工作区的已用、缓存字节及命中信息。`arvon.empty_cache()` 释放空闲块和句柄，仍被引用的存储继续有效。
 
-- [CUDA 句柄池](../src/kernels/cuda/handles.zig) 按库、设备编号和主上下文标识复用 cuBLAS、cuDNN 和 cuTENSOR 句柄。每次调用独占借出的句柄，外部上下文的句柄不跨作用域保存。`arvon.empty_cache()` 会清除空闲句柄，清理前借出的句柄归还时不再入池。
+- [CUDA 句柄池](../src/kernels/cuda/handles.zig) 按库、设备编号和主上下文标识复用 cuBLAS、cuBLASLt、cuDNN 和 cuTENSOR 句柄。每次调用独占借出的句柄，外部上下文的句柄不跨作用域保存。`arvon.empty_cache()` 会清除空闲句柄，清理前借出的句柄归还时不再入池。
 - CPU GEMM 可复用临时存储容量，每次重新填充数据。可用 `ARVON_GEMM_AUTOTUNE=0` 关闭调优。跨调用缓存不应持有输入地址、借用视图或 Python 对象。
 - `arvon.explain("matmul", a, b, out=a)` 返回算子、后端、输出 `dtype`、计算精度 `compute_dtype`、累加精度 `accumulator`（非矩阵乘法和归约时为 `None`）、形状、内核名、拒绝原因列表、`staged` 和 `output_temporary_bytes`。最后一个字段只计算暂存输出所需字节，不包含厂商库内部临时空间。诊断不启动数值内核。
 

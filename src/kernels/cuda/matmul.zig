@@ -73,20 +73,20 @@ fn batchStride(layout: *const Layout, fallback: usize) ?usize {
     return @intCast(@divExact(step, width));
 }
 
-pub fn runResident(dst: CudaView, a: CudaView, b: CudaView) Error!void {
-    const scope = try cuda.Scope.enter(dst.data.location.cuda);
-    defer scope.exit();
+pub fn runResident(ctx: *const cuda.ExecutionContext, dst: CudaView, a: CudaView, b: CudaView) Error!void {
+    const scope = ctx.scope;
     const api = try blas.get(scope);
     if (dst.len() == 0) return;
     var scratch = tensor.Scratch{ .scope = scope };
     defer scratch.deinit();
-    errdefer scope.synchronizeDefault() catch {};
+    errdefer if (!cuda.isCapturing()) ctx.stream.synchronize() catch {};
     const dtype = dst.layout.dtype;
     const dc = tensor.address(dst);
     const enqueue = try scope.canEnqueue(&.{ dst.data.cuda_context_id, a.data.cuda_context_id, b.data.cuda_context_id });
+    if (!enqueue and cuda.isCapturing()) return error.InvalidOperation;
     if (a.dims()[a.dims().len - 1] == 0) {
         try scope.zero(dc, dst.nbytes());
-        if (!enqueue) try scope.synchronizeDefault();
+        if (!enqueue) try ctx.stream.synchronize();
     } else {
         var spill: matrix.Spill = undefined;
         const left = try Operand.prepare(&scratch, a, dtype, true, &spill.left);
@@ -102,19 +102,13 @@ fn launch(scope: cuda.Scope, api: *const blas.Api, plan: *const matrix.Plan, a: 
     var completed = false;
     defer lease.release(completed);
     // A later batch can fail after earlier launches have been submitted.
-    errdefer lease.synchronize(scope) catch {};
-    try submit(api, lease, plan, a, b, dc);
-    if (enqueue) {
-        // The blocking cuBLAS stream follows legacy default-stream writes.
-        // Publish a dependency back to the default stream before returning
-        // any scratch or inputs to the pool, even if the next GEMM uses a
-        // different leased stream.
-        if (lease.stream) |stream| try (try scope.defaultStream()).join(stream);
-    } else try lease.synchronize(scope);
+    errdefer if (!cuda.isCapturing()) lease.stream.synchronize() catch {};
+    try submit(scope, api, lease, plan, a, b, dc);
+    if (!enqueue) try lease.stream.synchronize();
     completed = true;
 }
 
-fn submit(api: *const blas.Api, lease: blas.Lease, plan: *const matrix.Plan, a: *const Operand, b: *const Operand, dc: [*]u8) Error!void {
+fn submit(scope: cuda.Scope, api: *const blas.Api, lease: blas.Lease, plan: *const matrix.Plan, a: *const Operand, b: *const Operand, dc: [*]u8) Error!void {
     const dtype: blas.DataType = switch (plan.dtype) {
         .float16 => .f16,
         .bfloat16 => .bf16,
@@ -149,7 +143,17 @@ fn submit(api: *const blas.Api, lease: blas.Lease, plan: *const matrix.Plan, a: 
                 const Acc = if (d == .f64) f64 else f32;
                 const alpha: Acc = 1;
                 const beta: Acc = 0;
-                if (api.cublasGemmStridedBatchedEx(lease.handle, b.transpose, a.transpose, n, m, k, &alpha, bi, d, b.ld, @intCast(stride_b), ai, d, a.ld, @intCast(stride_a), &beta, ci, d, n, @intCast(stride_c), count, if (d == .f64) .f64 else .f32, -1) != 0) return error.CudaFailure;
+                const compute: cuda.bindings.Compute = switch (d) {
+                    .f64 => .f64,
+                    .f32 => switch (cuda.precision) {
+                        .highest => .f32,
+                        .high => .fast_tf32,
+                        .medium => .fast_bf16,
+                    },
+                    else => .f32,
+                };
+                if (batches == 1 and try @import("cublaslt.zig").tryRun(scope, .{ .m = n, .n = m, .k = k, .ta = b.transpose, .tb = a.transpose, .lda = b.ld, .ldb = a.ld, .dtype = d, .compute = compute }, bi, ai, ci, &alpha, &beta)) return;
+                if (api.cublasGemmStridedBatchedEx(lease.handle, b.transpose, a.transpose, n, m, k, &alpha, bi, d, b.ld, @intCast(stride_b), ai, d, a.ld, @intCast(stride_a), &beta, ci, d, n, @intCast(stride_c), count, compute, -1) != 0) return error.CudaFailure;
             },
         }
     }
@@ -168,12 +172,15 @@ fn checkGemm(dst: View, a: View, b: View) !void {
     defer result.deinit(allocator);
     try dev.copy(lhs.buffer().?, a.layout, try device.Buffer.host(a), a.layout);
     try dev.copy(rhs.buffer().?, b.layout, try device.Buffer.host(b), b.layout);
-    try runResident(try CudaView.device(dst.layout, result.buffer().?, true), try CudaView.device(a.layout, lhs.buffer().?, false), try CudaView.device(b.layout, rhs.buffer().?, false));
+    const ctx = try cuda.ExecutionContext.enter(dev.location.cuda);
+    defer ctx.deinit();
+    try runResident(&ctx, try CudaView.device(dst.layout, result.buffer().?, true), try CudaView.device(a.layout, lhs.buffer().?, false), try CudaView.device(b.layout, rhs.buffer().?, false));
     try dev.copy(try device.Buffer.host(dst), dst.layout, result.buffer().?, dst.layout);
 }
 
 test "optional CUDA rectangular GEMM matches row-major multiplication" {
     if (!available()) return error.SkipZigTest;
+    defer cuda.memory.emptyCache();
     defer blas.clearIdleHandles();
     inline for (.{ f32, f64 }) |T| {
         const d: @import("../../dtype.zig").DType = if (T == f32) .float32 else .float64;
@@ -195,6 +202,7 @@ test "optional CUDA rectangular GEMM matches row-major multiplication" {
 
 test "concurrent CUDA submissions remain valid during idle handle cleanup" {
     if (!available()) return error.SkipZigTest;
+    defer cuda.memory.emptyCache();
     defer blas.clearIdleHandles();
     const Worker = struct {
         failure: ?anyerror = null,

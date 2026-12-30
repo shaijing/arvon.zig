@@ -98,7 +98,7 @@ pub fn Api(comptime T: type) type {
             return converted(t, core.dispatch.Operand.host(view) catch |err| return binding.failure(err), dtype);
         }
 
-        fn astype(obj: Object, arg: Object) callconv(.c) Object {
+        pub fn astype(obj: Object, arg: Object) callconv(.c) Object {
             const dtype = scalar.dtype(arg) orelse return null;
             const h = T.header(obj);
             if (T.location(obj) == .cpu) return convert(obj.*.ob_type, h.view(), dtype);

@@ -183,7 +183,7 @@ test "CUDA PTX modules expose globals, validate arguments and launch on a stream
     try testing.expectEqual(value, observed);
     for (result, 0..) |x, i| try testing.expectEqual(value + i, x);
 }
-test "CUDA cache only reuses same-context exact-size blocks after release" {
+test "CUDA cache only reuses same-context capacity classes after release" {
     const scope = try current();
     cuda.memory.emptyCache();
     defer cuda.memory.emptyCache();
@@ -196,7 +196,7 @@ test "CUDA cache only reuses same-context exact-size blocks after release" {
     const different = try cuda.memory.Block.allocate(scope, 2048);
     defer different.release();
     try std.testing.expect(different.ptr != first.ptr);
-    const same = try cuda.memory.Block.allocate(scope, 4096);
+    const same = try cuda.memory.Block.allocate(scope, 4095);
     defer same.release();
     try std.testing.expectEqual(first.ptr, same.ptr);
     cuda.memory.emptyCache();

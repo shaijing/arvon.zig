@@ -83,7 +83,7 @@ pub const Scope = struct {
     }
 
     /// Only owned buffers in this primary context participate in the
-    /// legacy-stream timeline. A null ID denotes a synchronous boundary.
+    /// current stream timeline. A null ID denotes a synchronous boundary.
     pub fn canEnqueue(self: Scope, ids: []const ?u64) Error!bool {
         var owned = self.api.streams != null;
         var context_id: ?u64 = null;
@@ -113,6 +113,16 @@ pub const Scope = struct {
     /// submitting work, and synchronize before retiring borrowed resources.
     pub fn newStream(self: Scope, options: Stream.Options) Error!Stream {
         return Stream.create(self.api, self.index, options);
+    }
+
+    pub fn currentStream(self: Scope) Error!Stream {
+        if (self.index < selected.len) {
+            if (selected[self.index]) |s| {
+                try s.context.checkCurrent();
+                return s;
+            }
+        }
+        return self.defaultStream();
     }
 
     pub fn defaultStream(self: Scope) Error!Stream {
@@ -156,10 +166,17 @@ pub const Scope = struct {
     }
 
     pub fn zero(self: Scope, handle: Handle, n: usize) Error!void {
+        if (self.api.streams != null and self.api.driver != null) return (try self.currentStream()).zeroAsync(handle, n);
         if (self.api.rt.cudaMemset(handle, 0, n) != 0) return error.CudaFailure;
     }
 
     pub fn copyBytes(self: Scope, to: Handle, from: *const anyopaque, n: usize, direction: Copy) Error!void {
+        if (self.api.streams != null and self.api.driver != null) {
+            const stream = try self.currentStream();
+            try stream.copyAsync(to, from, n, direction);
+            if (direction != .local) try stream.synchronize();
+            return;
+        }
         if (self.api.rt.cudaMemcpy(to, from, n, direction) != 0) return error.CudaFailure;
     }
 
@@ -188,14 +205,62 @@ pub const Scope = struct {
         if (self.api.rt.cudaDeviceSynchronize() != 0) return error.CudaFailure;
     }
 
-    /// Finish copies or fills submitted to the legacy default stream.
+    /// Finish copies or fills submitted to the current stream.
     /// Explicit device and DLPack synchronization still use synchronize().
     pub fn synchronizeDefault(self: Scope) Error!void {
         const api = if (self.api.streams) |*s| s else return self.synchronize();
-        try abi.check(api.cudaStreamSynchronize(null));
+        if (self.api.driver == null) return abi.check(api.cudaStreamSynchronize(null));
+        try (try self.currentStream()).synchronize();
     }
 
     pub fn copy2D(self: Scope, to: Handle, dst_pitch: usize, from: *const anyopaque, src_pitch: usize, bytes: usize, rows: usize, direction: Copy) Error!void {
+        if (self.api.streams != null and self.api.driver != null) {
+            const stream = try self.currentStream();
+            try stream.copy2DAsync(to, dst_pitch, from, src_pitch, bytes, rows, direction);
+            if (direction != .local) try stream.synchronize();
+            return;
+        }
         if (self.api.rt.cudaMemcpy2D(to, dst_pitch, from, src_pitch, bytes, rows, direction) != 0) return error.CudaFailure;
+    }
+};
+
+pub const MatmulPrecision = enum { highest, high, medium };
+pub threadlocal var precision: MatmulPrecision = .highest;
+pub threadlocal var capturing = false;
+threadlocal var device_index: u32 = 0;
+threadlocal var selected: [128]?Stream = @splat(null);
+
+pub fn currentDevice() u32 {
+    return device_index;
+}
+pub fn isCapturing() bool {
+    return capturing;
+}
+pub fn setCurrentDevice(index: u32) Error!void {
+    if (capturing or index >= selected.len) return error.InvalidOperation;
+    _ = try Scope.enter(index);
+    device_index = index;
+}
+
+pub fn setCurrentStream(index: u32, stream: ?Stream) Error!void {
+    if (capturing or index >= selected.len) return error.InvalidOperation;
+    const scope = try Scope.enter(index);
+    defer scope.exit();
+    if (stream) |s| try s.context.checkCurrent();
+    selected[index] = stream;
+}
+
+pub const ExecutionContext = struct {
+    scope: Scope,
+    stream: Stream,
+
+    pub fn enter(index: u32) Error!ExecutionContext {
+        const scope = try Scope.enter(index);
+        errdefer scope.exit();
+        return .{ .scope = scope, .stream = try scope.currentStream() };
+    }
+
+    pub fn deinit(self: ExecutionContext) void {
+        self.scope.exit();
     }
 };

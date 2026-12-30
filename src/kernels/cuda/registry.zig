@@ -30,6 +30,7 @@ fn Transfer(comptime id: api.Operator) type {
         }
     };
 }
+pub const directScalar = tensors.directScalar;
 pub const castInto = tensors.castInto;
 pub const available = matmul.available;
 pub const clearIdleHandles = @import("handles.zig").clearIdleHandles;
@@ -43,13 +44,13 @@ const Cublas = struct {
     pub fn probe(q: *const api.Query(op)) ?api.RejectReason {
         const dst = q.dst;
         const b = q.inputs[1];
-        if (!q.inputs[0].dtype.isFloat() or !b.dtype.isFloat() or dst.dtype != q.inputs[0].dtype.promote(b.dtype))
+        if (!q.inputs[0].dtype.isFloat() or !b.dtype.isFloat() or (!q.autocast and dst.dtype != q.inputs[0].dtype.promote(b.dtype)))
             return .dtype;
         if (!dst.isContiguous()) return .layout;
         return null;
     }
 
     pub fn run(args: *const api.Prepared(op, backend)) api.KernelError!void {
-        try matmul.runResident(args.output, args.inputs[0], args.inputs[1]);
+        try matmul.runResident(args.context, args.output, args.inputs[0], args.inputs[1]);
     }
 };

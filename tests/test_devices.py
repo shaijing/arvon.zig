@@ -116,9 +116,12 @@ class DeviceChecks:
     def test_device_guards(self):
         x = z.Tensor([[1, 2], [3, 4]], "float32", device=self.target)
         with z.autocast("bf16"):
-            for op in (lambda: x @ x, lambda: z.explain("matmul", x, x)):
+            if self.target.startswith("cuda"):
+                self.assertEqual((x @ x).dtype, "float32")
+                self.assertEqual(z.explain("matmul", x, x)["dtype"], "float32")
+            else:
                 with self.assertRaisesRegex(TypeError, "resident autocast"):
-                    op()
+                    x @ x
         with self.assertRaises(BufferError):
             memoryview(x)
         with self.assertRaises(BufferError):

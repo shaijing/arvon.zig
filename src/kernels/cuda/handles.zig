@@ -5,7 +5,7 @@ const cuda = @import("../../runtime/cuda.zig");
 const Error = @import("../../core/resource.zig").Error;
 const Handle = *anyopaque;
 
-const libraries = .{ cuda.LibraryId.cublas, cuda.LibraryId.cudnn, cuda.LibraryId.cutensor };
+const libraries = .{ cuda.LibraryId.cublas, cuda.LibraryId.cublaslt, cuda.LibraryId.cudnn, cuda.LibraryId.cutensor };
 
 pub fn clearIdleHandles() void {
     inline for (libraries) |lib| Lease(lib).clear();
@@ -13,13 +13,16 @@ pub fn clearIdleHandles() void {
 
 pub fn Lease(comptime lib: cuda.LibraryId) type {
     const Api = cuda.bindings.Table(lib);
+    // cuBLASLt can return the same opaque pointer for concurrent creates.
+    // Give each lease a distinct slot so its mutable plan LRU stays exclusive.
+    const Slot = if (lib == .cublaslt) *Handle else Handle;
+    const allocator = @import("../../allocator.zig").allocator;
     return struct {
         // Only idle handles are in the pool. No CUDA calls occur while holding the
         // lock. A cache clear also invalidates outstanding leases for future reuse.
         const Idle = struct {
-            handle: Handle,
+            handle: Slot,
             primary: cuda.Primary,
-            stream: ?cuda.Stream,
         };
         var idle: [8]?Idle = @splat(null);
         var lock: std.atomic.Mutex = .unlocked;
@@ -51,79 +54,87 @@ pub fn Lease(comptime lib: cuda.LibraryId) type {
         }
 
         const Self = @This();
-        handle: Handle,
+        handle: Slot,
         primary: ?cuda.Primary = null,
-        stream: ?cuda.Stream = null,
+        stream: cuda.Stream,
         epoch: usize = 0,
 
         pub fn acquire(scope: cuda.Scope, api: *const Api) Error!Self {
-            var lease = Self{ .handle = undefined };
+            var lease = Self{ .handle = undefined, .stream = try scope.currentStream() };
             if (scope.contextId()) |id| {
                 if (take(scope.index, id, &lease.epoch)) |entry| {
                     lease.handle = entry.handle;
                     lease.primary = entry.primary;
-                    lease.stream = entry.stream;
+                    errdefer lease.release(false);
+                    try lease.bind(api);
                     return lease;
                 }
                 lease.primary = scope.retainPrimary(id);
             }
             errdefer if (lease.primary) |p| p.release();
+            if (cuda.isCapturing()) return error.InvalidOperation;
             const create = switch (lib) {
+                .cublaslt => api.cublasLtCreate,
                 .cublas => api.cublasCreate_v2,
                 .cudnn => api.cudnnCreate,
                 .cutensor => api.cutensorCreate,
                 else => unreachable,
             };
-            if (create(&lease.handle) != 0) return error.CudaFailure;
-            errdefer destroy(lease.handle, null);
-            if (lib != .cublas) return lease;
-            // Keep the handle and its stream together for their entire lifetime.
-            // A blocking stream observes legacy-stream uploads, including pageable
-            // copies that may return after staging but before the DMA finishes.
-            if (api.cublasSetStream_v2) |set_stream| {
-                var stream = scope.newStream(.{ .non_blocking = false }) catch |err| switch (err) {
-                    error.CudaUnavailable => return lease,
-                    else => return err,
-                };
-                errdefer stream.deinit();
-                if (set_stream(lease.handle, stream.handle) != 0) return error.CudaFailure;
-                lease.stream = stream;
-            }
+            if (lib == .cublaslt) {
+                lease.handle = try allocator.create(Handle);
+                errdefer allocator.destroy(lease.handle);
+                if (create(lease.handle) != 0) return error.CudaFailure;
+            } else if (create(&lease.handle) != 0) return error.CudaFailure;
+            errdefer destroy(lease.handle);
+            try lease.bind(api);
             return lease;
         }
 
-        pub fn synchronize(self: Self, scope: cuda.Scope) Error!void {
-            if (self.stream) |stream| return stream.synchronize();
-            return scope.synchronizeDefault();
+        fn bind(self: Self, api: *const Api) Error!void {
+            const stream = self.stream.handle;
+            switch (lib) {
+                .cublas => {
+                    const set = api.cublasSetStream_v2 orelse {
+                        if (stream != null) return error.CudaUnavailable;
+                        return;
+                    };
+                    if (set(self.handle, stream) != 0) return error.CudaFailure;
+                },
+                .cudnn => if (api.cudnnSetStream(self.handle, stream) != 0) return error.CudaFailure,
+                else => {},
+            }
         }
 
-        /// Successful submissions keep using the same stream on each lease.
+        /// Streams are borrowed only during submission. Idle handles retain no stream owner.
         /// Synchronize on destruction, outside the pool lock.
         /// Failed launches are discarded even if another thread could reuse them.
         pub fn release(self: Self, completed: bool) void {
             if (self.primary) |p| {
-                if (completed and put(.{ .handle = self.handle, .primary = p, .stream = self.stream }, self.epoch)) return;
+                if (completed and put(.{ .handle = self.handle, .primary = p }, self.epoch)) return;
             }
-            destroy(self.handle, self.stream);
+            destroy(self.handle);
             if (self.primary) |p| p.release();
         }
 
-        fn destroy(handle: Handle, stream: ?cuda.Stream) void {
+        fn destroy(handle: Slot) void {
+            defer if (lib == .cublaslt) allocator.destroy(handle);
             const api = cuda.bindings.get(lib) catch unreachable;
-            if (stream) |s| {
-                s.synchronize() catch {};
-            } else {
-                const scope = cuda.Scope.current() catch null;
-                if (scope) |active| active.synchronizeDefault() catch {};
+            if (!cuda.isCapturing()) {
+                if (cuda.Scope.current()) |scope| scope.synchronize() catch {} else |_| {}
+            }
+            switch (lib) {
+                .cutensor => @import("pointwise.zig").clearHandle(handle),
+                .cublaslt => @import("cublaslt.zig").clearHandle(@ptrCast(handle)),
+                .cudnn => @import("cudnn.zig").clearHandle(handle),
+                else => {},
             }
             _ = switch (lib) {
+                .cublaslt => api.cublasLtDestroy(handle.*),
                 .cublas => api.cublasDestroy_v2(handle),
                 .cudnn => api.cudnnDestroy(handle),
                 .cutensor => api.cutensorDestroy(handle),
                 else => unreachable,
             };
-            var owned = stream orelse return;
-            owned.deinit();
         }
 
         pub fn clear() void {
@@ -137,7 +148,7 @@ pub fn Lease(comptime lib: cuda.LibraryId) type {
                 defer entry.primary.release();
                 if (!entry.primary.push()) continue;
                 defer entry.primary.pop();
-                destroy(entry.handle, entry.stream);
+                destroy(entry.handle);
             }
         }
     };
@@ -161,11 +172,11 @@ test "CUDA library handles are exclusive and clearing retires outstanding leases
             defer second.release(true);
             if (first.primary != null) {
                 try std.testing.expect(first.handle == second.handle);
-                if (first.stream) |s| try std.testing.expectEqual(s.handle, second.stream.?.handle);
+                try std.testing.expectEqual(first.stream.handle, second.stream.handle);
             }
             const other = try Pool.acquire(scope, api);
             try std.testing.expect(other.handle != second.handle);
-            if (second.stream) |s| try std.testing.expect(other.stream.?.handle != s.handle);
+            try std.testing.expectEqual(second.stream.handle, other.stream.handle);
             Pool.clear();
             other.release(true);
             for (Pool.idle) |entry| try std.testing.expect(entry == null);

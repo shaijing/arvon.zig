@@ -244,6 +244,10 @@ assert op.coverage["cpu"] == "full"
 bfloat16，也可以指定 `"float16"`。两者都用 float32 累加。上下文可嵌套，
 `arvon.autocast(None)` 临时关闭转换，退出时恢复之前的设置。
 
+默认作用于 CPU。用 `arvon.autocast("float16", device="cuda")` 在 GPU 上转换输入。
+`arvon.set_float32_matmul_precision("high")` 允许 CUDA 的 float32 矩阵乘法使用 TF32。
+默认值为 `"highest"`。详见 [CUDA 计算精度](docs/cuda.md#计算精度)。
+
 ## Primitive 与函数变换
 
 `arvon.primitives` 是从 Zig 静态注册表生成的只读映射。每条记录包含公开名称、
@@ -480,7 +484,7 @@ assert a[0] == 3.0
 
 `Tensor.from_dlpack(source)` 接受多维 CPU、CUDA 张量或只能消费一次的 DLPack
 胶囊。Arvon 直接借用张量的内存，保留步长，最后一个视图销毁时释放借用。
-CUDA 导入和导出采用同步交接，Metal 暂未接入 DLPack。
+CUDA 导入和导出支持 DLPack 流交接，直接导入旧胶囊时同步设备，Metal 暂未接入 DLPack。
 支持 BF16，无需经过 NumPy 或转换为 float32。PyTorch 和 NumPy 都是可选的。
 
 ```python
@@ -588,7 +592,8 @@ Arvon 自有 CUDA 张量支持异步提交。矩阵乘法可直接读取兼容�
 读取数值、主机传输、外部缓冲区交接和除零检查仍可能等待 GPU。计时前后调用
 `arvon.cuda_synchronize(device=0)`，确保计入实际执行时间。异步错误可能在后续同步时报告。
 `arvon.cuda_memory_stats()` 返回各设备合计的显存占用、缓存容量和复用计数。
-显存缓存最多保留 128 个块，合计上限 128 MiB，按大小、设备和主上下文匹配。
+原生显存缓存最多保留 128 个块，合计上限 128 MiB，按容量等级、设备和主上下文匹配。
+参见[显存分配与异步传输](docs/cuda-memory.md)和[流、事件、图回放与性能分析](docs/cuda-control.md)。
 
 ## CPU 内存管理
 
@@ -857,7 +862,7 @@ uv run --isolated --no-project --python 3.14 --with "$wheel" \
 - `src/core/resource.zig` 定义设备位置和外部资源接口，`src/core/device.zig` 管理分配与传输。
 - `src/core/storage/` 管理各设备的存储，`src/storage.zig` 适配 Python 资源。
 - `src/runtime/cuda.zig` 和 `src/runtime/cuda/` 提供 CUDA 运行时及驱动接口，`src/runtime/metal.zig` 封装 Metal 运行时。
-- `src/kernels/cuda/handles.zig` 管理 cuBLAS、cuDNN 和 cuTENSOR 句柄及 cuBLAS 专用流。
+- `src/kernels/cuda/handles.zig` 管理 cuBLAS、cuBLASLt、cuDNN 和 cuTENSOR 句柄，提交使用当前流。
 - `src/dlpack.zig` 处理 CPU、CUDA 张量与 DLPack 胶囊之间的导入和导出。
 - `src/core/shape.zig` 和 `src/core/layout.zig` 负责维度校验、广播、切片组合和字节偏移计算。
 - `src/core/view.zig` 定义各后端借用的视图和 CPU 元素访问接口。

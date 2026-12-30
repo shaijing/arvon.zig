@@ -106,6 +106,11 @@ pub fn plan(comptime op: Operator, inputs: api.Inputs(op, Operand), out: ?Operan
     var call = try ExecutionPlan(op).prepare(inputs, out, options);
     errdefer call.deinit();
     try kernels.select(op, call.target.backend(), &call.query(), null);
+    // Validate the already-promoted Python divisor before allocating any CUDA
+    // output or temporary. A zero-dimensional device tensor stays on device.
+    if ((op == .div or op == .floor_div) and call.target == .cuda and call.types.weak == 1 and call.destination.layout().len() != 0) {
+        if (try inputs[1].view().readAs(f64, 0) == 0) return error.DivisionByZero;
+    }
     return call;
 }
 
@@ -204,7 +209,7 @@ pub fn ExecutionPlan(comptime op: Operator) type {
             errdefer if (spill) |s| allocator.destroy(s);
             const result = try infer(op, values, options, if (spill) |s| &s.output else null);
             if (!kernels.supports(op, target.backend())) return error.UnsupportedBackend;
-            if (target.resident() and casts_inputs and result.types.inputs[0] != values[0].dtype) return error.UnsupportedDeviceCast;
+            if (target == .metal and casts_inputs and result.types.inputs[0] != values[0].dtype) return error.UnsupportedDeviceCast;
             if (result.types.weak) |i| if (inputs[i].layout.dtype != result.types.inputs[i]) return error.InvalidCast;
 
             var derived: if (derives) [n]?Layout else void = if (derives) @splat(null) else {};
@@ -214,7 +219,7 @@ pub fn ExecutionPlan(comptime op: Operator) type {
                 if (derives) {
                     const axes = if (spill) |s| &s.derived[i] else null;
                     if (casts_inputs) {
-                        derived[i] = autocast.plan(v.layout, result.types.inputs[i], axes);
+                        if (!target.resident()) derived[i] = autocast.plan(v.layout, result.types.inputs[i], axes);
                     } else if (!std.mem.eql(isize, v.layout.dims(), result.result.dims())) {
                         derived[i] = v.layout.broadcastTo(result.result.dims(), axes) orelse return error.Overflow;
                     }
@@ -273,7 +278,11 @@ pub fn ExecutionPlan(comptime op: Operator) type {
         fn query(self: *const Self) api.Query(op) {
             var layouts: [n]*const Layout = undefined;
             inline for (0..n) |i| layouts[i] = self.layout(i);
-            return api.Query(op).init(layouts, self.destination.layout(), &self.detail, self.types.compute);
+            var q = api.Query(op).init(layouts, self.destination.layout(), &self.detail, self.types.compute);
+            if (self.target == .cuda) {
+                q.autocast = casts_inputs and self.types.inputs[0] != layouts[0].dtype;
+            }
+            return q;
         }
 
         pub fn run(self: *const Self, fresh: ?Buffer) !void {
@@ -296,8 +305,12 @@ pub fn ExecutionPlan(comptime op: Operator) type {
                 var uploaded: ?Storage = null;
                 defer if (uploaded) |*storage| storage.deinit(allocator);
                 var buffers: [n]Buffer = undefined;
-                inline for (self.inputs, 0..) |v, i| buffers[i] = try v.upload(dev, &uploaded);
-                try kernels.executeResident(op, &self.query(), buffers, output);
+                var q = self.query();
+                if (self.types.weak) |i| {
+                    if (self.target == .cuda and kernels.directScalar(op, q.dst.dtype, i)) q.weak = i;
+                }
+                inline for (self.inputs, 0..) |v, i| buffers[i] = if (q.weak == i) v.buffer else try v.upload(dev, &uploaded);
+                try kernels.executeResident(op, &q, buffers, output);
                 if (self.destination == .temporary) {
                     const target = self.destination.temporary.target;
                     try dev.copy(target.buffer, target.layout, output, dst);

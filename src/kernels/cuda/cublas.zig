@@ -14,4 +14,4 @@ pub fn get(scope: cuda.Scope) Error!*const Api {
 }
 
 pub const Lease = @import("handles.zig").Lease(.cublas);
-pub const clearIdleHandles = Lease.clear;
+pub const clearIdleHandles = @import("handles.zig").clearIdleHandles;

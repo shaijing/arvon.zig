@@ -13,6 +13,8 @@ const Backend = api.Backend;
 const View = @import("../core/view.zig").View(.cpu);
 const Layout = @import("../core/layout.zig").Layout;
 
+pub const directScalar = cuda.directScalar;
+const runtime = @import("../runtime/cuda.zig");
 pub const cudaCastInto = cuda.castInto;
 pub const cudaAvailable = cuda.available;
 pub const clearIdleHandles = cuda.clearIdleHandles;
@@ -100,27 +102,44 @@ pub inline fn execute(comptime op: Operator, inputs: api.Inputs(op, View), dst: 
     if (!dst.writable) return error.InvalidOperation;
     try checkOutput(op, dst.layout, detail);
     const K = comptime Kernel(op, .cpu).?;
-    return K.run(&.{ .inputs = inputs, .detail = detail, .output = dst, .compute = {} });
+    return K.run(&.{ .context = {}, .inputs = inputs, .detail = detail, .output = dst, .compute = {} });
 }
 
 /// Narrow opaque buffers to the output device only after a successful probe.
 pub fn executeResident(comptime op: Operator, q: *const api.Query(op), inputs: api.Inputs(op, Buffer), dst: Buffer) api.KernelError!void {
     if (!dst.writable) return error.InvalidOperation;
     try checkOutput(op, q.dst, q.detail);
-    for (inputs) |input| if (!input.location.eql(dst.location)) return error.DeviceMismatch;
+    for (inputs, 0..) |input, i| {
+        if (q.weak == i) {
+            if (dst.location != .cuda or input.location != .cpu or !directScalar(op, q.dst.dtype, i)) return error.DeviceMismatch;
+            try input.validate(q.inputs[i]);
+        } else if (!input.location.eql(dst.location)) return error.DeviceMismatch;
+    }
     switch (dst.location.backend()) {
         .cpu => return error.DeviceMismatch,
         inline else => |target| {
             const K = (comptime Kernel(op, target)) orelse return error.UnsupportedBackend;
             const V = DeviceView(target);
             var views: api.Inputs(op, V) = undefined;
-            inline for (&views, q.inputs, inputs) |*v, layout, buffer| v.* = try V.device(layout, buffer, false);
-            return K.run(&.{
+            inline for (&views, q.inputs, inputs, 0..) |*v, layout, buffer, i| v.* = if (q.weak == i) .{ .layout = layout, .data = buffer } else try V.device(layout, buffer, false);
+            const ctx = if (target == .cuda) try runtime.ExecutionContext.enter(dst.location.cuda) else {};
+            defer if (target == .cuda) ctx.deinit();
+            if (target == .cuda and !runtime.isCapturing()) {
+                for (inputs) |input| try input.waitStream(ctx.stream);
+                try dst.waitStream(ctx.stream);
+            }
+            try K.run(&.{
+                .context = if (target == .cuda) &ctx else {},
+                .weak = q.weak,
                 .inputs = views,
                 .detail = q.detail,
                 .compute = q.compute,
                 .output = try V.device(q.dst, dst, true),
             });
+            if (target == .cuda and !runtime.isCapturing()) {
+                for (inputs) |input| try input.recordStream(ctx.stream);
+                try dst.recordStream(ctx.stream);
+            }
         },
     }
 }
@@ -156,6 +175,8 @@ test "resident accelerator matmul covers strided input and empty contraction" {
     const backend: Backend = if (is_macos) .metal else .cuda;
     const scope = dev.enter() catch return error.SkipZigTest;
     defer scope.exit();
+    defer runtime.memory.emptyCache();
+    defer clearIdleHandles();
 
     const input = [_]f32{ 1, 2, 3, 4, 5, 6 };
     const vector = [_]f32{ 0, 7, 8, 9 };

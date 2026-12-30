@@ -108,7 +108,7 @@ pub const Cufft = struct {
 };
 
 pub const DataType = enum(c_int) { f32 = 0, f64 = 1, f16 = 2, bf16 = 14 };
-pub const Compute = enum(c_int) { f32 = 68, f64 = 70 };
+pub const Compute = enum(c_int) { f32 = 68, f64 = 70, fast_bf16 = 75, fast_tf32 = 77 };
 const Gemm = *const fn (
     Handle,
     c_int,
@@ -152,6 +152,10 @@ pub const CublasLt = struct {
     cublasLtMatrixLayoutDestroy: Destroy,
     cublasLtMatmulDescCreate: *const fn (*Handle, c_int, c_int) callconv(.c) Status,
     cublasLtMatmulDescDestroy: Destroy,
+    cublasLtMatmulDescSetAttribute: *const fn (Handle, c_int, Const, usize) callconv(.c) Status,
+    cublasLtMatmulPreferenceCreate: Create,
+    cublasLtMatmulPreferenceDestroy: Destroy,
+    cublasLtMatmulAlgoGetHeuristic: *const fn (Handle, Handle, Handle, Handle, Handle, Handle, Handle, c_int, Handle, *c_int) callconv(.c) Status,
     cublasLtMatmul: *const fn (Handle, Handle, Const, Const, Handle, Const, Handle, Const, Const, Handle, Handle, Handle, ?Const, ?Handle, usize, Stream) callconv(.c) Status,
 };
 
@@ -236,6 +240,8 @@ pub const Cutensor = struct {
     CUTENSOR_COMPUTE_DESC_32F: *const ?Handle,
     CUTENSOR_COMPUTE_DESC_64F: *const ?Handle,
     cutensorCreatePermutation: *const fn (Handle, *Handle, Handle, [*]const i32, c_int, Handle, [*]const i32, Handle) callconv(.c) Status,
+    cutensorCreateElementwiseTrinary: ?*const fn (Handle, *Handle, Handle, [*]const i32, c_int, Handle, [*]const i32, c_int, Handle, [*]const i32, c_int, Handle, [*]const i32, c_int, c_int, Handle) callconv(.c) Status,
+    cutensorElementwiseTrinaryExecute: ?*const fn (Handle, Handle, Const, Const, Const, Const, Const, Const, Handle, Stream) callconv(.c) Status,
     cutensorDestroyOperationDescriptor: Destroy,
     cutensorCreatePlanPreference: *const fn (Handle, *Handle, c_int, c_int) callconv(.c) Status,
     cutensorDestroyPlanPreference: Destroy,
@@ -258,6 +264,31 @@ pub const NppContext = extern struct {
     reserved: c_uint,
 };
 pub const Npps = struct {
+    nppsAddC_32f_Ctx: ?*const fn (Const, f32, Handle, usize, NppContext) callconv(.c) Status,
+    nppsSubC_32f_Ctx: ?*const fn (Const, f32, Handle, usize, NppContext) callconv(.c) Status,
+    nppsSubCRev_32f_Ctx: ?*const fn (Const, f32, Handle, usize, NppContext) callconv(.c) Status,
+    nppsMulC_32f_Ctx: ?*const fn (Const, f32, Handle, usize, NppContext) callconv(.c) Status,
+    nppsDivC_32f_Ctx: ?*const fn (Const, f32, Handle, usize, NppContext) callconv(.c) Status,
+    nppsAdd_32fc_Ctx: ?*const fn (Const, Const, Handle, usize, NppContext) callconv(.c) Status,
+    nppsSub_32fc_Ctx: ?*const fn (Const, Const, Handle, usize, NppContext) callconv(.c) Status,
+    nppsMul_32fc_Ctx: ?*const fn (Const, Const, Handle, usize, NppContext) callconv(.c) Status,
+    nppsAddC_64f_Ctx: ?*const fn (Const, f64, Handle, usize, NppContext) callconv(.c) Status,
+    nppsSubC_64f_Ctx: ?*const fn (Const, f64, Handle, usize, NppContext) callconv(.c) Status,
+    nppsSubCRev_64f_Ctx: ?*const fn (Const, f64, Handle, usize, NppContext) callconv(.c) Status,
+    nppsMulC_64f_Ctx: ?*const fn (Const, f64, Handle, usize, NppContext) callconv(.c) Status,
+    nppsDivC_64f_Ctx: ?*const fn (Const, f64, Handle, usize, NppContext) callconv(.c) Status,
+    nppsAdd_64fc_Ctx: ?*const fn (Const, Const, Handle, usize, NppContext) callconv(.c) Status,
+    nppsSub_64fc_Ctx: ?*const fn (Const, Const, Handle, usize, NppContext) callconv(.c) Status,
+    nppsMul_64fc_Ctx: ?*const fn (Const, Const, Handle, usize, NppContext) callconv(.c) Status,
+    nppsConvert_8s32f_Ctx: ?*const fn (Const, Handle, usize, NppContext) callconv(.c) Status,
+    nppsConvert_8u32f_Ctx: ?*const fn (Const, Handle, usize, NppContext) callconv(.c) Status,
+    nppsConvert_16s32f_Ctx: ?*const fn (Const, Handle, usize, NppContext) callconv(.c) Status,
+    nppsConvert_32s64f_Ctx: ?*const fn (Const, Handle, usize, NppContext) callconv(.c) Status,
+    nppsConvert_32f8s_Sfs_Ctx: ?*const fn (Const, Handle, usize, c_int, c_int, NppContext) callconv(.c) Status,
+    nppsConvert_32f8u_Sfs_Ctx: ?*const fn (Const, Handle, usize, c_int, c_int, NppContext) callconv(.c) Status,
+    nppsConvert_32f16s_Sfs_Ctx: ?*const fn (Const, Handle, usize, c_int, c_int, NppContext) callconv(.c) Status,
+    nppsConvert_64f32s_Sfs_Ctx: ?*const fn (Const, Handle, usize, c_int, c_int, NppContext) callconv(.c) Status,
+    nppsConvert_64f64s_Sfs_Ctx: ?*const fn (Const, Handle, usize, c_int, c_int, NppContext) callconv(.c) Status,
     nppGetStreamContext: *const fn (*NppContext) callconv(.c) Status,
     nppsAddC_32f_I_Ctx: *const fn (f32, Handle, usize, NppContext) callconv(.c) Status,
     nppsAddC_64f_I_Ctx: *const fn (f64, Handle, usize, NppContext) callconv(.c) Status,

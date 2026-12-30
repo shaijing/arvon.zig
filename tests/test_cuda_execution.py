@@ -1,0 +1,90 @@
+"""Precision, vendor dispatch and stream-aware DLPack interchange."""
+
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+
+import arvon as z
+
+
+class Precision(unittest.TestCase):
+    def test_thread_local_policy(self):
+        original = z.get_float32_matmul_precision()
+        self.addCleanup(z.set_float32_matmul_precision, original)
+        z.set_float32_matmul_precision("high")
+        with ThreadPoolExecutor(1) as pool:
+            self.assertEqual(pool.submit(z.get_float32_matmul_precision).result(), "highest")
+        with self.assertRaises(ValueError):
+            z.set_float32_matmul_precision("fast")
+        self.assertEqual(z.get_float32_matmul_precision(), "high")
+
+
+@unittest.skipUnless(z.cuda_available(), "requires CUDA and cuBLAS")
+class Execution(unittest.TestCase):
+    def test_cuda_autocast(self):
+        if not z.cuda_libraries("cudnn")["cudnn"]["bindings"]:
+            self.skipTest("requires cuDNN")
+        a = z.Tensor([[1, 2], [3, 4]], "float32")
+        x = a.cuda()
+        for dtype in ("bfloat16", "float16"):
+            with z.cuda.stream(z.cuda.Stream()), z.autocast(dtype, device="cuda"):
+                self.assertEqual((a @ a).dtype, "float32")
+                self.assertEqual(z.explain("matmul", x, x)["compute_dtype"], "float32")
+                result = x @ x
+                self.assertEqual(result.dtype, dtype)
+                with z.autocast(None):
+                    self.assertEqual((x @ x).dtype, "float32")
+                self.assertEqual((x @ x).dtype, dtype)
+            self.assertEqual(result.tolist(), [[7, 10], [15, 22]])
+            self.assertEqual(x.dtype, "float32")
+
+    def test_precision_and_layout(self):
+        self.addCleanup(z.set_float32_matmul_precision, z.get_float32_matmul_precision())
+        x = z.Tensor(range(12), "float32").view(3, 4).cuda()
+        y = z.Tensor(range(8), "float32").view(2, 4).cuda().transpose(0, 1)
+        for mode in ("highest", "high", "medium"):
+            z.set_float32_matmul_precision(mode)
+            for _ in range(2):
+                result = x @ y
+                self.assertEqual(result.dtype, "float32")
+                self.assertEqual(result.tolist(), [[14, 38], [38, 126], [62, 214]])
+        z.empty_cache()
+        self.assertEqual((x @ y).tolist(), result.tolist())
+
+    def test_dlpack_streams(self):
+        x = z.Tensor([[1, 2], [3, 4]], "float32").cuda()
+        producer = z.cuda.Stream()
+        consumer = z.cuda.Stream()
+        streams = []
+
+        class Legacy:
+            def __dlpack_device__(self):
+                return x.__dlpack_device__()
+
+            def __dlpack__(self, *, stream):
+                streams.append(stream)
+                with z.cuda.stream(producer):
+                    return (x @ x).__dlpack__(stream=stream)
+
+        with z.cuda.stream(consumer):
+            value = z.Tensor.from_dlpack(Legacy())
+        self.assertEqual(streams, [consumer.cuda_stream])
+        self.assertEqual(value.tolist(), [[7, 10], [15, 22]])
+        for stream in (1, 2, -1):
+            capsule = x.__dlpack__(stream=stream)
+            self.assertEqual(z.Tensor.from_dlpack(capsule).tolist(), x.tolist())
+
+    def test_capture_by_value(self):
+        if not z.cuda_libraries("npps")["npps"]["bindings"]:
+            self.skipTest("requires NPP")
+        stream = z.cuda.Stream()
+        x = z.Tensor([2, 4, 6], "float32").cuda()
+        out = x.copy()
+        with z.cuda.stream(stream):
+            z.div(x, 2, out=out)
+        graph = z.cuda.CUDAGraph()
+        with z.cuda.graph(graph, stream=stream):
+            z.div(x, 2, out=out)
+        x.fill_(8)
+        with z.cuda.stream(z.cuda.Stream()):
+            graph.replay()
+        self.assertEqual(out.tolist(), [4, 4, 4])

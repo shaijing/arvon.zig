@@ -12,23 +12,31 @@ const buffers = core.storage_cache.allocator;
 const Source = union(enum) {
     owned,
     borrowed: Buffer,
-    dlpack: Managed,
+    dlpack: struct { managed: Managed, fence: ?*core.cuda.memory.Fence },
 
     fn release(raw: *anyopaque) void {
         const source: *Source = @ptrCast(@alignCast(raw));
         switch (source.*) {
             .owned => unreachable,
             .borrowed => |*buffer| buffer.release(),
-            .dlpack => |managed| managed.release(),
+            .dlpack => |import| {
+                if (import.fence) |f| f.destroy();
+                import.managed.release();
+            },
         }
     }
 };
 
 pub const Storage = struct {
     backing: core.Storage,
+    // The last Python reference can disappear inside graph capture even
+    // for unrelated tensors. Their CUDA frees must wait until capture ends.
+    deferred_next: ?*Storage,
+
     // Always acquire Py_buffer in its final location. Its shape/strides
     // pointers can point to fields in the descriptor itself.
     source: Source,
+    threadlocal var deferred: ?*Storage = null;
 
     pub fn allocate(n: usize) ?*Storage {
         const self = allocator.create(Storage) catch return null;
@@ -38,6 +46,19 @@ pub const Storage = struct {
         };
         self.source = .owned;
         return self;
+    }
+
+    pub fn allocatePinned(n: usize) !*Storage {
+        const self = try allocator.create(Storage);
+        errdefer allocator.destroy(self);
+        self.backing = .{ .cpu = .{ .pinned = try core.device.transfer.Pinned.allocate(n) } };
+        self.source = .owned;
+        return self;
+    }
+
+    pub fn pinned(self: *Storage) ?*core.device.transfer.Pinned {
+        if (self.backing == .cpu and self.backing.cpu == .pinned) return &self.backing.cpu.pinned;
+        return null;
     }
 
     pub fn allocateDevice(location: core.DeviceLocation, n: usize) !*Storage {
@@ -74,10 +95,11 @@ pub const Storage = struct {
 
     pub fn adopt(imported: dlpack.Import) ?*Storage {
         const self = allocator.create(Storage) catch {
+            if (imported.buffer.cuda_fence) |f| f.destroy();
             imported.managed.release();
             return null;
         };
-        self.source = .{ .dlpack = imported.managed };
+        self.source = .{ .dlpack = .{ .managed = imported.managed, .fence = imported.buffer.cuda_fence } };
         const resource: core.Storage.Resource = .{ .context = &self.source, .writable = imported.managed.writable(), .deleter = Source.release };
         self.backing = if (imported.buffer.location == .cpu) core.Storage.borrow(@ptrCast(imported.buffer.handle), resource) else core.Storage.borrowDevice(imported.buffer, resource);
         return self;
@@ -94,7 +116,19 @@ pub const Storage = struct {
         };
     }
 
+    pub fn flushDeferred() void {
+        while (deferred) |item| {
+            deferred = item.deferred_next;
+            item.destroy();
+        }
+    }
+
     pub fn destroy(self: *Storage) void {
+        if (core.cuda.isCapturing() and (self.backing == .cuda or self.pinned() != null)) {
+            self.deferred_next = deferred;
+            deferred = self;
+            return;
+        }
         self.backing.deinit(buffers);
         allocator.destroy(self);
     }

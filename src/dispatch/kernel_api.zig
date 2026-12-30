@@ -44,6 +44,8 @@ pub fn Inputs(comptime op: Operator, comptime T: type) type {
 pub fn Query(comptime op: Operator) type {
     return struct {
         pub const operator = op;
+        weak: ?usize = null,
+        autocast: bool = false,
         inputs: Inputs(op, *const Layout),
         dst: *const Layout,
         compute: Precision,
@@ -60,6 +62,8 @@ pub fn Prepared(comptime op: Operator, comptime memory: Backend) type {
     return struct {
         pub const operator = op;
         pub const target = memory;
+        weak: ?usize = null,
+        context: if (memory == .cuda) *const @import("../runtime/cuda.zig").ExecutionContext else void,
         inputs: Inputs(op, V),
         detail: *const Detail(op),
         output: V,

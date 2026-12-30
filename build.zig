@@ -48,6 +48,7 @@ pub fn build(b: *std.Build) void {
     const root = lib.root_module;
     root.addImport("arvon", mod);
     root.addImport("py", py.createModule());
+    root.addCSourceFile(.{ .file = b.path("src/bindings/cuda_nvtx.c") });
     if (mimalloc) addMimalloc(b, root);
 
     const bench = b.addExecutable(.{

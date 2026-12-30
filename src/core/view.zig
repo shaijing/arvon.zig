@@ -6,6 +6,7 @@ const Layout = @import("layout.zig").Layout;
 const Backend = resource.Backend;
 const resource = @import("resource.zig");
 const Error = resource.Error;
+const cuda = @import("../runtime/cuda.zig");
 
 /// Span is relative to the allocation origin. An imported strided layout
 /// only guarantees access to the specified elements. Gaps may be inaccessible.
@@ -15,6 +16,15 @@ pub const Buffer = struct {
     size: usize,
     writable: bool = true,
     cuda_context_id: ?u64 = null,
+    cuda_fence: ?*cuda.memory.Fence = null,
+
+    pub fn waitStream(self: Buffer, stream: cuda.Stream) Error!void {
+        if (self.cuda_fence) |fence| try fence.wait(stream);
+    }
+
+    pub fn recordStream(self: Buffer, stream: cuda.Stream) Error!void {
+        if (self.cuda_fence) |fence| try fence.record(stream);
+    }
 
     pub fn host(view: View(.cpu)) Error!Buffer {
         return .{ .location = .cpu, .handle = @ptrCast(@constCast(view.data)), .size = try span(view.layout), .writable = view.writable };

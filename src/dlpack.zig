@@ -101,7 +101,7 @@ fn Export(comptime T: type) type {
             if (py.Py_IsInitialized() == 0 or py.Py_IsFinalizing() != 0) return;
             // An external consumer can use non-blocking streams outside
             // Arvon's ordering. Drain those uses before the last owner can
-            // return this buffer to the legacy-stream cache.
+            // return this buffer to the allocation cache.
             if (location.kind == 2 and location.id >= 0) {
                 const dev = core.Device{ .location = .{ .cuda = @intCast(location.id) } };
                 dev.synchronize() catch {};
@@ -167,6 +167,7 @@ fn pair(obj: Object) ?[2]c_int {
 
 pub const Request = struct {
     versioned: bool,
+    stream_id: i64 = 1,
     copy: bool,
 
     pub fn parse(args: Object, kwargs: Object, view: *const core.Layout, writable: bool, loc: core.DeviceLocation) ?Request {
@@ -179,9 +180,10 @@ pub const Request = struct {
         if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "|O$OOO:__dlpack__", &names, &stream, &version, &target, &copy) == 0) return null;
         if (loc == .metal) return failure(Request, "Metal DLPack is unavailable");
         if (target != none and !std.meta.eql(pair(target) orelse return null, code(loc))) return failure(Request, "DLPack transfer requires an explicit to(device) first");
+        var stream_id: i64 = 1;
         if (stream != none) {
             if (loc == .cpu) return failure(Request, "CPU DLPack requires stream=None");
-            const stream_id = py.PyLong_AsLongLong(stream);
+            stream_id = py.PyLong_AsLongLong(stream);
             if (py.PyErr_Occurred() != null) return null;
             if (stream_id == 0 or stream_id < -1) return failure(Request, "invalid CUDA stream");
         }
@@ -199,16 +201,14 @@ pub const Request = struct {
         const want_copy = if (copy == none) !writable or view.hasNegativeStride() or !aligned else py.PyObject_IsTrue(copy) != 0;
         if (!want_copy and !aligned) return failure(Request, "DLPack requires whole-element strides");
         if (!versioned and !want_copy and !writable) return failure(Request, "read-only sharing requires DLPack 1.0");
-        return .{ .versioned = versioned, .copy = want_copy };
+        return .{ .versioned = versioned, .copy = want_copy, .stream_id = stream_id };
     }
 
     pub fn pack(self: Request, obj: Object, view: *const core.Layout, buf: core.device.Buffer) Object {
         if (buf.location == .cuda) {
             buf.validate(view) catch return pyz.fail(py.PyExc_BufferError, "invalid CUDA DLPack view");
-            // This synchronous producer finishes all pending work before the
-            // consumer accesses its storage on any requested stream.
-            const dev = core.Device{ .location = buf.location };
-            dev.synchronize() catch return pyz.fail(py.PyExc_RuntimeError, "CUDA synchronization failed");
+            if (core.cuda.isCapturing()) return pyz.fail(py.PyExc_RuntimeError, "cannot export during graph capture");
+            if (self.stream_id != -1) handoff(buf, self.stream_id) catch return pyz.fail(py.PyExc_BufferError, "invalid CUDA consumer stream");
         }
         if (self.versioned) return Export(Versioned).create(obj, view, self.copy, buf);
         return Export(Legacy).create(obj, view, self.copy, buf);
@@ -220,7 +220,15 @@ fn failure(comptime T: type, message: [:0]const u8) ?T {
     return null;
 }
 
-fn requestCapsule(source: Object) Object {
+fn handoff(buf: core.device.Buffer, id: i64) !void {
+    const ctx = try core.cuda.ExecutionContext.enter(buf.location.cuda);
+    defer ctx.deinit();
+    const consumer = if (id == 1) try ctx.scope.defaultStream() else try ctx.scope.borrowStream(@ptrFromInt(@as(usize, @intCast(id))));
+    try buf.waitStream(ctx.stream);
+    if (consumer.handle != ctx.stream.handle) try consumer.join(ctx.stream);
+}
+
+fn requestCapsule(source: Object, requested: *?u32) Object {
     if (source.*.ob_type == &py.PyCapsule_Type) {
         py.Py_IncRef(source);
         return source;
@@ -242,9 +250,36 @@ fn requestCapsule(source: Object) Object {
     if (no_copy == null) return null;
     defer pyz.decref(no_copy);
     if (py.PyDict_SetItemString(kwargs, "copy", no_copy) != 0) return null;
+    var query: Object = null;
+    const has_device = py.PyObject_GetOptionalAttrString(source, "__dlpack_device__", &query);
+    if (has_device < 0) return null;
+    if (has_device != 0) {
+        defer pyz.decref(query);
+        const result = py.PyObject_CallNoArgs(query);
+        if (result == null) return null;
+        defer pyz.decref(result);
+        const loc = pair(result) orelse return null;
+        if (loc[0] == 2 and loc[1] >= 0) {
+            if (core.cuda.isCapturing()) return pyz.fail(py.PyExc_RuntimeError, "cannot import during graph capture");
+            requested.* = @intCast(loc[1]);
+            const ctx = core.cuda.ExecutionContext.enter(requested.*.?) catch return pyz.fail(py.PyExc_BufferError, "CUDA producer unavailable");
+            defer ctx.deinit();
+            const stream = py.PyLong_FromUnsignedLongLong(if (ctx.stream.handle) |h| @intFromPtr(h) else 1);
+            if (stream == null) return null;
+            defer pyz.decref(stream);
+            if (py.PyDict_SetItemString(kwargs, "stream", stream) != 0) return null;
+        }
+    }
     const capsule = py.PyObject_Call(method, args, kwargs);
     if (capsule == null and py.PyErr_ExceptionMatches(py.PyExc_TypeError) != 0) {
         py.PyErr_Clear();
+        if (requested.* != null) {
+            if (py.PyDict_DelItemString(kwargs, "max_version") != 0 or py.PyDict_DelItemString(kwargs, "copy") != 0) return null;
+            const legacy = py.PyObject_Call(method, args, kwargs);
+            if (legacy != null or py.PyErr_ExceptionMatches(py.PyExc_TypeError) == 0) return legacy;
+            py.PyErr_Clear();
+            requested.* = null;
+        }
         return py.PyObject_CallNoArgs(method);
     }
     return capsule;
@@ -257,7 +292,8 @@ pub const Import = struct {
 };
 
 pub fn consume(source: Object, spill: ?*core.Layout.Spill) ?Import {
-    const capsule = requestCapsule(source);
+    var requested: ?u32 = null;
+    const capsule = requestCapsule(source, &requested);
     if (capsule == null) return null;
     defer pyz.decref(capsule);
     const managed = Managed.get(capsule) orelse return failure(Import, "invalid or already consumed DLPack capsule");
@@ -292,12 +328,24 @@ pub fn consume(source: Object, spill: ?*core.Layout.Spill) ?Import {
     };
     if (is_cuda) {
         const dev = core.Device{ .location = .{ .cuda = @intCast(tensor.device.id) } };
-        // Requesting legacy capsules with no stream is also supported.
-        // Synchronize the producer before borrowing through the runtime.
-        dev.synchronize() catch return failure(Import, "CUDA device or producer stream unavailable");
+        if (core.cuda.isCapturing()) return failure(Import, "cannot import during graph capture");
+        if (requested) |index| {
+            if (index != dev.location.cuda) return failure(Import, "DLPack device changed during import");
+            const ctx = core.cuda.ExecutionContext.enter(index) catch return failure(Import, "CUDA consumer unavailable");
+            defer ctx.deinit();
+            const fence = core.cuda.memory.Fence.create(ctx.scope) catch return failure(Import, "cannot allocate CUDA import event");
+            fence.record(ctx.stream) catch {
+                fence.destroy();
+                return failure(Import, "cannot record CUDA import event");
+            };
+            buffer.cuda_fence = fence;
+        } else dev.synchronize() catch return failure(Import, "CUDA device or producer stream unavailable");
         buffer.location = dev.location;
     }
     const used = if (managed == .legacy) "used_dltensor" else "used_dltensor_versioned";
-    if (py.PyCapsule_SetName(capsule, used) != 0) return null;
+    if (py.PyCapsule_SetName(capsule, used) != 0) {
+        if (buffer.cuda_fence) |f| f.destroy();
+        return null;
+    }
     return .{ .managed = managed, .layout = layout, .buffer = buffer };
 }

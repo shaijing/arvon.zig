@@ -143,12 +143,35 @@ pub fn Api(comptime T: type) type {
             return T.retain(obj);
         }
 
+        fn copyWithOptions(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
+            if (core.cuda.isCapturing()) return pyz.fail(py.PyExc_RuntimeError, "copy_ cannot run during graph capture");
+            const names = pyz.keywordNames(&.{ "src", "non_blocking" });
+            var value: Object = null;
+            var asynchronous: c_int = 0;
+            if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "O|$p:copy_", &names, &value, &asynchronous) == 0) return null;
+            if (T.isTensor(value) and !T.location(obj).eql(T.location(value)) and
+                (T.location(obj) == .cuda or T.location(value) == .cuda))
+            {
+                if (!checkWritable(obj)) return null;
+                const dst = T.header(obj);
+                const src = T.header(value);
+                const std = @import("std");
+                if (dst.layout.dtype == src.layout.dtype and std.mem.eql(isize, dst.layout.dims(), src.layout.dims())) {
+                    // An existing CPU destination may already have exported
+                    // a writable Python buffer. Complete downloads to it.
+                    T.Devices.transferData(obj, value, asynchronous != 0 and T.location(obj) != .cpu) catch |err| return binding.failure(err);
+                    return T.retain(obj);
+                }
+            }
+            return copyInPlace(obj, value);
+        }
+
         pub const methods = [_]py.PyMethodDef{
             pyz.noArgs("readonly", readonly, "Create a shared read-only view."),
             pyz.keywords("setflags", setFlags, 0, "Change write permission on this view."),
             pyz.unaryMethod("fill_", fillInPlace, "Fill with a scalar and return self."),
             pyz.noArgs("zero_", zeroInPlace, "Set every element to zero and return self."),
-            pyz.unaryMethod("copy_", copyInPlace, "Copy values into this tensor and return self."),
+            pyz.keywords("copy_", copyWithOptions, 0, "Copy values into this tensor and return self."),
         };
     };
 }

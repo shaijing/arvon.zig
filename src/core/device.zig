@@ -4,6 +4,7 @@ const std = @import("std");
 const Layout = @import("layout.zig").Layout;
 const resource = @import("resource.zig");
 const storage = @import("storage.zig");
+pub const transfer = @import("../runtime/cuda/transfer.zig");
 const cuda_api = @import("../runtime/cuda.zig");
 const metal_api = @import("../runtime/metal.zig");
 const memory = @import("../allocator.zig");
@@ -128,7 +129,21 @@ pub const Device = struct {
     /// Copy in logical order. The caller provides independent buffers and a
     /// validated writable destination; contiguous trailing axes coalesce.
     pub fn copy(self: Device, dst: Buffer, out: *const Layout, src: Buffer, in: *const Layout) Error!void {
+        return self.copyPinned(dst, out, src, in, null);
+    }
+
+    /// A pinned host owner can keep the host allocation alive until DMA
+    /// completes. Ordinary host pointers must finish before returning.
+    pub fn copyPinned(self: Device, dst: Buffer, out: *const Layout, src: Buffer, in: *const Layout, pinned: ?*transfer.Pinned) Error!void {
+        if (self.location == .cuda and cuda_api.isCapturing()) return error.InvalidOperation;
         if (!dst.writable or out.hasInternalOverlap() or out.dtype != in.dtype or out.len() != in.len()) return error.InvalidOperation;
+        if (src.location == .cuda and dst.location == .cuda and !src.location.eql(dst.location)) {
+            if (!self.location.eql(dst.location)) return error.DeviceMismatch;
+            try src.validate(in);
+            try dst.validate(out);
+            if (in.len() != 0) try self.peerCopy(dst, out, src, in);
+            return;
+        }
         if (!self.location.eql(dst.location) and dst.location != .cpu) return error.DeviceMismatch;
         if (!self.location.eql(src.location) and src.location != .cpu) return error.DeviceMismatch;
         if (dst.location == .cpu and src.location == .cpu and self.location != .cpu) return error.DeviceMismatch;
@@ -140,6 +155,15 @@ pub const Device = struct {
         const to = try address(dst);
         const from = try address(src);
         const direction: cuda_api.Copy = if (src.location == .cpu) .upload else if (dst.location == .cpu) .download else .local;
+        const stream = if (scope.cuda) |active| (if (active.api.streams != null and active.api.driver != null) try active.currentStream() else null) else null;
+        if (stream) |s| {
+            try src.waitStream(s);
+            try dst.waitStream(s);
+        }
+        const dma = pinned != null and stream != null and direction != .local and (dst.cuda_context_id != null or src.cuda_context_id != null);
+        if (pinned) |host| {
+            if (dma) try host.wait(stream.?) else host.finish();
+        }
         const enqueue = if (scope.cuda) |active| try active.canEnqueue(&.{ dst.cuda_context_id, src.cuda_context_id }) else false;
         errdefer if (scope.cuda) |active| active.synchronizeDefault() catch {};
         const dense_cuda_dst = dst.location == .cuda and out.isContiguous();
@@ -158,7 +182,11 @@ pub const Device = struct {
             const dest = to + @as(usize, @intCast(out.position(i)));
             const source = from + @as(usize, @intCast(in.position(i)));
             if (scope.cuda) |active| {
-                if (run.rows > 1) {
+                if (dma) {
+                    if (run.rows > 1) {
+                        try stream.?.copy2DAsync(dest, run.dst_pitch, source, run.src_pitch, run.bytes, run.rows, direction);
+                    } else try stream.?.copyAsync(dest, source, run.bytes, direction);
+                } else if (run.rows > 1) {
                     try active.copy2D(dest, run.dst_pitch, source, run.src_pitch, run.bytes, run.rows, direction);
                 } else {
                     try active.copyBytes(dest, source, run.bytes, direction);
@@ -171,8 +199,38 @@ pub const Device = struct {
         if (scope.cuda) |active| {
             const start = to + @as(usize, @intCast(out.offset));
             if (count < in.len()) try repeatRows(active, start, count * out.dtype.width(), out.nbytes(), 1);
-            if (!enqueue) try active.synchronizeDefault();
+            if (stream) |s| {
+                try src.recordStream(s);
+                try dst.recordStream(s);
+            }
+            if (dma) {
+                try pinned.?.record(stream.?);
+            } else if (!enqueue) try active.synchronizeDefault();
         }
+    }
+
+    fn peerCopy(self: Device, dst: Buffer, out: *const Layout, src: Buffer, in: *const Layout) Error!void {
+        const source = Device{ .location = src.location };
+        if (!in.isContiguous() or !out.isContiguous()) {
+            const pack_src = !in.isContiguous();
+            const dev = if (pack_src) source else self;
+            var temp = try dev.allocate(in.nbytes());
+            defer temp.deinit(memory.allocator);
+            const buffer = temp.buffer().?;
+            var spill: Layout.Spill = undefined;
+            const dense = Layout.dense(in.dtype, in.dims(), &spill);
+            if (pack_src) {
+                try source.copy(buffer, &dense, src, in);
+                return self.copy(dst, out, buffer, &dense);
+            }
+            try self.copy(buffer, &dense, src, in);
+            return self.copy(dst, out, buffer, &dense);
+        }
+        try transfer.peer(
+            .{ .index = dst.location.cuda, .ptr = (try address(dst)) + @as(usize, @intCast(out.offset)), .fence = dst.cuda_fence },
+            .{ .index = src.location.cuda, .ptr = (try address(src)) + @as(usize, @intCast(in.offset)), .fence = src.cuda_fence },
+            in.nbytes(),
+        );
     }
 };
 

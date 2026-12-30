@@ -9,7 +9,7 @@ const memory = @import("bindings/memory.zig");
 const primitives = @import("bindings/primitives.zig");
 const core = @import("arvon");
 const ops = tensor.Ops.methods(true);
-const methods = ops[0..ops.len].* ++ [_]py.PyMethodDef{
+const methods = ops[0..ops.len].* ++ @import("bindings/cuda_control.zig").methods ++ [_]py.PyMethodDef{
     .{ .ml_name = "broadcast_shapes", .ml_meth = @import("dimensions.zig").broadcastShapes, .ml_flags = py.METH_VARARGS, .ml_doc = "Return the common shape of zero or more shapes without allocating tensors." },
     .{ .ml_name = "_view", .ml_meth = tensor.Indexing.traced, .ml_flags = py.METH_VARARGS },
     pyz.unaryMethod("_normalize_aval", binding.normalizeAbstract, "Validate a logical shape and normalize dtype."),
@@ -18,6 +18,10 @@ const methods = ops[0..ops.len].* ++ [_]py.PyMethodDef{
     pyz.noArgs("_primitives", primitives.primitives, "Return the native primitive descriptors."),
     .{ .ml_name = "cuda_libraries", .ml_meth = cuda.libraries, .ml_flags = py.METH_VARARGS, .ml_doc = "Probe named CUDA libraries, or all registered components if no names are given." },
     pyz.keywords("configure_cuda_libraries", cuda.configure, 0, "Override automatic CUDA wheel discovery before the first user-space probe."),
+    pyz.keywords("configure_cuda_allocator", memory.configureCudaAllocator, 0, "Select native or cudaMallocAsync allocation."),
+    pyz.keywords("cuda_can_access_peer", memory.cudaCanAccessPeer, 0, "Check peer memory access."),
+    pyz.unaryMethod("set_float32_matmul_precision", binding.setMatmulPrecision, "Select float32 matrix multiplication precision."),
+    pyz.noArgs("get_float32_matmul_precision", binding.getMatmulPrecision, "Return float32 matrix multiplication precision."),
     pyz.keywords("cuda_synchronize", memory.cudaSynchronize, 0, "Wait for CUDA work on the selected device."),
     pyz.noArgs("cuda_memory_stats", memory.cudaStats, "CUDA allocator counters and cached bytes across devices."),
     pyz.noArgs("cuda_available", binding.cudaAvailable, "Check availability of the optional CUDA matmul backend."),

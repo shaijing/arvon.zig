@@ -4,14 +4,16 @@
 
 Linux 上通过 `libcudart.so` 和 `libcuda.so.1` 按需加载符号，Zig 程序需要链接 libc。加载 PTX、cubin 或 fatbin 不依赖 cuBLAS，也不需要在构建 arvon 时安装 nvcc。Python 的 `arvon.cuda_available()` 仍检查矩阵乘法所需的 cuBLAS。以下接口用于 Zig，Python 的自有 CUDA 张量可以在操作提交后返回，读取结果或跨设备交接时等待完成。
 
+Python 接口见[流、事件、计算图和性能分析](cuda-control.md)以及[显存分配与异步传输](cuda-memory.md)。
+
 ## 张量算子
 
 使用 `uv sync --extra cuda` 安装计算库。用 `arvon.cuda_libraries("cudnn", "cutensor", "npps")` 检查扩展符号。缺少所需库时调用会报错，显式 CUDA 请求不会改在 CPU 上计算。
 
 | 原语 | 使用的库 |
 |---|---|
-| `matmul` | cuBLAS，混合浮点输入先由 cuDNN 转换 |
-| `add`、`sub`、`mul` | cuDNN |
+| `matmul` | cuBLASLt 或 cuBLAS，混合浮点输入先由 cuDNN 转换 |
+| `add`、`sub`、`mul` | cuDNN、cuTENSOR 或 NPP |
 | `sum`、`sum_squares`、`mean`、`min`、`max` | cuDNN |
 | `neg`、`sqrt`、`exp`、`log` | cuTENSOR |
 | `abs` | NPP |
@@ -22,13 +24,43 @@ Linux 上通过 `libcudart.so` 和 `libcuda.so.1` 按需加载符号，Zig 程�
 
 `x.astype(dtype)` 在当前设备内转换上述四种浮点类型，始终返回独立副本。同类型复制不依赖 cuDNN。
 
-常驻张量的非连续布局在设备端整理。加、减、乘可用 cuDNN 直接广播一个输入，标量和向量只需按原始元素数整理和转换。相邻的广播轴和相邻的非广播轴分别合并，合并后超过四组的输入仍在设备端展开。两个输入都需要广播时，至少一个输入会展开。
+加、减、乘优先利用 cuDNN 单边广播。双边广播或复杂高秩布局可用 cuTENSOR 的模式标签表示，按需整理非连续输入，库无法表示时才在 GPU 展开。NPP 支持的浮点加、减、乘和右侧标量除法、整除直接按值传入 Python 数字，省去标量显存分配和上传。支持的整数加、减、乘也可以按值传入标量。标量除数的正负零在主机检查。
 
-归约按保留轴和归约轴分组，支持多轴和 `keepdim`。全量归约将结果写入同设备的零维张量，保留输入浮点类型。调用 `.item()` 时才将该值读回为 Python 标量。除法写入前回传最小绝对值，以便发现正负零时抛出 `ZeroDivisionError` 并保留原输出。
+整数和复数按同类型操作数提供部分支持，需要相应 NPP 和 cuDNN 接口。
+
+- `int8`、`uint8`、`int16`、`int32` 支持加、减、乘、取负、绝对值、最小值、最大值、求和和均值。写回前的范围检查可能同步。求和和平方和要求最坏情况下的整数部分和能用 float64 精确表示，例如非空 int32 的平方和会被拒绝。
+- `complex64`、`complex128` 支持加、减、乘、取负、求和、均值和平方和。平方和计算 `sum(x * x)`。
+- 不支持的类型组合会报错，CUDA 计算不会自动迁移到 CPU。
+
+归约按保留轴和归约轴分组，支持多轴和 `keepdim`。全量归约将结果写入同设备的零维张量，保留输入浮点类型。调用 `.item()` 时才将该值读回为 Python 标量。张量除数在除法写入前回传最小绝对值，以便发现正负零时抛出 `ZeroDivisionError` 并保留原输出。
+
+### 计算精度
+
+```python
+import arvon as z
+
+x = z.Tensor([[1, 2], [3, 4]], "float32", device="cuda")
+with z.autocast("bfloat16", device="cuda"):
+    y = x @ x
+assert y.dtype == "bfloat16" and x.dtype == "float32"
+
+saved = z.get_float32_matmul_precision()
+try:
+    z.set_float32_matmul_precision("high")
+    assert (x @ x).dtype == "float32"
+finally:
+    z.set_float32_matmul_precision(saved)
+```
+
+自动转换只对两个 float32 输入的矩阵乘法生效，可选 float16 或 bfloat16，使用 float32 累加。上下文按设备类型选择。float32 矩阵乘法精度策略按线程保存，`highest` 使用常规 FP32，`high` 允许 TF32，`medium` 允许 BF16 或 TF32 快速计算。具体算法取决于库和硬件，低精度策略可能改变舍入结果。
+
+单矩阵且三个数据指针均按 256 字节对齐时，优先查询 cuBLASLt 零工作区算法，缓存键包含形状、转置、主维步长、数据类型和计算模式。批处理、未对齐地址或没有可用算法时使用 cuBLAS。已经提交的调用失败会直接报错。
 
 ### 异步执行与显存缓存
 
-同一主上下文内，Arvon 自有 CUDA 张量的逐元素运算、归约、矩阵乘法和设备内复制通常在提交后返回。默认流按顺序执行，cuBLAS 专用流在返回前通过事件将结果交回默认流。于是临时张量和工作区可以在后续操作中按流顺序复用。主机传输、读取结果、DLPack 交接、外部缓冲区、缺少流或上下文接口的运行时仍会等待完成。分配、回收和库初始化也可能阻塞。除零检查需要读取设备结果。
+`ExecutionContext` 管理一次提交的设备作用域和当前流。cuBLAS、cuBLASLt、cuDNN、cuTENSOR 和 NPP 都使用该流。自有存储通过事件串联不同流上的访问。读取结果、张量除零检查、外部缓冲区和部分主机传输仍可能等待完成。
+
+DLPack 消费者通过 `__dlpack_device__` 确认设备后向生产方传递当前流。导出时，`stream=1` 表示传统默认流，`2` 表示线程默认流，`-1` 表示调用方自行排序，`0` 无效。不同流之间通过事件交接。直接导入胶囊或生产方不支持流参数时保留设备同步。导出对象最终释放时，外部消费者可能已使用其他流，因此仍同步设备。
 
 用 `arvon.cuda_synchronize(device=0)` 等待指定设备的工作完成，默认设备编号为 0。异步错误可能在后续调用或同步时报告。测量完成时间时在计时前后都要同步。
 
@@ -49,7 +81,7 @@ print(z.cuda_memory_stats())
 
 `cuda_memory_stats()` 汇总进程内各 CUDA 设备的张量和临时工作区。它不包含库内部的分配、DLPack 导入或 Zig 直接申请的原始指针。`allocated_bytes` 统计仍在使用的块，零长度张量按一字节计。`cached_bytes` 和 `cached_blocks` 分别统计可复用字节数和块数。`cache_hits` 和 `cache_misses` 累积记录复用和新分配次数。
 
-缓存仅复用同一设备、主上下文和大小的块，最多保存 128 块，所有设备共用 `cache_limit_bytes`（128 MiB）。申请显存不足时先释放缓存再重试一次。`arvon.empty_cache()` 清理空闲显存和句柄，保留仍有张量或视图引用的块。Zig 调用方可以单独使用 `arvon.cuda.memory.emptyCache()`。若通过 Zig 在外部流使用自有张量，须在交还给 Arvon 或释放前同步外部流，或将外部流的依赖加入默认流。
+缓存仅复用同一设备、主上下文和容量等级的块，最多保存 128 块，所有设备共用 `cache_limit_bytes`（128 MiB）。申请显存不足时先释放缓存再重试一次。`arvon.empty_cache()` 清理空闲显存和句柄，保留仍有张量或视图引用的块。Zig 调用方可以单独使用 `arvon.cuda.memory.emptyCache()`。若通过 Zig 在外部流使用自有张量，须在交还给 Arvon 或释放前同步外部流，或将外部流的依赖加入当前流。
 
 ### 显式设备迁移
 
@@ -67,7 +99,7 @@ assert total.item() == 56
 assert y.sum(dim=1).cpu().tolist() == [18, 38]
 ```
 
-同设备调用 `.to()` 默认复用原对象，`.to(copy=True)` 强制复制。`explain` 的 `staged` 字段表示需要在同设备使用临时输出，例如 `out` 与输入重叠。`output_temporary_bytes` 只统计这块临时输出，不包括输入整理、类型转换和库内部工作区。
+解释接口 `explain` 给出注册的内核入口，执行时仍可能按布局与标量选择其他 NVIDIA 库。同设备调用 `.to()` 默认复用原对象，`.to(copy=True)` 强制复制。`explain` 的 `staged` 字段表示需要在同设备使用临时输出，例如 `out` 与输入重叠。`output_temporary_bytes` 只统计这块临时输出，不包括输入整理、类型转换和库内部工作区。
 
 ## 按需加载 CUDA 动态库
 
@@ -241,6 +273,6 @@ pub fn main() !void {
 
 `Scope` 选择当前线程的设备，退出时恢复此前的设备或上下文。流、事件、模块借用创建时的 CUDA 上下文。外部上下文由调用者保活，即使设备序号相同，跨上下文使用也会返回 `error.DeviceMismatch`。自有资源只释放一次，复制 Zig 结构体不会增加引用计数。销毁流不保证已完成其中的工作。错误路径也要等已提交的操作结束再释放其依赖。
 
-[CUDA 句柄池](../src/kernels/cuda/handles.zig) 按库、设备和主上下文区分句柄。cuBLAS、cuDNN 和 cuTENSOR 各自最多保留八个空闲句柄。调用独占句柄，成功提交并建立流依赖后归还，同一个句柄始终使用同一条流。外部上下文的句柄仅供本次调用使用。调用 `arvon.empty_cache()` 或 Python 进程退出时会清空空闲句柄。Zig 调用方可用 `arvon.dispatch.kernels.clearIdleHandles()` 释放空闲句柄，已借出的句柄在归还时释放。
+[CUDA 句柄池](../src/kernels/cuda/handles.zig) 按库、设备和主上下文区分句柄。cuBLAS、cuBLASLt、cuDNN 和 cuTENSOR 各自最多保留八个空闲句柄。调用独占句柄，成功提交并建立流依赖后归还，每次借出时绑定当前流。外部上下文的句柄仅供本次调用使用。调用 `arvon.empty_cache()` 或 Python 进程退出时会清空空闲句柄。Zig 调用方可用 `arvon.dispatch.kernels.clearIdleHandles()` 释放空闲句柄，已借出的句柄在归还时释放。
 
-cuBLAS 将句柄和专用流一起借出、回收。该流保留与传统默认流的顺序关系，确保此前的上传对计算可见。矩阵乘法在默认流中插入等待专用流的事件，主机无需等待计算完成。销毁句柄前会等待对应流。缺少流接口时沿用原有同步路径。显式设备同步和 DLPack 交接仍使用设备级同步。
+cuBLASLt 算法及布局、cuDNN 描述符和 cuTENSOR 计划均随句柄缓存，每类缓存最多保留 16 项，按最近使用顺序淘汰。销毁时先等待设备完成，再释放缓存对象和所属句柄。
