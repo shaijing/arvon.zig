@@ -27,7 +27,7 @@ class DeviceTests(unittest.TestCase):
 
     def test_device_validation(self):
         x = z.Tensor([1, 2])
-        for name in ["", "bad", "cuda:-1", "cuda:", "cuda:0:0", "cpu\0junk"]:
+        for name in ["", "bad", "auto", "meta", "cpu:0", "cuda:-1", "cuda:", "cuda:0:0", "cpu\0junk"]:
             with self.subTest(name=name), self.assertRaises(ValueError):
                 x.to(name)
         with self.assertRaises(TypeError):
@@ -80,6 +80,9 @@ class DeviceChecks:
 
     def test_device_operators(self):
         x = z.Tensor([[1, 2], [3, 4]], "float32", device=self.target)
+        backend = self.target.split(":")[0]
+        self.assertEqual(z.matmul(x, x, backend=backend).device, self.target)
+        self.assertEqual(z.explain("matmul", x, x, backend=backend)["backend"], backend)
         self.assertEqual((x @ x).device, self.target)
         self.assertEqual(((x @ x) @ x).tolist(), [[37, 54], [81, 118]])
         self.assertEqual((x.T @ x[:, ::-1]).tolist(), [[14, 10], [20, 14]])
@@ -309,7 +312,7 @@ class MetalStorageTests(DeviceChecks, unittest.TestCase):
                         self.assertEqual((-x[:3]).tolist(), [-maximum, -1, 0])
                     else:
                         with self.assertRaises(OverflowError):
-                            -x
+                            _ = -x
 
     def test_complex_arithmetic(self):
         for dtype in ("complex64", "complex128"):

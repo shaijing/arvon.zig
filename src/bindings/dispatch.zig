@@ -45,11 +45,19 @@ fn metaResult(meta: D.AbstractValue) Obj {
 fn backend(arg: Obj) ?D.DispatchKey {
     if (arg == null or arg == &py._Py_NoneStruct) return .auto;
     if (arg.*.ob_type == &py.PyUnicode_Type) {
-        inline for (std.meta.tags(D.DispatchKey)) |key| {
-            if (py.PyUnicode_CompareWithASCIIString(arg, @tagName(key).ptr) == 0) return key;
+        if (py.PyUnicode_CompareWithASCIIString(arg, "auto") == 0) return .auto;
+        if (py.PyUnicode_CompareWithASCIIString(arg, "meta") == 0) return .meta;
+        inline for (std.meta.tags(D.Backend)) |target| {
+            if (py.PyUnicode_CompareWithASCIIString(arg, @tagName(target).ptr) == 0)
+                return .{ .backend = target };
         }
     }
-    _ = pyz.fail(py.PyExc_ValueError, "expected auto, cpu, cuda, metal or meta backend");
+    const message = comptime blk: {
+        var names: []const u8 = "expected auto";
+        for (std.meta.tags(D.Backend)) |target| names = names ++ ", " ++ @tagName(target);
+        break :blk names ++ " or meta backend";
+    };
+    _ = pyz.fail(py.PyExc_ValueError, message);
     return null;
 }
 
@@ -227,7 +235,7 @@ pub fn Api(comptime T: type) type {
                 if (found < 0) return null;
                 if (found == 1) {
                     defer pyz.decref(hook);
-                    if (mode != .functional or (options.backend != .auto and options.backend != .cpu) or p.explain)
+                    if (mode != .functional or options.backend.conflictsWith(.cpu) or p.explain)
                         return pyz.fail(py.PyExc_TypeError, "tracing requires functional CPU primitives");
                     const none = &py._Py_NoneStruct;
                     return py.PyObject_CallFunction(hook, "sOOOi", schema.name.ptr, p.left, if (p.right == null) none else p.right, if (p.dim == null) none else p.dim, p.keep);

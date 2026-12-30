@@ -8,6 +8,26 @@ from arvon import Tensor
 
 
 class DispatchModeTests(unittest.TestCase):
+    def test_backend_requests(self):
+        x = Tensor([1, 2], "float32")
+        for key in (None, "auto", "cpu"):
+            with self.subTest(backend=key):
+                self.assertEqual(arvon.neg(x, backend=key).tolist(), [-1, -2])
+                self.assertEqual(arvon.explain("neg", x, backend=key)["backend"], "cpu")
+                result = arvon.eval_shape(lambda t, key=key: t.neg(backend=key), x)
+                self.assertEqual(result, arvon.AbstractValue(x.shape, x.dtype))
+        for key in ("backend", "cpu:0", "cuda:0", "metal:1", "cpu\0junk"):
+            with self.subTest(backend=key), self.assertRaisesRegex(ValueError, "expected auto"):
+                x.neg(backend=key)
+        for key in ("cuda", "metal"):
+            with self.subTest(backend=key), self.assertRaisesRegex(TypeError, "tracing"):
+                arvon.eval_shape(lambda t, key=key: t.neg(backend=key), x)
+        with self.assertRaisesRegex(ValueError, "meta does not select kernels"):
+            arvon.explain("neg", x, backend="meta")
+        for key in ("auto", "meta"):
+            with self.assertRaises(ValueError), arvon.autocast(device=key):
+                pass
+
     def test_meta_only_infers(self):
         x = Tensor([[1], [2]], "float32")
         y = Tensor([1, 2, 3], "float32")

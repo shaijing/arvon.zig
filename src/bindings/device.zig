@@ -34,8 +34,7 @@ pub fn Api(comptime T: type) type {
         pub fn get(obj: Object, _: ?*anyopaque) callconv(.c) Object {
             return switch (T.location(obj)) {
                 .cpu => py.PyUnicode_FromString("cpu"),
-                .cuda => |id| py.PyUnicode_FromFormat("cuda:%u", id),
-                .metal => |id| py.PyUnicode_FromFormat("metal:%u", id),
+                inline else => |id, kind| py.PyUnicode_FromFormat(@tagName(kind) ++ ":%u", id),
             };
         }
 
@@ -190,7 +189,7 @@ pub fn Api(comptime T: type) type {
             return move(obj, .cpu, false, asynchronous != 0);
         }
 
-        fn accelerator(comptime kind: std.meta.Tag(Location)) py.PyCFunctionWithKeywords {
+        fn accelerator(comptime kind: core.dispatch.Backend) py.PyCFunctionWithKeywords {
             return struct {
                 fn run(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
                     const names = pyz.keywordNames(&.{ "index", "non_blocking" });

@@ -88,8 +88,8 @@ _autocast_dtype = ContextVar("arvon_autocast_dtype", default=None)
 @contextmanager
 def autocast(dtype="bfloat16", device="cpu"):
     """Cast float32 matmul inputs in this context, with float32 accumulation."""
-    if device not in ("cpu", "cuda", "metal"):
-        raise ValueError("expected cpu, cuda or metal")
+    if device not in _native._backends:
+        raise ValueError(f"expected one of {', '.join(_native._backends)}")
     if dtype not in ("float16", "bfloat16", "bf16", None):
         raise ValueError("expected float16, bfloat16 or None")
     device_token = _autocast_device.set(device)

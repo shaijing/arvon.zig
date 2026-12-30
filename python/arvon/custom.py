@@ -210,7 +210,7 @@ def register_kernel(
     if not isinstance(name, str) or not name:
         raise ValueError("kernel name is required")
     primitive._check()
-    if backend not in ("cpu", "cuda", "metal"):
+    if backend not in _native._backends:
         raise NotImplementedError(f"unsupported backend {backend}")
     current = primitive._kernels.get(backend, ())
     if any(k.name == name or k.priority == priority for k in current):

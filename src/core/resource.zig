@@ -3,8 +3,11 @@
 const std = @import("std");
 
 pub const Error = error{ CudaUnavailable, CudaFailure, MetalUnavailable, MetalFailure, DeviceMismatch, InvalidOperation, Overflow, OutOfMemory };
-pub const Backend = enum { cpu, cuda, metal };
-pub const DeviceLocation = union(Backend) {
+
+/// Kernels specialize on the tag. Placement also checks the device ordinal.
+pub const Backend = std.meta.Tag(DeviceLocation);
+
+pub const DeviceLocation = union(enum) {
     cpu,
     cuda: u32,
     metal: u32,
@@ -22,17 +25,17 @@ pub const DeviceLocation = union(Backend) {
     }
 
     pub fn parse(name: []const u8) ?DeviceLocation {
-        if (std.mem.eql(u8, name, "cpu")) return .cpu;
         var parts = std.mem.splitScalar(u8, name, ':');
-        const kind = parts.first();
+        const kind = std.meta.stringToEnum(Backend, parts.first()) orelse return null;
         const index = if (parts.next()) |value| blk: {
+            if (kind == .cpu or parts.next() != null) return null;
             for (value) |c| if (!std.ascii.isDigit(c)) return null;
             break :blk std.fmt.parseInt(u31, value, 10) catch return null;
         } else 0;
-        if (parts.next() != null) return null;
-        if (std.mem.eql(u8, kind, "cuda")) return .{ .cuda = index };
-        if (std.mem.eql(u8, kind, "metal")) return .{ .metal = index };
-        return null;
+        return switch (kind) {
+            .cpu => .cpu,
+            inline else => |tag| @unionInit(DeviceLocation, @tagName(tag), index),
+        };
     }
 };
 

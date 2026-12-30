@@ -61,7 +61,7 @@ fn registerCleanup() bool {
 export fn PyInit__native() callconv(.c) pyz.Object {
     const module = native.create();
     if (module == null) return null;
-    if (!tensor.register(module)) {
+    if (!tensor.register(module) or !primitives.registerBackends(module)) {
         pyz.decref(module);
         return null;
     }

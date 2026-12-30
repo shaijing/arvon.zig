@@ -101,11 +101,20 @@ pub const Operator = blk: {
     break :blk @Enum(u16, .exhaustive, &tags, &ids);
 };
 
-pub const DispatchKey = enum { cpu, meta, cuda, metal, auto };
 pub const Mode = enum { functional, inplace, out };
 
-/// Execution location. A metadata-only query never enters a kernel.
 pub const Backend = @import("../core/resource.zig").Backend;
+
+/// Only an explicit backend constrains the placement inferred from storage.
+pub const DispatchKey = union(enum) {
+    auto,
+    meta,
+    backend: Backend,
+
+    pub fn conflictsWith(self: DispatchKey, target: Backend) bool {
+        return self == .backend and self.backend != target;
+    }
+};
 
 pub const Effects = enum { pure, write_lhs };
 pub const Alias = enum { fresh, must_alias, may_alias };

@@ -12,20 +12,18 @@ pub fn resolve(inputs: []const ?Location, output: ?Location, request: ids.Dispat
     }
     const location = found orelse .cpu;
     if (output) |dst| if (!location.eql(dst)) return error.DeviceMismatch;
-    const natural = location.backend();
-    const backend: ids.Backend = switch (request) {
-        .auto, .meta => natural,
-        .cpu => .cpu,
-        .cuda => .cuda,
-        .metal => .metal,
-    };
-    if (backend != natural) return error.DeviceMismatch;
+    if (request.conflictsWith(location.backend())) return error.DeviceMismatch;
     return location;
 }
 
 test "device resolution respects ordinal, weak operands and explicit backends" {
-    try std.testing.expectEqual(ids.Backend.cuda, (try resolve(&.{ null, .{ .cuda = 1 } }, null, .auto)).backend());
-    try std.testing.expectError(error.DeviceMismatch, resolve(&.{ .cpu, .cpu }, null, .cuda));
+    for ([_]Location{ .cpu, .{ .cuda = 1 }, .{ .metal = 2 } }) |loc| {
+        const request = ids.DispatchKey{ .backend = loc.backend() };
+        try std.testing.expectEqual(loc, try resolve(&.{ null, loc }, null, .auto));
+        try std.testing.expectEqual(loc, try resolve(&.{ loc, null }, loc, request));
+    }
+    try std.testing.expectError(error.DeviceMismatch, resolve(&.{ .cpu, .cpu }, null, .{ .backend = .cuda }));
+    try std.testing.expectError(error.DeviceMismatch, resolve(&.{.{ .cuda = 1 }}, .{ .cuda = 0 }, .{ .backend = .cuda }));
     try std.testing.expectError(error.DeviceMismatch, resolve(&.{ .{ .cuda = 0 }, .{ .cuda = 1 } }, null, .auto));
     try std.testing.expectError(error.DeviceMismatch, resolve(&.{ .{ .cuda = 0 }, null }, .cpu, .auto));
 }

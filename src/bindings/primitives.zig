@@ -4,13 +4,25 @@ const pyz = @import("../python.zig");
 const core = @import("arvon");
 const registry = core.dispatch.registry;
 const Obj = pyz.Object;
+const backends = std.meta.tags(core.dispatch.Backend);
+
+/// All physical backend names, independent of runtime device availability.
+pub fn registerBackends(module: Obj) bool {
+    const names = py.PyTuple_New(backends.len);
+    if (names == null) return false;
+    defer pyz.decref(names);
+    inline for (backends, 0..) |backend, i| {
+        const name = py.PyUnicode_FromString(@tagName(backend).ptr);
+        if (name == null or py.PyTuple_SetItem(names, i, name) != 0) return false;
+    }
+    return py.PyModule_AddObjectRef(module, "_backends", names) == 0;
+}
 
 pub fn primitives(_: Obj, _: Obj) callconv(.c) Obj {
     const result = py.PyTuple_New(registry.operators.len);
     if (result == null) return null;
     inline for (registry.operators, 0..) |op, i| {
         const p = comptime registry.get(op);
-        const backends = comptime std.meta.tags(core.dispatch.Backend);
         const support = py.PyTuple_New(backends.len);
         if (support == null) {
             pyz.decref(result);

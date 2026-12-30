@@ -202,8 +202,11 @@ class CustomTests(unittest.TestCase):
             z.custom_op("test::invalid")(lambda *xs: xs[0])
         self.assertNotIn("test::invalid", z.custom_primitives)
         op = self.register()
-        with self.assertRaises(NotImplementedError):
-            z.register_kernel(op, "unknown", lambda x: x)
+        for backend in ("unknown", "auto", "meta", "cuda:0"):
+            with self.assertRaises(NotImplementedError):
+                z.register_kernel(op, backend, lambda x: x)
+        for backend in z.primitives["add"].coverage:
+            z.register_kernel(op, backend, lambda x: x.copy())
 
     def test_priority_and_lifetime(self):
         op = self.register()

@@ -333,10 +333,18 @@ to caller-supplied axes before releasing its plan.
 ### Device placement
 
 [`placement.resolve`](../src/dispatch/placement.zig) derives a single
-[`DeviceLocation`](../src/core/resource.zig) from storage. Its tag is the
-`Backend`, and its payload identifies the device where applicable.
+[`DeviceLocation`](../src/core/resource.zig) from storage. Zig derives
+`Backend` from the union with `std.meta.Tag(DeviceLocation)`. Kernels
+specialize on the tag. Placement checks the full value, so `cuda:0` and
+`cuda:1` share a backend but remain distinct devices.
 [`Device`](../src/core/device.zig) handles allocation, transfers, and
 device scopes. Tensor creation defaults to CPU unless a device is requested.
+
+The `backend` field of Zig's `dispatch.Options` takes a `DispatchKey`.
+Use `.auto` to follow storage, `.meta` for inference only, or
+`.{ .backend = .cuda }` to require CUDA while preserving the device ordinal.
+Python accepts the corresponding strings `"auto"`, `"meta"`, and `"cuda"`.
+Use `device=` or `.to()` to specify an ordinal.
 
 | Request | Outcome |
 | --- | --- |
@@ -377,7 +385,8 @@ pub fn main() !void {
         .writable = true,
     });
 
-    var call = try core.dispatch.plan(.add, .{ a, b }, .{ .out = out }, .{});
+    const request = core.dispatch.DispatchKey{ .backend = .cpu };
+    var call = try core.dispatch.plan(.add, .{ a, b }, .{ .out = out }, .{ .backend = request });
     defer call.deinit();
     try call.run(null);
     std.debug.assert(result[0] == 4 and result[1] == 6);
@@ -767,9 +776,10 @@ and Python resource ownership in [storage.zig](../src/storage.zig).
 2. Implement the CPU kernel and review each accelerator factory. For an
    unsupported pair, return `null` explicitly. Check default switch branches
    so a new operation cannot inherit an unrelated implementation.
-3. For a new backend, add a coverage column for the existing catalog.
-   Reuse the frontend schemas, transformation rules, and Python entry
-   points. Verify the claimed coverage with shared tests.
+3. For a new backend, add a `DeviceLocation` tag and implement its device
+   and kernel operations. The tag supplies the coverage column, the
+   Python backend name, and the explicit dispatch option. Verify the
+   claimed coverage with shared tests.
 4. Limit compile-time expansion to bounded combinations of operators and
    backends. Keep dtype specialization inside kernels. Resolve sizes,
    strides, aliases, thread counts, and device availability at runtime.
