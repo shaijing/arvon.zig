@@ -36,6 +36,7 @@ class CudaLibraryTests(unittest.TestCase):
             site = Path(root, "site-packages")
             dist = Path(root, "dist-packages")
             for lib in (
+                site / "nvidia/cu13/lib/libcudart.so.13",
                 site / "nvidia/cu13/lib/libcurand.so.10",
                 site / "nvidia/cu13/lib/libcublasLt.so.13",
                 site / "nvidia/nccl/lib/libnccl.so.2",
@@ -97,6 +98,70 @@ class CudaLibraryTests(unittest.TestCase):
         self.assertIn(explicit["source"], ("system", None))
         self.assertNotIn(str(lib), explicit["error"] or "")
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux dynamic loading")
+    def test_toolkit_sonames_and_npp_wheel(self):
+        import _ctypes
+
+        # Loadable stand-ins keep these tests independent of the installed SDK.
+        script = """
+            import json, sys, arvon as z
+            root, selection = sys.argv[1:]
+            major = int(selection) if selection else None
+            z.configure_cuda_libraries(policy="wheel_only", nvidia_root=root, major=major)
+            # Probe NPP first, before the runtime has been explicitly requested.
+            info = z.cuda_libraries("npps")
+            info.update(z.cuda_libraries("runtime", "cublas", "cublaslt", "cufft", "cupti"))
+            print(json.dumps(info))
+        """
+        with tempfile.TemporaryDirectory() as root:
+            def provide(component, soname):
+                path = Path(root, component, "lib", soname)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.symlink_to(_ctypes.__file__)
+
+            provide("cuda_runtime", "libcudart.so.12")
+            for major in (12, 13):
+                for component, name in (("npp", "npps"), ("cublas", "cublas"),
+                                        ("cublas", "cublasLt"), ("nvjitlink", "nvJitLink")):
+                    provide(component, f"lib{name}.so.{major}")
+                provide("cufft", f"libcufft.so.{major - 1}")
+            provide("cu13", "libcupti.so.13")
+            automatic = isolated(script, root, "")
+            provide("cu13", "libcudart.so.13")
+            self.assertEqual(automatic, isolated(script, root, "12"))
+            current = isolated(script, root, "13")
+        for info, major in ((automatic, 12), (current, 13)):
+            for name in ("runtime", "cublas", "cublaslt", "npps", "cufft"):
+                self.assertTrue(info[name]["available"], info[name])
+                version = major - 1 if name == "cufft" else major
+                self.assertTrue(info[name]["soname"].endswith(f".so.{version}"))
+        self.assertFalse(automatic["cupti"]["available"])
+        self.assertEqual(automatic["cupti"]["soname"], "libcupti.so.12")
+        self.assertTrue(current["cupti"]["available"])
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux dynamic loading")
+    def test_major_only_keeps_discovered_paths(self):
+        import _ctypes
+
+        with tempfile.TemporaryDirectory() as root:
+            site = Path(root, "site-packages")
+            for major, part in ((12, "cuda_runtime"), (13, "cu13")):
+                lib = site / "nvidia" / part / "lib" / f"libcudart.so.{major}"
+                lib.parent.mkdir(parents=True)
+                lib.symlink_to(_ctypes.__file__)
+            result = isolated(
+                """
+                import json, sys
+                sys.path.insert(0, sys.argv[1])
+                import arvon as z
+                z.configure_cuda_libraries(major=12)
+                print(json.dumps(z.cuda_libraries("runtime")["runtime"]))
+                """,
+                site,
+            )
+        self.assertEqual(result["soname"], "libcudart.so.12")
+        self.assertEqual(result["source"], "directory")
+
     def test_selective_diagnostics(self):
         info = arvon.cuda_libraries("nvrtc", "curand", "nvrtc")
         self.assertEqual(set(info), {"nvrtc", "curand"})
@@ -115,7 +180,7 @@ class CudaLibraryTests(unittest.TestCase):
             info = isolated(
                 """
                 import sys, json, arvon as z
-                for options in (dict(policy="bad"), dict(directories=["relative"]),
+                for options in (dict(major=11), dict(policy="bad"), dict(directories=["relative"]),
                                 dict(policy="wheel_only"), dict(nvidia_root="bad")):
                     try:
                         z.configure_cuda_libraries(**options)
@@ -199,7 +264,7 @@ class CudaLibraryTests(unittest.TestCase):
             info = isolated(
                 """
                 import json, sys, arvon as z
-                z.configure_cuda_libraries(directories=sys.argv[1:])
+                z.configure_cuda_libraries(major=13, directories=sys.argv[1:])
                 print(json.dumps(z.cuda_libraries("curand", "cufft")))
                 """,
                 wheel,

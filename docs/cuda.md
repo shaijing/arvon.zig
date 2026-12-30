@@ -8,7 +8,7 @@ Python 接口见[流、事件、计算图和性能分析](cuda-control.md)以及
 
 ## 张量算子
 
-使用 `uv sync --extra cuda` 安装计算库。用 `arvon.cuda_libraries("cudnn", "cutensor", "npps")` 检查扩展符号。缺少所需库时调用会报错，显式 CUDA 请求不会改在 CPU 上计算。
+使用 `uv sync --extra cuda12` 或 `uv sync --extra cuda13` 安装对应版本的计算库。用 `arvon.cuda_libraries("cudnn", "cutensor", "npps")` 检查扩展符号。缺少所需库时调用会报错，显式 CUDA 请求不会改在 CPU 上计算。
 
 | 原语 | 使用的库 |
 |---|---|
@@ -115,7 +115,7 @@ assert y.sum(dim=1).cpu().tolist() == [18, 38]
 | `curand`、`cufft` | 伪随机数生成器、均匀和正态分布、实数和复数 FFT |
 | `cusparse`、`cusolver`、`cusolvermg` | CSR 稀疏矩阵与向量乘法、单精度 Cholesky 分解、多 GPU 设备选择 |
 | `cudnn`、`cutensor` | cuDNN 张量转换、二元运算、归约和后端描述符，cuTENSOR 一元运算与执行计划 |
-| `npps` | NPP 13 信号处理、绝对值和除法 |
+| `npps` | NPP 12/13 信号处理、绝对值和除法 |
 | `nccl` | 通信器初始化、分组调用、AllReduce、AllGather |
 | `cupti`、`cufile` | 时间戳、活动跟踪、文件和缓冲区注册、直接读写 |
 
@@ -132,20 +132,24 @@ for name, info in arvon.cuda_libraries("nvrtc", "cufft", "cudnn").items():
 
 ### 使用 NVIDIA wheel 或独立目录
 
-在 Linux x86_64 或 aarch64 上，运行 `uv sync --extra cuda` 安装全部已绑定的 CUDA 13 用户态库。
-只用矩阵乘法可选 `--extra cublas`，还需要 cuDNN 可选 `--extra cudnn`。若同时使用 NumPy，追加 `--extra numpy`。
+在 Linux x86_64 或 aarch64 上，运行 `uv sync --extra cuda12` 安装 CUDA 12.6 及以上的 12.x 用户态库，或运行 `uv sync --extra cuda13` 安装 CUDA 13。两组选项互斥。请使用与同一环境中 PyTorch 等框架一致的 CUDA 主版本，并确保系统驱动支持所选运行时。
+两组均包含 cuBLAS 和 cuDNN。若同时使用 NumPy，追加 `--extra numpy`。
 安装后可直接用 `.venv/bin/python` 检查可用性或创建 CUDA 张量。
 
 ```python
 import arvon
 
+# 需要固定主版本时，在首次查询或创建 CUDA 张量前开启下面一行。
+# arvon.configure_cuda_libraries(major=12)
 print(arvon.cuda_available())
-print(arvon.cuda_libraries("runtime", "cublas"))
+print(arvon.cuda_libraries("runtime", "cublas", "npps"))
 ```
 
 Python 扩展默认使用 `prefer_wheel`。导入时按 `sys.path` 顺序记录以 `site-packages` 或 `dist-packages` 结尾的绝对目录。首次请求各组件时才查找其中的 `nvidia/cu13/lib`、`nvidia/<组件>/lib` 和 `cutensor/lib`。普通脚本目录和相对路径不参与自动搜索。仅安装部分 wheel 时，缺少的组件分别回退到系统。独立 Zig 程序默认使用 `system`。
 
-需要覆盖自动搜索时，请在新进程中先调用一次 `configure_cuda_libraries`，再使用 `cuda_available()`、查询用户态库或创建 CUDA 张量。显式配置替换自动发现的目录。
+带不同 SONAME 的组件按运行时主版本选择。例如 CUDA 12 使用 `libcublas.so.12`、`libcufft.so.11` 与 `nvidia/npp/lib/libnpps.so.12`。查询这些组件也会尝试解析运行时。cuDNN 和 cuTENSOR 在两代工具包中使用相同 SONAME，加载器会检查库提供的 CUDA 构建版本，主版本不一致时报错。
+
+单独指定 `major=12` 或 `major=13` 会保留自动发现的目录。也可以指定 `policy="system", major=12`。若要从独立目录加载，请在新进程中先调用一次 `configure_cuda_libraries`，再使用 `cuda_available()`、查询用户态库或创建 CUDA 张量。显式配置替换自动发现的目录。
 
 ```python
 import arvon
@@ -157,7 +161,7 @@ arvon.configure_cuda_libraries(
 )
 ```
 
-- `arvon.configure_cuda_libraries(policy="system")` 只使用系统搜索路径，按组件尝试 CUDA 13 和 12 的候选 SONAME，再尝试无版本号的文件名。
+- `arvon.configure_cuda_libraries(policy="system")` 只使用系统搜索路径，未指定主版本时优先查找 CUDA 13 运行时，其次为 CUDA 12。主版本确定后，具有两套 SONAME 的组件只使用与之匹配的版本。
 - `prefer_wheel` 优先复用进程里已加载的同名库，其次查找配置目录。找不到候选文件才回退到系统。已找到的文件损坏时会报告加载错误。
 - `wheel_only` 要求配置目录提供带版本号的组件及加载器管理的依赖。同名库已从其他文件加载时会报错。NVRTC 还需要与它的主次版本匹配的 `libnvrtc-builtins.so`。库自身的其他依赖仍由系统动态链接器解析。
 - Driver 始终走系统路径。仅查询 `driver` 不锁定配置。显式配置成功或首次请求任一用户态库后，搜索策略固定。各库的加载结果和错误在进程内缓存，变更安装或路径后需重启进程。

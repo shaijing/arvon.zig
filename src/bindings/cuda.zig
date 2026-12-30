@@ -47,11 +47,17 @@ pub fn discoverWheelSites() void {
 }
 
 pub fn configure(_: Obj, args: Obj, kwargs: Obj) callconv(.c) Obj {
-    const keys = pyz.keywordNames(&.{ "policy", "nvidia_root", "directories" });
+    const keys = pyz.keywordNames(&.{ "policy", "nvidia_root", "directories", "major" });
     var policy: [*c]const u8 = "prefer_wheel";
     var root: [*c]const u8 = null;
     var dirs: Obj = null;
-    if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "|$szO:configure_cuda_libraries", &keys, &policy, &root, &dirs) == 0) return null;
+    var major: Obj = null;
+    if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "|$szOO:configure_cuda_libraries", &keys, &policy, &root, &dirs, &major) == 0) return null;
+    const toolkit: ?loader.Toolkit = if (major == null or major == &py._Py_NoneStruct) null else switch (py.PyLong_AsLong(major)) {
+        12 => .cuda12,
+        13 => .cuda13,
+        else => return if (py.PyErr_Occurred() != null) null else pyz.fail(py.PyExc_ValueError, "CUDA major must be 12 or 13"),
+    };
     const mode = std.meta.stringToEnum(loader.Policy, std.mem.span(policy)) orelse
         return pyz.fail(py.PyExc_ValueError, "expected system, prefer_wheel or wheel_only");
     if (dirs != null and py.PyType_IsSubtype(dirs.*.ob_type, &py.PyUnicode_Type) != 0)
@@ -63,7 +69,12 @@ pub fn configure(_: Obj, args: Obj, kwargs: Obj) callconv(.c) Obj {
     const paths = allocator.alloc([]const u8, @intCast(py.PyTuple_Size(items))) catch return py.PyErr_NoMemory();
     defer allocator.free(paths);
     for (paths, 0..) |*path, i| path.* = text(py.PyTuple_GetItem(items, @intCast(i))) orelse return null;
-    loader.configure(.{ .policy = mode, .nvidia_root = if (root != null) std.mem.span(root) else null, .directories = paths }) catch |err| return switch (err) {
+    loader.configure(.{
+        .major = toolkit,
+        .policy = mode,
+        .nvidia_root = if (root != null) std.mem.span(root) else null,
+        .directories = paths,
+    }) catch |err| return switch (err) {
         error.InvalidDirectory => pyz.fail(py.PyExc_ValueError, "expected absolute CUDA library directories"),
         error.MissingDirectory => pyz.fail(py.PyExc_ValueError, "wheel policies require nvidia_root or directories"),
         error.UnsupportedPlatform => pyz.fail(py.PyExc_RuntimeError, "CUDA loading requires Linux and libc"),

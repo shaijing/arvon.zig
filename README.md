@@ -179,7 +179,7 @@ assert (-out).sum().item() == 20
 - 默认根据输入的 Storage 选择设备。`backend="meta"` 只推断形状和 dtype，
   不执行数值计算，不能搭配 `out`，也不会检测除零等数据相关错误。
 - Linux 上可用 `arvon.cuda_available()` 检查 CUDA 运行时、cuBLAS 和 GPU。
-  使用 `uv sync --extra cuda` 安装[完整算子依赖](docs/cuda.md#张量算子)。
+  使用 `uv sync --extra cuda12` 或 `uv sync --extra cuda13` 安装[完整算子依赖](docs/cuda.md#张量算子)。
   CUDA 计算要求所有张量输入和 `out` 在同一张 GPU 上。先用 `.to("cuda")` 迁移输入。
   给 CPU 张量指定 `backend="cuda"` 会抛出 `ValueError`。
   同一 CUDA 设备上的张量直接使用显存，张量结果留在该设备。
@@ -574,15 +574,16 @@ assert c.base is None and c.strides == (8,)
 
 ## Zig CUDA 运行时
 
-Linux x86_64 和 aarch64 可按需安装 CUDA 13 用户态库。默认安装不包含 CUDA，NVIDIA 驱动由系统提供。
+Linux x86_64 和 aarch64 可按需安装 CUDA 12 或 13 用户态库。默认安装不包含 CUDA，NVIDIA 驱动由系统提供。
 
-| 开发环境安装命令 | 包含的组件 |
-|---|---|
-| `uv sync --extra cublas` | CUDA Runtime、cuBLAS、cuBLASLt 和 NVRTC，适用于张量矩阵乘法 |
-| `uv sync --extra cudnn` | `cublas` 组及 cuDNN |
-| `uv sync --extra cuda` | `cudnn` 组及其余已绑定的 CUDA 用户态库，包括 cuFFT、cuSOLVER、NCCL、NPP 和 cuTENSOR |
+根据环境选择一个 CUDA 主版本。两组都安装对应的 CUDA Runtime、cuBLAS、cuBLASLt、cuDNN、cuTENSOR、NPP 和其他已绑定的用户态库。
 
-也可用 `python -m pip install '.[cuda]'` 从源码安装。Python 扩展自动发现当前环境中的 CUDA wheel，按库优先使用已加载的兼容版本和 wheel，缺少的组件再从系统查找。安装后即可调用 `arvon.cuda_available()` 或创建 CUDA 张量。使用自定义目录或仅使用系统库时，请参考[加载策略](docs/cuda.md#使用-nvidia-wheel-或独立目录)。
+| CUDA 版本 | 开发环境 | 从源码安装 |
+|---|---|---|
+| 12.x（12.6 起） | `uv sync --extra cuda12` | `python -m pip install '.[cuda12]'` |
+| 13.x | `uv sync --extra cuda13` | `python -m pip install '.[cuda13]'` |
+
+多版本共存时可在首次 CUDA 调用前执行 `arvon.configure_cuda_libraries(major=12)`。Python 扩展自动发现当前环境中的 CUDA wheel，按库优先使用已加载的兼容版本和 wheel，缺少的组件再从系统查找。安装后即可调用 `arvon.cuda_available()` 或创建 CUDA 张量。使用自定义目录或仅使用系统库时，请参考[加载策略](docs/cuda.md#使用-nvidia-wheel-或独立目录)。
 
 通过 `@import("arvon").cuda` 创建流、记录事件、分配页锁定主机内存，或用 NVRTC 编译 CUDA C++ 并加载自定义内核。
 Linux 下按需加载 17 个 CUDA 动态库。Python 可用 `arvon.cuda_libraries("nvrtc", "cufft")` 检查指定组件，

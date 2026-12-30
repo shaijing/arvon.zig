@@ -251,7 +251,7 @@ pub const Cutensor = struct {
     cutensorPermute: *const fn (Handle, Handle, Const, Const, Handle, Stream) callconv(.c) Status,
 };
 
-// NPP 13 uses size_t lengths and a by-value stream context.
+// NPP in CUDA 12.6+ and 13 uses size_t lengths and a by-value stream context.
 pub const NppContext = extern struct {
     stream: Stream,
     device: c_int,

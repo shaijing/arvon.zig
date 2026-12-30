@@ -7,7 +7,9 @@ const Handle = *anyopaque;
 const Name = [:0]const u8;
 
 pub const Policy = enum { system, prefer_wheel, wheel_only };
+pub const Toolkit = enum(u8) { cuda12 = 12, cuda13 = 13 };
 pub const Config = struct {
+    major: ?Toolkit = null,
     policy: Policy = .system,
     nvidia_root: ?[]const u8 = null,
     directories: []const []const u8 = &.{},
@@ -68,12 +70,17 @@ pub const LibraryId = enum {
             .nccl => Names.init("nccl", "2", null),
             .cutensor => Names.init("cutensor", "2", null),
             .cupti => Names.init("cupti", "13", "12"),
-            .npps => Names.init("npps", "13", null),
+            .npps => Names.init("npps", "13", "12"),
             .cufile => Names.init("cufile", "0", null),
         };
     }
 
     pub fn soname(id: LibraryId) Name {
+        const slot = &registry.slots[@backingInt(id)];
+        if (slot.done.load(.acquire)) {
+            if (slot.value) |lib| return lib.name else |_| {}
+            if (slot.attempted) |name| return name;
+        }
         return id.names().current;
     }
 
@@ -153,6 +160,7 @@ const Slot = struct {
     mutex: Mutex = .{},
     done: std.atomic.Value(bool) = .init(false),
     value: Error!Loaded = undefined,
+    attempted: ?Name = null,
     message: [512:0]u8 = @splat(0),
 
     fn fail(self: *Slot, err: Error, comptime format: []const u8, args: anytype) Error {
@@ -180,7 +188,7 @@ pub fn preferWheelSites(sites: []const []const u8) ConfigError!void {
 }
 
 fn addNvidiaDirs(allocator: std.mem.Allocator, dirs: *std.ArrayList([]const u8), root: []const u8) !void {
-    const components = [_][]const u8{ "cu13", "cuda_runtime", "cublas", "cuda_nvrtc", "nvjitlink", "curand", "cufft", "cusparse", "cusolver", "cudnn", "nccl", "cutensor", "cuda_cupti", "cufile" };
+    const components = [_][]const u8{ "cu13", "cuda_runtime", "cublas", "cuda_nvrtc", "nvjitlink", "curand", "cufft", "cusparse", "cusolver", "cudnn", "nccl", "cutensor", "cuda_cupti", "cufile", "npp" };
     for (components) |part| try dirs.append(allocator, try std.fmt.allocPrint(allocator, "{s}/{s}/lib", .{ root, part }));
 }
 
@@ -189,6 +197,12 @@ fn install(config: Config, default_sites: ?[]const []const u8) ConfigError!void 
     _ = std.c.pthread_mutex_lock(&registry.config_mutex);
     defer _ = std.c.pthread_mutex_unlock(&registry.config_mutex);
     if (registry.frozen or (default_sites != null and registry.paths != null)) return error.AlreadyInitialized;
+    // Pinning just the toolkit keeps Python's automatically discovered sites.
+    if (config.major != null and config.policy == .prefer_wheel and config.nvidia_root == null and config.directories.len == 0) {
+        registry.major = config.major;
+        registry.frozen = true;
+        return;
+    }
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     errdefer arena.deinit();
     const allocator = arena.allocator();
@@ -214,6 +228,7 @@ fn install(config: Config, default_sites: ?[]const []const u8) ConfigError!void 
     registry.paths = arena;
     registry.dirs = dirs.items;
     registry.policy = config.policy;
+    registry.major = config.major;
     registry.frozen = default_sites == null;
 }
 
@@ -247,6 +262,7 @@ fn lastError() []const u8 {
 const Registry = struct {
     config_mutex: Mutex = .{},
     frozen: bool = false,
+    major: ?Toolkit = null,
     policy: Policy = .system,
     paths: ?std.heap.ArenaAllocator = null,
     dirs: []const []const u8 = &.{},
@@ -263,27 +279,38 @@ const Registry = struct {
                     self.frozen = true;
                     _ = std.c.pthread_mutex_unlock(&self.config_mutex);
                 }
-                slot.value = self.load(id, slot);
+                slot.value = self.loadChecked(id, slot);
                 slot.done.store(true, .release);
             }
         }
         if (slot.value) |*loaded| return loaded else |err| return err;
     }
 
-    /// A cuBLAS loaded on behalf of a CUDA 12 runtime must not take the
-    /// machine's preferred CUDA 13 SONAME, or vice versa.
+    /// The runtime slot has no dependencies. Resolve it first even for a
+    /// selective diagnostic, without initializing a GPU or loading the driver.
+    fn runtimeMajor(self: *Registry) ?Toolkit {
+        const rt = self.get(.runtime) catch return null;
+        if (std.mem.endsWith(u8, rt.name, ".12")) return .cuda12;
+        if (std.mem.endsWith(u8, rt.name, ".13")) return .cuda13;
+        const version = rt.lookup(*const fn (*c_int) callconv(.c) c_int, "cudaRuntimeGetVersion") orelse return null;
+        var encoded: c_int = 0;
+        if (version(&encoded) != 0) return null;
+        return switch (@divTrunc(encoded, 1000)) {
+            12 => .cuda12,
+            13 => .cuda13,
+            else => null,
+        };
+    }
+
     fn candidates(self: *Registry, id: LibraryId) [2]?Name {
         const ns = id.names();
-        if (id == .cublas or id == .cublaslt) {
-            const runtime = &self.slots[@backingInt(LibraryId.runtime)];
-            if (runtime.done.load(.acquire)) {
-                if (runtime.value) |rt| {
-                    if (std.mem.endsWith(u8, rt.name, ".12")) return .{ ns.previous, null };
-                    if (std.mem.endsWith(u8, rt.name, ".13")) return .{ ns.current, null };
-                } else |_| {}
-            }
-        }
-        return .{ ns.current, ns.previous };
+        if (ns.previous == null) return .{ ns.current, null };
+        // NVRTC and other standalone libraries can work without libcudart.
+        const toolkit = self.major orelse if (id != .runtime) self.runtimeMajor() else null;
+        return switch (toolkit orelse return .{ ns.current, ns.previous }) {
+            .cuda12 => .{ ns.previous, null },
+            .cuda13 => .{ ns.current, null },
+        };
     }
 
     fn preload(self: *Registry, id: LibraryId, slot: *Slot) Error!void {
@@ -319,6 +346,25 @@ const Registry = struct {
         return null;
     }
 
+    // cuDNN and cuTENSOR wheels for different CUDA toolkits share a
+    // SONAME. Check the vendor's build version before exposing the handle.
+    fn loadChecked(self: *Registry, id: LibraryId, slot: *Slot) Error!Loaded {
+        const lib = try self.load(id, slot);
+        const symbol: Name = switch (id) {
+            .cudnn => "cudnnGetCudartVersion",
+            .cutensor => "cutensorGetCudartVersion",
+            else => return lib,
+        };
+        const expected = self.major orelse self.runtimeMajor() orelse return lib;
+        const version = lib.lookup(*const fn () callconv(.c) usize, symbol) orelse return lib;
+        const actual = version() / 1000;
+        if (actual != @backingInt(expected)) {
+            _ = std.c.dlclose(lib.handle);
+            return slot.fail(error.ConflictingLibrary, "{s} built for CUDA {d}, expected CUDA {d}", .{ lib.name, actual, @backingInt(expected) });
+        }
+        return lib;
+    }
+
     fn load(self: *Registry, id: LibraryId, slot: *Slot) Error!Loaded {
         if (id == .driver) {
             for ([_]Name{ "libcuda.so.1", "/usr/lib/wsl/lib/libcuda.so.1", "libcuda.so" }) |name|
@@ -326,6 +372,7 @@ const Registry = struct {
             return slot.fail(error.LibraryUnavailable, "CUDA driver unavailable ({s})", .{lastError()});
         }
         const versions = self.candidates(id);
+        slot.attempted = versions[0];
         if (self.policy != .system) {
             if (self.policy == .prefer_wheel) {
                 for (versions) |maybe| {
@@ -349,7 +396,10 @@ const Registry = struct {
                 return slot.fail(error.LibraryUnavailable, "{s} missing from configured directories", .{versions[0].?});
         }
         for (versions) |maybe| if (system(maybe orelse continue)) |lib| return lib;
-        if (system(id.names().plain)) |lib| return lib;
+        // An unversioned symlink can point to the other toolkit.
+        if (versions[1] != null or id.names().previous == null) {
+            if (system(id.names().plain)) |lib| return lib;
+        }
         return slot.fail(error.LibraryUnavailable, "{s} unavailable ({s})", .{ versions[0].?, lastError() });
     }
 

@@ -17,7 +17,7 @@ const methods = ops[0..ops.len].* ++ @import("bindings/cuda_control.zig").method
     pyz.keywords("explain", tensor.Ops.explain, 0, "Inspect operator and kernel selection without executing."),
     pyz.noArgs("_primitives", primitives.primitives, "Return the native primitive descriptors."),
     .{ .ml_name = "cuda_libraries", .ml_meth = cuda.libraries, .ml_flags = py.METH_VARARGS, .ml_doc = "Probe named CUDA libraries, or all registered components if no names are given." },
-    pyz.keywords("configure_cuda_libraries", cuda.configure, 0, "Override automatic CUDA wheel discovery before the first user-space probe."),
+    pyz.keywords("configure_cuda_libraries", cuda.configure, 0, "Select CUDA major 12 or 13 and library search paths before the first user-space probe."),
     pyz.keywords("configure_cuda_allocator", memory.configureCudaAllocator, 0, "Select native or cudaMallocAsync allocation."),
     pyz.keywords("cuda_can_access_peer", memory.cudaCanAccessPeer, 0, "Check peer memory access."),
     pyz.unaryMethod("set_float32_matmul_precision", binding.setMatmulPrecision, "Select float32 matrix multiplication precision."),
