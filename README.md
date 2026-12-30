@@ -816,6 +816,30 @@ PYTHONPATH=python uv run --no-project --python .venv/bin/python \
   缺少内置 BF16 类型的 NumPy，比较 Arvon 和 PyTorch。
 - `--threads 4` 为 Arvon、BLAS 和 PyTorch 请求 4 个线程，`-r 5` 设置为 5 轮。
 
+### CUDA 矩阵乘法基准
+
+`benchmarks/bench_cuda_matmul.py` 对比 Arvon 和 PyTorch 的 CUDA 矩阵乘法。
+在安装了 CUDA 版 PyTorch 的 Python 3.14 环境中运行，建议使用空闲 GPU。
+
+```sh
+zig build -Doptimize=ReleaseFast
+PYTHONPATH=python python benchmarks/bench_cuda_matmul.py
+PYTHONPATH=python python benchmarks/bench_cuda_matmul.py --dtype float16 --sizes 1024 2048 4096
+PYTHONPATH=python python benchmarks/bench_cuda_matmul.py --precision high --layout NT --mode alloc
+PYTHONPATH=python python benchmarks/bench_cuda_matmul.py --sizes 1024x4096x1024 512x4096x1024 256x4096x2048 128x8192x512
+```
+
+两边使用相同的随机输入，计时前通过 DLPack 复制到各自持有的显存并校验输出。
+默认使用 GPU 0、float32、`highest` 精度和复用输出的 `out` 模式。
+`--precision high` 允许 FP32 使用 TF32。`--sizes`、`--dtype`、`--layout`
+和 `--mode` 与 CPU 基准含义相同。
+
+每个形状分别预热 10 次，自动选择每轮调用次数，交替执行 7 轮。
+用 `--device`、`--warmup`、`--iterations` 和 `-r` 调整这些参数。
+同一默认流上的 CUDA Event 测量整轮耗时，包含提交间隙，排除准备和校验。
+输出每次调用耗时的中位数（微秒）、TFLOP/s 和两边耗时之比。
+`Torch/Arvon` 大于 1 表示 Arvon 更快。
+
 ## 打包与安装
 
 setuptools 根据 `MANIFEST.in` 将 Zig 源码打入源码包，再通过 `setup.py` 调用 Zig 构建原生 wheel。

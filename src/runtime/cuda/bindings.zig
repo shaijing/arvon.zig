@@ -155,6 +155,7 @@ pub const CublasLt = struct {
     cublasLtMatmulDescSetAttribute: *const fn (Handle, c_int, Const, usize) callconv(.c) Status,
     cublasLtMatmulPreferenceCreate: Create,
     cublasLtMatmulPreferenceDestroy: Destroy,
+    cublasLtMatmulPreferenceSetAttribute: *const fn (Handle, c_int, Const, usize) callconv(.c) Status,
     cublasLtMatmulAlgoGetHeuristic: *const fn (Handle, Handle, Handle, Handle, Handle, Handle, Handle, c_int, Handle, *c_int) callconv(.c) Status,
     cublasLtMatmul: *const fn (Handle, Handle, Const, Const, Handle, Const, Handle, Const, Const, Handle, Handle, Handle, ?Const, ?Handle, usize, Stream) callconv(.c) Status,
 };

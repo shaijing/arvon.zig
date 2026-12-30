@@ -1,6 +1,7 @@
 """Precision, vendor dispatch and stream-aware DLPack interchange."""
 
 import unittest
+from array import array
 from concurrent.futures import ThreadPoolExecutor
 
 import arvon as z
@@ -49,6 +50,35 @@ class Execution(unittest.TestCase):
                 self.assertEqual(result.tolist(), [[14, 38], [38, 126], [62, 214]])
         z.empty_cache()
         self.assertEqual((x @ y).tolist(), result.tolist())
+
+    def test_rectangular_workspace_lifetime(self):
+        # Long contractions can select split-K. The exact algorithm and byte
+        # count depend on the device, driver and cuBLASLt release.
+        m, k, n = 128, 8192, 512
+
+        def ones(rows, cols):
+            data = array("f", [1]) * (rows * cols)
+            return z.Tensor.from_buffer(data).view(rows, cols).cuda()
+
+        x, y, out = ones(m, k), ones(k, n), ones(m, n)
+        streams = [z.cuda.Stream(), z.cuda.Stream()]
+        before = z.cuda.memory_stats()["allocated_bytes"]
+        for stream in streams:
+            with z.cuda.stream(stream):
+                z.matmul(x, y, out=out)
+        self.assertEqual(z.cuda.memory_stats()["allocated_bytes"], before)
+        self.assertEqual(out[-1, -1], k)
+
+        graph = z.cuda.CUDAGraph()
+        with z.cuda.graph(graph, stream=streams[1]):
+            z.matmul(x, y, out=out)
+        z.cuda.empty_cache()
+        with z.cuda.stream(streams[0]):
+            x.fill_(2)
+            out.zero_()
+            graph.replay()
+        self.assertEqual(out[0, 0], 2 * k)
+        self.assertEqual(out[-1, -1], 2 * k)
 
     def test_dlpack_streams(self):
         x = z.Tensor([[1, 2], [3, 4]], "float32").cuda()

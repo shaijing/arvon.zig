@@ -1,5 +1,5 @@
-//! Column-major cuBLASLt plans. Keep the zero-workspace heuristic and
-//! immutable layouts with the leased handle, including across graph capture.
+//! Cache column-major layouts and algorithms. Workspaces are stream-ordered
+//! scratch allocations, never pointers owned by the cached plan.
 const cuda = @import("../../runtime/cuda.zig");
 const allocator = @import("../../allocator.zig").allocator;
 const Api = cuda.bindings.CublasLt;
@@ -20,6 +20,11 @@ pub const Key = struct {
     compute: cuda.bindings.Compute,
 };
 
+// Match the observed cuBLAS search budget on Ada. Allocate only the bytes
+// required by the chosen algorithm, often just a few split-K counters.
+const workspace_limit: u64 = 8 * 1024 * 1024 + 128 * 1024;
+const max_workspace_bytes = 1; // CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES
+
 const Heuristic = extern struct {
     algorithm: [8]u64,
     workspace: usize,
@@ -32,7 +37,20 @@ const Plan = struct {
     a: Handle,
     b: Handle,
     c: Handle,
-    result: Heuristic,
+    preferred: Heuristic,
+    fallback: ?Heuristic,
+
+    fn search(self: *const Plan, api: *const Api, handle: Handle, pref: Handle, budget: u64) ?Heuristic {
+        if (api.cublasLtMatmulPreferenceSetAttribute(pref, max_workspace_bytes, &budget, @sizeOf(u64)) != 0) return null;
+        var candidates: [8]Heuristic = undefined;
+        var count: c_int = 0;
+        if (api.cublasLtMatmulAlgoGetHeuristic(handle, self.desc, self.a, self.b, self.c, self.c, pref, candidates.len, &candidates, &count) != 0 or count <= 0 or count > candidates.len) return null;
+        // The library ranks candidates by estimated execution time.
+        for (candidates[0..@intCast(count)]) |candidate| {
+            if (candidate.state == 0 and candidate.workspace <= budget) return candidate;
+        }
+        return null;
+    }
 
     fn layout(api: *const Api, key: Key, rows: c_int, cols: c_int, ld: c_int, trans: c_int) !Handle {
         var matrix: Handle = undefined;
@@ -55,8 +73,11 @@ const Plan = struct {
         var pref: Handle = undefined;
         if (api.cublasLtMatmulPreferenceCreate(&pref) != 0) return error.Unsupported;
         defer _ = api.cublasLtMatmulPreferenceDestroy(pref);
-        var count: c_int = 0;
-        if (api.cublasLtMatmulAlgoGetHeuristic(handle, plan.desc, plan.a, plan.b, plan.c, plan.c, pref, 1, &plan.result, &count) != 0 or count != 1 or plan.result.state != 0 or plan.result.workspace != 0) return error.Unsupported;
+        plan.preferred = plan.search(api, handle, pref, workspace_limit) orelse
+            plan.search(api, handle, pref, 0) orelse return error.Unsupported;
+        // Graph replay cannot depend on memory returned to the allocator after
+        // capture. Prepare the zero-workspace variant during eager warmup.
+        plan.fallback = if (plan.preferred.workspace == 0) null else plan.search(api, handle, pref, 0);
         return plan;
     }
 };
@@ -85,7 +106,20 @@ pub fn tryRun(scope: cuda.Scope, key: Key, a: [*]const u8, b: [*]const u8, c: [*
         break :blk plan;
     };
     const plan: *const Plan = @ptrCast(@alignCast(raw));
-    if (api.cublasLtMatmul(lease.handle.*, plan.desc, alpha, a, plan.a, b, plan.b, beta, c, plan.c, c, plan.c, &plan.result.algorithm, null, 0, lease.stream.handle) != 0) {
+    var choice = &plan.preferred;
+    var scratch: ?cuda.memory.Block = null;
+    defer if (scratch) |block| block.release();
+    if (choice.workspace != 0) {
+        if (!cuda.isCapturing()) {
+            scratch = cuda.memory.Block.allocate(scope, choice.workspace) catch |err| switch (err) {
+                error.OutOfMemory => null,
+                else => return err,
+            };
+        }
+        if (scratch == null) choice = if (plan.fallback) |*fallback| fallback else return false;
+    }
+    const workspace = if (scratch) |block| block.ptr else null;
+    if (api.cublasLtMatmul(lease.handle.*, plan.desc, alpha, a, plan.a, b, plan.b, beta, c, plan.c, c, plan.c, &choice.algorithm, workspace, choice.workspace, lease.stream.handle) != 0) {
         keep = false;
         return error.CudaFailure;
     }
