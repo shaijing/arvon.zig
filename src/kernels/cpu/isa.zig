@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const cpu = builtin.cpu;
 const avx512 = builtin.zig_backend == .stage2_llvm and cpu.arch.isX86() and cpu.has(.x86, .avx512f);
 pub const has_avx2 = cpu.arch.isX86() and cpu.has(.x86, .avx2);
+pub const arrow_lake_s = has_avx2 and cpu.has(.x86, .fma) and std.mem.eql(u8, cpu.model.name, "arrowlake_s");
 pub const has_bf16 = avx512 and cpu.has(.x86, .avx512bf16);
 
 pub inline fn mulAdd(a: anytype, b: @TypeOf(a), c: @TypeOf(a)) @TypeOf(a) {

@@ -6,7 +6,7 @@ extension for the host CPU before measuring. Keep input construction
 outside timed loops unless conversion is the cost you want to measure.
 
 ```sh
-zig build -Doptimize=ReleaseFast
+zig build -Doptimize=ReleaseFast -Dcpu=native
 ```
 
 | Question | Where to start |
@@ -212,7 +212,8 @@ Defaults are 32 KiB L1, 512 KiB L2, and no L3 constraint.
 ### Threads and shared packing
 
 `ARVON_NUM_THREADS` caps Arvon worker threads including the caller.
-The default is 8 and the maximum is 32. Set it to 1 to run serially.
+The usual default is 8. Large GEMMs on Arrow Lake-S can use more cores
+by default, as described below. The maximum is 32. Set it to 1 to run serially.
 Previously created idle threads remain available. Large elementwise
 operations and matrix multiplication share a [worker pool](../src/kernels/cpu/pool.zig).
 Workers start on demand, spin briefly before sleeping, and exit at
@@ -224,6 +225,24 @@ caller and prefers whole matrices when enough batches exist. It groups
 tiny consecutive matrices or splits larger ones by rows or columns to
 limit repeated packing. Workers can take remaining tasks from other
 queues. One worker accumulates each output tile over the entire K axis.
+
+On Linux, a build targeting Intel Arrow Lake-S (`-Dcpu=native` on that
+host) defaults to the available physical cores for eligible FP32 and
+FP64 products. This requires both performance and efficiency cores in
+the caller's CPU affinity mask, a single matrix pair, M and N at least
+256, K at least 128, and `M × N × K >= 256³`. The left matrix must have
+unit stride along rows or the contraction axis.
+
+When the thread count exceeds the number of available performance cores,
+these products use a fixed two-dimensional grid of output tiles instead
+of online tuning. Faster cores can pick up extra tiles. Transposed left
+matrices use wider tiles to reuse packed rows. For left matrices with
+contiguous rows and a row stride of at least 16 KiB divisible by 4 KiB,
+the scheduler assigns adjacent tiles to different workers so they can
+reuse the same rows in the shared cache. Workers pack contiguous right
+panels locally and can share strided panels. Setting
+`ARVON_NUM_THREADS` to the performance core count or less keeps the
+standard schedule.
 
 - [Shared packing](../src/kernels/cpu/panels.zig) lets workers read the
   same packed right matrix. A fully broadcast right matrix needs one
@@ -298,6 +317,16 @@ square product, run the following with the comparison packages installed.
 ```sh
 ARVON_BLAS=off PYTHONPATH=python python benchmarks/bench_matmul.py \
     --library arvon --threads 8 --sizes 512x1024x1 1x1024x512 512x1024x7 1024
+```
+
+To compare native Zig with pthread OpenBLAS on a 24-core host, run
+each backend in a fresh process with the same thread count.
+
+```sh
+for backend in off pthread; do
+    ARVON_BLAS=$backend PYTHONPATH=python python benchmarks/bench_matmul.py \
+        --library arvon --threads 24 --sizes 256 512 1024 1536 2048
+done
 ```
 
 ### CUDA benchmark

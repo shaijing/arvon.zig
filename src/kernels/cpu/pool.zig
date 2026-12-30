@@ -8,20 +8,22 @@ const allocator = @import("../../allocator.zig").allocator;
 pub const Error = error{ Overflow, DivisionByZero, InvalidOperation };
 pub const Work = *const fn (context: *const anyopaque, worker: usize, start: usize, end: usize) Error!void;
 pub const max_threads = 32;
+const Mode = enum { static, dynamic, cyclic };
 const Atomic = std.atomic.Value;
 const io = std.Io.Threaded.global_single_threaded.io();
 
-// Each worker first consumes its own contiguous queue. Idle workers can
+// Each worker first consumes its own queue. Idle workers can
 // claim remaining units from any other queue without moving or copying data.
 const Range = struct {
     next: Atomic(usize) align(64),
     end: usize,
+    step: usize = 1,
     failure: ?Error = null,
 
     fn claim(self: *Range) ?usize {
         var i = self.next.load(.monotonic);
         while (i < self.end) {
-            i = self.next.cmpxchgWeak(i, i + 1, .monotonic, .monotonic) orelse return i;
+            i = self.next.cmpxchgWeak(i, i +| self.step, .monotonic, .monotonic) orelse return i;
         }
         return null;
     }
@@ -172,9 +174,9 @@ pub const Submission = struct {
         if (self.pid) |pid| owner.store(pid, .release) else self.local.clear();
     }
 
-    pub fn dynamic(self: *const Submission, n: usize, count: usize, context: *const anyopaque, run: Work) Error!void {
+    pub fn submit(self: *const Submission, n: usize, count: usize, mode: Mode, context: *const anyopaque, run: Work) Error!void {
         if (builtin.single_threaded or count == 1 or self.pid == null) return run(context, 0, 0, n);
-        return dispatchLocked(n, count, context, run, true);
+        return dispatchLocked(n, count, context, run, mode);
     }
 };
 
@@ -194,21 +196,21 @@ pub fn shutdown() callconv(.c) void {
     live = 0;
 }
 
-pub fn dispatch(n: usize, count: usize, context: *const anyopaque, run: Work, steal: bool) Error!void {
+pub fn dispatch(n: usize, count: usize, context: *const anyopaque, run: Work, mode: Mode) Error!void {
     std.debug.assert(count > 0 and count <= max_threads and (count == 1 or count <= n));
     if (builtin.single_threaded or count == 1) return run(context, 0, 0, n);
     const pid = acquire() orelse return run(context, 0, 0, n);
     defer owner.store(pid, .release);
-    return dispatchLocked(n, count, context, run, steal);
+    return dispatchLocked(n, count, context, run, mode);
 }
 
-fn dispatchLocked(n: usize, count: usize, context: *const anyopaque, run: Work, steal: bool) Error!void {
+fn dispatchLocked(n: usize, count: usize, context: *const anyopaque, run: Work, mode: Mode) Error!void {
     var batch = Batch{
         .run = run,
         .context = context,
         .layout = topology.current().*,
         .count = count,
-        .steal = steal,
+        .steal = mode != .static,
     };
     while (live + 1 < count) : (live += 1) {
         const worker = &workers[live];
@@ -218,6 +220,10 @@ fn dispatchLocked(n: usize, count: usize, context: *const anyopaque, run: Work, 
     const span = n / count;
     var start: usize = 0;
     for (batch.ranges[0..count], 0..) |*range, i| {
+        if (mode == .cyclic) {
+            range.* = .{ .next = .init(i), .end = n, .step = count };
+            continue;
+        }
         const end = start + span + @as(usize, @intFromBool(i < n % count));
         range.* = .{ .next = .init(start), .end = end };
         start = end;
@@ -230,6 +236,18 @@ fn dispatchLocked(n: usize, count: usize, context: *const anyopaque, run: Work, 
     batch.execute(0);
     for (active) |*w| w.wait();
     for (batch.ranges[0..count]) |*range| if (range.failure) |err| return err;
+}
+
+test "cyclic queues visit every unit once with an uneven final round" {
+    defer shutdown();
+    const Probe = struct {
+        var visits: [97]Atomic(usize) = @splat(.init(0));
+        fn record(_: *const anyopaque, _: usize, start: usize, end: usize) Error!void {
+            for (visits[start..end]) |*v| _ = v.fetchAdd(1, .monotonic);
+        }
+    };
+    try dispatch(Probe.visits.len, 4, &Probe.visits, Probe.record, .cyclic);
+    for (&Probe.visits) |*v| try std.testing.expectEqual(1, v.load(.monotonic));
 }
 
 test "an idle worker can empty other ranges without moving their scratch indices" {

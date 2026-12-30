@@ -33,12 +33,20 @@ pub fn run(comptime T: type, plan: *const Plan, inputs: [2][*]const u8, out: [*]
     const K = Kernel(Acc, lanes, isa.has_bf16 and T == @import("../../bfloat16.zig").BFloat16);
     // A strided contraction axis is gathered once per block, then reused
     // by every column panel. Contiguous full-precision rows stream directly.
-    const pack_a = low or plan.left_step != @sizeOf(T);
+    const left: Schedule.Left = if (low)
+        .pack
+    else if (plan.left_step == @sizeOf(T))
+        .stream
+    else if (plan.row_step == @sizeOf(T))
+        .transpose
+    else
+        .pack;
+    const pack_a = left != .stream;
     const dense = small.eligible(T, plan);
     const batches = plan.left.len();
     var direct = dense and @max(plan.rows, plan.cols, plan.inner) <= @as(usize, if (T == f64) 128 else 192);
-    var schedule = Schedule.init(batches, plan.rows, plan.cols, plan.inner, K.nr, pack_a, direct);
-    const trial = if (dense) tune.begin(plan, schedule.workers, direct) else tune.Trial{};
+    var schedule = Schedule.init(batches, plan.rows, plan.cols, plan.inner, K.nr, left, direct);
+    const trial = if (dense and !schedule.isGrid()) tune.begin(plan, schedule.workers, direct) else tune.Trial{};
     if (trial.choice == .opposite_axis) schedule = schedule.alternate(batches, plan.rows, plan.cols, K.nr);
     if (trial.choice == .pack_rhs) direct = false;
     if (!low and direct and schedule.workers == 1) {
@@ -47,7 +55,7 @@ pub fn run(comptime T: type, plan: *const Plan, inputs: [2][*]const u8, out: [*]
         return true;
     }
     const blocks = cache.blocks(K.nr * @sizeOf(Acc), @sizeOf(Acc));
-    const mc = @min(if (low) blocks.halfRows() else blocks.mc, plan.rows);
+    const mc = @min(if (low) blocks.halfRows() else blocks.mc, plan.rows, schedule.tile_rows);
     const nc = if (low)
         @min(256, plan.cols)
     else if (pack_a or direct)
@@ -83,7 +91,10 @@ pub fn run(comptime T: type, plan: *const Plan, inputs: [2][*]const u8, out: [*]
         .scratch = scratch,
         .scratch_len = scratch_len,
     };
-    submission.dynamic(schedule.units, count, &job, Job(T, K).execute) catch unreachable;
+    // With large page-aligned row strides, consecutive workers should
+    // share the same left rows instead of streaming disjoint regions.
+    const cyclic = schedule.isGrid() and !pack_a and plan.row_step >= 16 * 1024 and @rem(plan.row_step, 4096) == 0;
+    submission.submit(schedule.units, count, if (cyclic) .cyclic else .dynamic, &job, Job(T, K).execute) catch unreachable;
     if (!contended) trial.finish();
     return true;
 }
@@ -110,24 +121,19 @@ fn Job(comptime T: type, comptime K: type) type {
             const self: *const @This() = @ptrCast(@alignCast(raw));
             const p = self.plan;
             var unit = first * self.schedule.batch_grain;
-            const end_unit = @min(stop *| self.schedule.batch_grain, p.left.len() * self.schedule.stripes);
+            const end_unit = @min(stop *| self.schedule.batch_grain, p.left.len() * self.schedule.tiles);
             const scratch = self.scratch[worker * self.scratch_len ..][0..self.scratch_len];
-            while (unit < end_unit) {
-                const batch = unit / self.schedule.stripes;
-                const offset = unit % self.schedule.stripes;
-                const take = @min(end_unit - unit, self.schedule.stripes - offset);
-                const start = offset * self.schedule.grain;
-                const end = (offset + take) * self.schedule.grain;
-                const row_end = if (self.schedule.by_col) p.rows else @min(end, p.rows);
-                const col_end = if (self.schedule.by_col) @min(end, p.cols) else p.cols;
-                var row: usize = if (self.schedule.by_col) 0 else start;
+            while (unit < end_unit) : (unit += 1) {
+                const at = self.schedule.origin(unit);
+                const row_end = @min(p.rows, at.row + self.schedule.tile_rows);
+                const col_end = @min(p.cols, at.col + self.schedule.tile_cols);
+                var row = at.row;
                 while (row < row_end) : (row += self.mc) {
-                    var col: usize = if (self.schedule.by_col) start else 0;
+                    var col = at.col;
                     while (col < col_end) : (col += self.nc) {
-                        self.block(batch, row, col, @min(self.mc, row_end - row), @min(self.nc, col_end - col), scratch);
+                        self.block(at.batch, row, col, @min(self.mc, row_end - row), @min(self.nc, col_end - col), scratch);
                     }
                 }
-                unit += take;
             }
         }
 
@@ -347,7 +353,7 @@ test "shared right panels are padded, batch-specific and bounded" {
     const scalar = Layout.vector(.float32, 1);
     const left = scalar.broadcastTo(&.{ 2, 96, 3 }, null).?;
     const plan = try Plan.init(left, right, null);
-    const schedule = Schedule{ .workers = 4, .by_col = false, .grain = 24, .stripes = 4, .units = 8 };
+    const schedule = Schedule{ .workers = 4, .tile_rows = 24, .tile_cols = 17, .across = 1, .tiles = 4, .units = 8 };
     const shared = Packed.prepare(&submission, &plan, std.mem.sliceAsBytes(&values).ptr, schedule, 96, false) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(f32, 48), shared.at(0, 16, 0)[0]);
     try std.testing.expectEqual(@as(f32, 99), shared.at(1, 16, 0)[0]);

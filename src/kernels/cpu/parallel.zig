@@ -18,8 +18,12 @@ pub fn threadCount(n: usize) usize {
 }
 
 pub fn workerCount(work: usize, per_worker: usize) usize {
+    return workerCountWithDefault(work, per_worker, 8);
+}
+
+pub fn workerCountWithDefault(work: usize, per_worker: usize, default: usize) usize {
     if (builtin.single_threaded or work / per_worker < 2) return 1;
-    var cap: usize = 8;
+    var cap = @min(default, max_threads);
     if (builtin.link_libc) {
         if (std.c.getenv("ARVON_NUM_THREADS")) |raw| {
             const limit = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 0;
@@ -35,13 +39,13 @@ pub fn forRange(n: usize, context: *const anyopaque, run: Work) Error!void {
 }
 
 pub fn partition(n: usize, count: usize, context: *const anyopaque, run: Work) Error!void {
-    return pool.dispatch(n, count, context, run, false);
+    return pool.dispatch(n, count, context, run, .static);
 }
 
 /// Distribute indivisible units among per-worker queues, with stealing.
 /// A single-threaded submission processes the entire interval at once.
 pub fn dynamic(n: usize, count: usize, context: *const anyopaque, run: Work) Error!void {
-    return pool.dispatch(n, count, context, run, true);
+    return pool.dispatch(n, count, context, run, .dynamic);
 }
 
 test "worker slices cover the tail and join even on failure" {

@@ -194,6 +194,29 @@ class GemmTests(unittest.TestCase):
                         self.assertIs(arvon.matmul(a, b, out=out), out)
                         self.assertEqual(out.abs().max().item(), 0)
 
+    def test_large_rectangles_with_partial_tiles(self):
+        try:
+            import numpy as np
+        except ModuleNotFoundError:
+            self.skipTest("NumPy unavailable")
+        rng = np.random.default_rng(270)
+        for dtype in ("float32", "float64"):
+            for m, k, n in ((257, 259, 269), (513, 129, 519), (257, 2048, 259)):
+                a = rng.integers(-3, 4, (m, k)).astype(dtype)
+                b = rng.integers(-3, 4, (k, n)).astype(dtype)
+                expected = a @ b
+                for x, y in ((a, b), (a.T.copy().T, b), (a, b.T.copy().T)):
+                    with self.subTest(
+                        dtype=dtype, shape=(m, k, n), strides=(x.strides, y.strides)
+                    ):
+                        left, right = Tensor.from_buffer(x), Tensor.from_buffer(y)
+                        guard = np.full((m + 2, n), np.nan, dtype=dtype)
+                        out = Tensor.from_buffer(guard[1:-1])
+                        with patch.dict(os.environ, ARVON_NUM_THREADS="24"):
+                            self.assertIs(arvon.matmul(left, right, out=out), out)
+                        np.testing.assert_array_equal(guard[1:-1], expected)
+                        self.assertTrue(np.isnan(guard[[0, -1]]).all())
+
     def test_transposed_panels_with_unaligned_inputs(self):
         # Odd extents exercise the row, column and depth tails. Alternating
         # signs and distinct values expose swapped lanes and reversed strides.

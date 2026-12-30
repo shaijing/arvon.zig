@@ -26,13 +26,19 @@ pub fn Shared(comptime Input: type, comptime K: type) type {
 
         pub fn prepare(submission: *parallel.Submission, plan: *const Plan, right: [*]const u8, schedule: Schedule, mc: usize, prefetch: bool) ?@This() {
             if (schedule.workers == 1) return null;
+            // Grid tasks pack contiguous right panels locally. Sharing a
+            // strided right operand can still amortize its transpose.
+            const contiguous = plan.col_step == @sizeOf(Input);
+            if (schedule.isGrid() and contiguous) return null;
             const batches = plan.left.len();
             const same = broadcast(plan);
             const copies = if (same) 1 else batches;
-            const groups = if (schedule.by_col) (plan.rows - 1) / mc + 1 else schedule.stripes;
+            const groups = if (schedule.across > 1 and !schedule.isGrid())
+                (plan.rows - 1) / mc + 1
+            else
+                schedule.tiles / schedule.across;
             const reuse = groups * (batches / copies);
             // Local packing is cheap for adjacent columns and a few users.
-            const contiguous = plan.col_step == @sizeOf(Input);
             if (reuse < 2 or (Input == Acc and contiguous and reuse < 6)) return null;
             if (contiguous and plan.rows <= 192 and batches == 1) return null;
             const panels = (plan.cols - 1) / K.nr + 1;
@@ -51,7 +57,7 @@ pub fn Shared(comptime Input: type, comptime K: type) type {
                 .right = right,
                 .prefetch = prefetch,
             };
-            submission.dynamic(units, @min(units, schedule.workers), &shared, prepareRange) catch unreachable;
+            submission.submit(units, @min(units, schedule.workers), .dynamic, &shared, prepareRange) catch unreachable;
             return shared;
         }
 
