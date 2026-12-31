@@ -61,9 +61,9 @@ pub const Managed = union(enum) {
 
     fn get(capsule: Object) ?Managed {
         if (py.PyCapsule_IsValid(capsule, "dltensor_versioned") != 0)
-            return .{ .versioned = @ptrCast(@alignCast(py.PyCapsule_GetPointer(capsule, "dltensor_versioned").?)) };
+            return .{ .versioned = @ptrCast(@alignCast(py.PyCapsule_GetPointer(capsule, "dltensor_versioned") orelse return null)) };
         if (py.PyCapsule_IsValid(capsule, "dltensor") != 0)
-            return .{ .legacy = @ptrCast(@alignCast(py.PyCapsule_GetPointer(capsule, "dltensor").?)) };
+            return .{ .legacy = @ptrCast(@alignCast(py.PyCapsule_GetPointer(capsule, "dltensor") orelse return null)) };
         return null;
     }
 
@@ -72,6 +72,19 @@ pub const Managed = union(enum) {
             .legacy => false,
             .versioned => |ptr| ptr.flags & read_only == 0,
         };
+    }
+
+    /// A round trip through one of our own capsules still aliases the
+    /// original allocation. The export pins its owner until release().
+    pub fn originalOwner(self: Managed) Object {
+        switch (self) {
+            inline else => |ptr| {
+                const Box = Export(@TypeOf(ptr.*));
+                if (ptr.deleter != &Box.destroy) return null;
+                const box: *Box = @ptrCast(@alignCast(ptr.manager_ctx.?));
+                return box.owner;
+            },
+        }
     }
 
     pub fn release(self: Managed) void {
@@ -155,7 +168,7 @@ pub fn device(loc: core.DeviceLocation) Object {
 }
 
 fn pair(obj: Object) ?[2]c_int {
-    if (py.PyType_IsSubtype(obj.*.ob_type, &py.PyTuple_Type) == 0) {
+    if (!pyz.typeCheck(obj, &py.PyTuple_Type)) {
         _ = pyz.fail(py.PyExc_TypeError, "expected a pair of integers");
         return null;
     }
@@ -221,6 +234,9 @@ fn failure(comptime T: type, message: [:0]const u8) ?T {
 }
 
 fn handoff(buf: core.device.Buffer, id: i64) !void {
+    const mutex = &@import("storage.zig").device_mutex;
+    mutex.lock();
+    defer mutex.unlock();
     const ctx = try core.cuda.ExecutionContext.enter(buf.location.cuda);
     defer ctx.deinit();
     const consumer = if (id == 1) try ctx.scope.defaultStream() else try ctx.scope.borrowStream(@ptrFromInt(@as(usize, @intCast(id))));
@@ -296,6 +312,18 @@ pub fn consume(source: Object, spill: ?*core.Layout.Spill) ?Import {
     const capsule = requestCapsule(source, &requested);
     if (capsule == null) return null;
     defer pyz.decref(capsule);
+    // Resolve Python producers before entering the capsule critical section.
+    // Only one consumer may read the managed pointer and rename the capsule.
+    if (pyz.free_threaded) {
+        var section: py.PyCriticalSection = undefined;
+        py.PyCriticalSection_Begin(&section, capsule);
+        defer py.PyCriticalSection_End(&section);
+        return claim(capsule, requested, spill);
+    }
+    return claim(capsule, requested, spill);
+}
+
+fn claim(capsule: Object, requested: ?u32, spill: ?*core.Layout.Spill) ?Import {
     const managed = Managed.get(capsule) orelse return failure(Import, "invalid or already consumed DLPack capsule");
     const tensor = switch (managed) {
         .legacy => |ptr| ptr.dl_tensor,

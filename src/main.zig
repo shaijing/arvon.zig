@@ -72,5 +72,9 @@ export fn PyInit__native() callconv(.c) pyz.Object {
         return pyz.fail(py.PyExc_RuntimeError, "could not register native resource cleanup");
     }
     cuda.discoverWheelSites();
+    if (!pyz.declareGilNotUsed(module)) {
+        pyz.decref(module);
+        return null;
+    }
     return module;
 }

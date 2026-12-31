@@ -87,10 +87,18 @@ pub fn Api(comptime T: type) type {
         }
 
         pub fn readAt(obj: Object, view: Layout, index: usize) Object {
-            if (T.location(obj) == .cpu) return boxAt(T.header(obj).borrow(&view), index);
             var bytes: [16]u8 = undefined;
             const out = bytes[0..view.dtype.width()];
-            T.Devices.readItem(obj, &view, index, out) catch |err| return binding.failure(err);
+            const h = T.header(obj);
+            const guard = T.Access.begin(&.{h.storage});
+            if (h.storage.backing == .cpu) {
+                @memcpy(out, h.borrow(&view).bytesAt(index)[0..out.len]);
+                guard.end();
+            } else {
+                const status = T.Devices.readItem(obj, &view, index, out);
+                guard.end();
+                status catch |err| return binding.failure(err);
+            }
             return boxAt(.{ .data = out.ptr, .layout = &Layout.dense(view.dtype, &.{}, null) }, 0);
         }
 

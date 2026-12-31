@@ -8,7 +8,7 @@ const loader = cuda.loader;
 const Obj = pyz.Object;
 
 fn text(obj: Obj) ?[]const u8 {
-    if (py.PyType_IsSubtype(obj.*.ob_type, &py.PyUnicode_Type) == 0) {
+    if (!pyz.typeCheck(obj, &py.PyUnicode_Type)) {
         _ = pyz.fail(py.PyExc_TypeError, "expected a string");
         return null;
     }
@@ -23,13 +23,22 @@ fn text(obj: Obj) ?[]const u8 {
 /// or the directory containing the user's script.
 pub fn discoverWheelSites() void {
     if (@import("builtin").os.tag != .linux) return;
-    const path = py.PySys_GetObject("path");
-    if (path == null or path.*.ob_type != &py.PyList_Type) return;
+    const sys = py.PyImport_ImportModule("sys");
+    if (sys == null) return py.PyErr_Clear();
+    defer pyz.decref(sys);
+    const path = py.PyObject_GetAttrString(sys, "path");
+    if (path == null) return py.PyErr_Clear();
+    defer pyz.decref(path);
+    if (path.*.ob_type != &py.PyList_Type) return;
+    // Pin all strings until preferWheelSites has copied their UTF-8 data.
+    const snapshot = py.PyList_AsTuple(path);
+    if (snapshot == null) return py.PyErr_Clear();
+    defer pyz.decref(snapshot);
     const allocator = std.heap.c_allocator;
     var sites: std.ArrayList([]const u8) = .empty;
     defer sites.deinit(allocator);
-    for (0..@intCast(py.PyList_Size(path))) |i| {
-        const item = py.PyList_GetItem(path, @intCast(i));
+    for (0..@intCast(py.PyTuple_Size(snapshot))) |i| {
+        const item = py.PyTuple_GetItem(snapshot, @intCast(i));
         if (item.*.ob_type != &py.PyUnicode_Type) continue;
         const entry = text(item) orelse {
             // An unencodable sys.path entry must not break CPU-only imports.
@@ -60,7 +69,7 @@ pub fn configure(_: Obj, args: Obj, kwargs: Obj) callconv(.c) Obj {
     };
     const mode = std.meta.stringToEnum(loader.Policy, std.mem.span(policy)) orelse
         return pyz.fail(py.PyExc_ValueError, "expected system, prefer_wheel or wheel_only");
-    if (dirs != null and py.PyType_IsSubtype(dirs.*.ob_type, &py.PyUnicode_Type) != 0)
+    if (dirs != null and pyz.typeCheck(dirs, &py.PyUnicode_Type))
         return pyz.fail(py.PyExc_TypeError, "directories must be a sequence of paths");
     const items = if (dirs == null) py.PyTuple_New(0) else py.PySequence_Tuple(dirs);
     if (items == null) return null;

@@ -3,6 +3,36 @@ const py = @import("py");
 
 pub const Object = [*c]py.PyObject;
 pub const Count = py.Py_ssize_t;
+pub const free_threaded = @hasDecl(py, "Py_GIL_DISABLED");
+
+/// PyMutex parks contending threads with their Python thread state detached.
+/// In a regular build callers already hold the GIL.
+pub const Mutex = struct {
+    raw: if (free_threaded) py.PyMutex else void = if (free_threaded) .{} else {},
+
+    pub fn lock(self: *Mutex) void {
+        if (free_threaded) py.PyMutex_Lock(&self.raw);
+    }
+
+    pub fn unlock(self: *Mutex) void {
+        if (free_threaded) py.PyMutex_Unlock(&self.raw);
+    }
+};
+
+/// Opt in only after all shared extension state is safe without the GIL.
+pub fn declareGilNotUsed(module: Object) bool {
+    if (!free_threaded) return true;
+    return py.PyUnstable_Module_SetGIL(module, py.Py_MOD_GIL_NOT_USED) == 0;
+}
+
+/// Equivalent of PyObject_TypeCheck without inlining CPython's private
+/// atomic helpers. Pin a potentially mutable heap type during the lookup.
+pub fn typeCheck(obj: Object, expected: [*c]py.PyTypeObject) bool {
+    const cls = py.PyObject_Type(obj);
+    if (cls == null) return false;
+    defer decref(cls);
+    return py.PyType_IsSubtype(@ptrCast(cls), expected) != 0;
+}
 
 pub fn Module(comptime name: [:0]const u8, comptime methods: []const py.PyMethodDef) type {
     return struct {

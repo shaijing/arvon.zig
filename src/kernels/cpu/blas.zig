@@ -5,6 +5,10 @@ const DType = @import("../../dtype.zig").DType;
 const Layout = @import("../../core/layout.zig").Layout;
 const Plan = @import("../../ops/matmul.zig").Plan;
 
+// A serial or unknown CBLAS build may use shared scratch space. Concurrent
+// submissions can use the native GEMM path without waiting on the library.
+var gemm_mutex: std.atomic.Mutex = .unlocked;
+
 const Matrix = struct {
     transpose: blas.Transpose,
     ld: c_int,
@@ -47,6 +51,8 @@ pub fn run(comptime d: DType, plan: *const Plan, inputs: [2][*]const u8, out: [*
     const b = Matrix.init(k, n, plan.right_step, plan.col_step, width) orelse return false;
     if (@intFromPtr(out) % @alignOf(T) != 0 or !aligned(&plan.left, inputs[0], @alignOf(T)) or
         !aligned(&plan.right, inputs[1], @alignOf(T))) return false;
+    if (!gemm_mutex.tryLock()) return false;
+    defer gemm_mutex.unlock();
     const alpha: T = if (comptime d.isComplex()) .{ .re = 1, .im = 0 } else 1;
     const beta: T = if (comptime d.isComplex()) .{ .re = 0, .im = 0 } else 0;
     for (0..plan.left.len()) |batch| {

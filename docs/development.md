@@ -4,7 +4,8 @@
 
 Use CPython 3.13, 3.14, or 3.15 with matching development headers and
 Zig 0.17.1 on `PATH`. Run the commands below from the repository root.
-The checkout defaults to CPython 3.13.
+The checkout defaults to regular CPython 3.13. For a free-threaded
+interpreter, see [thread safety](thread-safety.md).
 
 ```sh
 uv sync
@@ -20,7 +21,9 @@ loads `arvon._native`. For a regular source installation, use
 [build.zig](../build.zig) reads the header directories and extension
 suffix from the selected interpreter's `sysconfig`. Zig's `translate-c`
 expands `PyModuleDef_HEAD_INIT` from that interpreter's `Python.h`.
-Each minor version loads its own `_native` binary.
+Each minor version and threading ABI loads its own `_native` binary.
+For example, a CPython 3.13 wheel uses `cp313-cp313` for the regular
+build and `cp313-cp313t` for the free-threaded build.
 
 Zig uses `.venv/bin/python` by default. Select a different version with
 `uv sync --python 3.15`, or use `zig build test -Dpython=/path/to/python`
@@ -55,7 +58,7 @@ For runtime thread limits and tuning, see [performance](performance.md).
 ## Test coverage
 
 From a source checkout, run the [CPython compatibility tests](../scripts/test-python.sh)
-to build and test the installed package on all three supported versions.
+to build and test the installed package on all six interpreter builds.
 The script uses isolated uv environments with NumPy, hides CUDA devices,
 and leaves `.venv` unchanged.
 
@@ -113,7 +116,7 @@ source archive and a platform-specific wheel in `dist/`.
 To build a wheel for each supported CPython version, run
 
 ```sh
-for version in 3.13 3.14 3.15; do
+for version in 3.13 3.13t 3.14 3.14t 3.15 3.15t; do
     uv build --wheel --python "$version"
 done
 ```

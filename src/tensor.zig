@@ -9,6 +9,7 @@ const binding = @import("bindings/dispatch.zig");
 const Object = pyz.Object;
 const Type = [*c]py.PyTypeObject;
 const Storage = @import("storage.zig").Storage;
+pub const Access = @import("storage.zig").Access;
 const Layout = core.Layout;
 const Host = core.CpuView;
 
@@ -28,11 +29,23 @@ const Header = extern struct {
     base: py.PyObject,
     storage: *Storage,
     layout: Layout,
-    writable: bool,
+    write_enabled: bool,
     // Only a root owns storage. Views retain the root, never intermediate views.
     owner: Object,
     // A view created read-only cannot gain write access through a flag change.
     may_write: bool,
+
+    pub fn writable(self: *const Header) bool {
+        return @atomicLoad(bool, &self.write_enabled, .acquire);
+    }
+
+    pub fn setWritable(self: *Header, enabled: bool) void {
+        // Serialize permission changes with commits through this view.
+        const mutex = self.storage.mutex();
+        mutex.lock();
+        defer mutex.unlock();
+        @atomicStore(bool, &self.write_enabled, enabled, .release);
+    }
 
     /// Only borrow a CPU address after dispatch has established placement.
     pub fn view(self: *const Header) Host {
@@ -41,20 +54,20 @@ const Header = extern struct {
 
     pub fn borrow(self: *const Header, layout: *const Layout) Host {
         std.debug.assert(self.storage.backing == .cpu);
-        return .{ .layout = layout, .data = self.storage.backing.cpu.origin(), .writable = self.writable };
+        return .{ .layout = layout, .data = self.storage.address(), .writable = self.writable() };
     }
 
     pub fn resource(self: *const Header) !core.device.Buffer {
         if (self.storage.backing.buffer()) |buf| {
             var resource_buf = buf;
-            resource_buf.writable = self.writable;
+            resource_buf.writable = self.writable();
             return resource_buf;
         }
         return core.device.Buffer.host(self.view());
     }
 
     pub fn makeReadOnly(self: *Header) void {
-        self.writable = false;
+        self.write_enabled = false;
         self.may_write = false;
     }
 };
@@ -79,12 +92,12 @@ fn create(t: Type, storage: *Storage, layout: Layout, source: Object) Object {
     if (source != null) {
         const src = header(source);
         h.owner = retain(if (src.owner != null) src.owner else source);
-        h.may_write = src.writable and !layout.hasInternalOverlap();
+        h.may_write = src.writable() and !layout.hasInternalOverlap();
     } else {
         h.owner = null;
         h.may_write = storage.source == .owned or (storage.writable() and !layout.hasInternalOverlap());
     }
-    h.writable = h.may_write;
+    h.write_enabled = h.may_write;
     return obj;
 }
 
@@ -172,17 +185,24 @@ fn getBuffer(obj: Object, view: [*c]py.Py_buffer, flags: c_int) callconv(.c) c_i
         return -1;
     }
     const h = header(obj);
-    return Buffer.exportView(obj, &h.layout, h.storage.backing.cpu.origin(), h.writable, view, flags);
+    const guard = Access.begin(&.{h.storage});
+    const origin = h.storage.address();
+    const writable = h.writable();
+    guard.end();
+    return Buffer.exportView(obj, &h.layout, origin, writable, view, flags);
 }
 
 pub fn isTensorType(cls: Object) bool {
-    return py.PyType_IsSubtype(cls.*.ob_type, &py.PyType_Type) != 0 and
+    return pyz.typeCheck(cls, &py.PyType_Type) and
         py.PyType_GetSlot(@ptrCast(cls), py.Py_tp_new) == @as(*const anyopaque, @ptrCast(&Constructor.construct));
 }
 
 pub fn isTensor(obj: Object) bool {
     // Detect reflected operations without caching a type across interpreters.
-    return py.PyType_GetSlot(obj.*.ob_type, py.Py_tp_new) == @as(*const anyopaque, @ptrCast(&Constructor.construct));
+    const cls = py.PyObject_Type(obj);
+    if (cls == null) return false;
+    defer pyz.decref(cls);
+    return py.PyType_GetSlot(@ptrCast(cls), py.Py_tp_new) == @as(*const anyopaque, @ptrCast(&Constructor.construct));
 }
 
 const numeric_methods = Ops.methods(false);

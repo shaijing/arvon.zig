@@ -20,6 +20,7 @@ pub fn build(b: *std.Build) void {
         \\print(include)
         \\print(s.get_path('platinclude'))
         \\print(s.get_config_var('EXT_SUFFIX'))
+        \\print(int(bool(s.get_config_var('Py_GIL_DISABLED'))))
     });
     var lines = std.mem.tokenizeAny(u8, config, "\r\n");
     const include = lines.next().?;
@@ -29,6 +30,9 @@ pub fn build(b: *std.Build) void {
     // translate-c needs a typed initializer to expand PyModuleDef_HEAD_INIT.
     // Let the selected Python.h supply the object layout and reference count.
     const header = b.addWriteFiles().add("py.h",
+        \\// Zig 0.17 checks each _Alignas separately on CPython 3.15t's ob_tid.
+        \\// Express the same strictest alignment in one specifier.
+        \\#define _Py_ALIGNED_DEF(N, T) _Alignas(_Alignof(T) > (N) ? _Alignof(T) : (N)) T
         \\#include <Python.h>
         \\static const PyModuleDef_Base pyz_module_head = PyModuleDef_HEAD_INIT;
     );
@@ -37,6 +41,9 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    // Some platforms require the interpreter's build flag to be passed
+    // explicitly for Python.h to select the free-threaded object layout.
+    if (std.mem.eql(u8, lines.next().?, "1")) py.defineCMacro("Py_GIL_DISABLED", "1");
     py.addIncludePath(.{ .cwd_relative = include });
     if (!std.mem.eql(u8, include, platinclude)) py.addIncludePath(.{ .cwd_relative = platinclude });
 

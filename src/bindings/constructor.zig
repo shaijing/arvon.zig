@@ -20,7 +20,8 @@ pub fn Api(comptime T: type) type {
             if (source.*.ob_type == @as(Type, @ptrCast(cls))) return T.share(source, T.header(source).layout);
             var spill: core.Layout.Spill = undefined;
             const imported = dlpack.consume(source, &spill) orelse return null;
-            const storage = Storage.adopt(imported) orelse return py.PyErr_NoMemory();
+            const owner = imported.managed.originalOwner();
+            const storage = Storage.adopt(imported, if (owner == null) null else T.header(owner).storage) orelse return py.PyErr_NoMemory();
             return T.wrap(@ptrCast(cls), storage, imported.layout);
         }
 
@@ -30,12 +31,18 @@ pub fn Api(comptime T: type) type {
 
         fn toDLPack(obj: Object, args: Object, kwargs: Object) callconv(.c) Object {
             const h = T.header(obj);
-            const request = dlpack.Request.parse(args, kwargs, &h.layout, h.writable, T.location(obj)) orelse return null;
+            const request = dlpack.Request.parse(args, kwargs, &h.layout, h.writable(), T.location(obj)) orelse return null;
             const owner = if (request.copy) T.copyTensor(obj, null) else T.retain(obj);
             if (owner == null) return null;
             defer pyz.decref(owner);
             const source = T.header(owner);
-            return request.pack(owner, &source.layout, source.resource() catch |err| return binding.failure(err));
+            // Complete pending host transfers before publishing a raw pointer.
+            if (source.storage.access_root.pinned() != null) {
+                const guard = T.Access.begin(&.{source.storage});
+                guard.end();
+            }
+            const buf = source.resource() catch |err| return binding.failure(err);
+            return request.pack(owner, &source.layout, buf);
         }
 
         fn fromBuffer(cls: Object, args: Object, kwargs: Object) callconv(.c) Object {
@@ -47,6 +54,18 @@ pub fn Api(comptime T: type) type {
             if (py.PyArg_ParseTupleAndKeywords(args, kwargs, "O|Onn:from_buffer", &names, &source, &arg, &count, &offset) == 0) return null;
             const dtype: ?DType = if (arg == &py._Py_NoneStruct) null else scalar.dtype(arg) orelse return null;
             return borrowBuffer(cls, source, dtype, count, offset);
+        }
+
+        // An acquired memoryview pins its exporter, even for sliced views.
+        // Never infer shared ownership just from overlapping addresses.
+        pub fn bufferRoot(exporter: Object) ?*Storage {
+            if (exporter == null) return null;
+            if (T.isTensor(exporter)) return T.header(exporter).storage.access_root;
+            if (exporter.*.ob_type != &py.PyMemoryView_Type) return null;
+            const base = py.PyObject_GetAttrString(exporter, "obj");
+            if (base == null) return null;
+            defer pyz.decref(base);
+            return if (T.isTensor(base)) T.header(base).storage.access_root else null;
         }
 
         fn borrowBuffer(cls: Object, source: Object, raw: ?DType, count: Count, offset: Count) Object {
@@ -65,6 +84,12 @@ pub fn Api(comptime T: type) type {
             }
             var spill: core.Layout.Spill = undefined;
             const borrowed = Storage.borrow(source, raw, count, offset, &spill) orelse return null;
+            if (bufferRoot(borrowed.storage.exporter())) |root| {
+                borrowed.storage.access_root = root;
+            } else if (py.PyErr_Occurred() != null) {
+                borrowed.storage.destroy();
+                return null;
+            }
             return T.wrap(@ptrCast(cls), borrowed.storage, borrowed.layout);
         }
 
@@ -76,7 +101,7 @@ pub fn Api(comptime T: type) type {
             return T.Indexing.reinterpret(raw, .bfloat16);
         }
 
-        fn converted(t: Type, src: core.dispatch.Operand, dtype: DType) Object {
+        fn converted(t: Type, src: core.dispatch.Operand, dtype: DType, storage: ?*Storage) Object {
             if (src.layout.dtype.isComplex() and !dtype.isComplex() and dtype != .boolean) {
                 if (py.PyErr_WarnEx(py.PyExc_RuntimeWarning, "Casting complex values to real discards the imaginary part", 1) < 0) return null;
             }
@@ -87,36 +112,41 @@ pub fn Api(comptime T: type) type {
                 pyz.decref(result);
                 return binding.failure(err);
             };
-            core.dispatch.castInto(.{ .layout = &h.layout, .buffer = buffer }, src) catch |err| {
+            const guard = T.Access.begin(&.{storage});
+            const status = core.dispatch.castInto(.{ .layout = &h.layout, .buffer = buffer }, src);
+            guard.end();
+            status catch |err| {
                 pyz.decref(result);
                 return binding.failure(err);
             };
             return result;
         }
 
-        pub fn convert(t: Type, view: Host, dtype: DType) Object {
-            return converted(t, core.dispatch.Operand.host(view) catch |err| return binding.failure(err), dtype);
+        pub fn convert(t: Type, view: Host, dtype: DType, storage: ?*Storage) Object {
+            return converted(t, core.dispatch.Operand.host(view) catch |err| return binding.failure(err), dtype, storage);
         }
 
         pub fn astype(obj: Object, arg: Object) callconv(.c) Object {
             const dtype = scalar.dtype(arg) orelse return null;
             const h = T.header(obj);
-            if (T.location(obj) == .cpu) return convert(obj.*.ob_type, h.view(), dtype);
+            if (T.location(obj) == .cpu) return convert(obj.*.ob_type, h.view(), dtype, h.storage);
             if (T.location(obj) == .cuda and dtype != h.layout.dtype and (!dtype.isFloat() or !h.layout.dtype.isFloat()))
                 return pyz.fail(py.PyExc_TypeError, "device dtype conversion requires CUDA floating-point tensors");
-            return converted(obj.*.ob_type, .{ .layout = &h.layout, .buffer = T.buffer(obj).? }, dtype);
+            return converted(obj.*.ob_type, .{ .layout = &h.layout, .buffer = T.buffer(obj).? }, dtype, h.storage);
         }
 
         fn inferSequence(source: Object, n: Count) ?DType {
             if (n == 0 or source.*.ob_type == &py.PyRange_Type) return .int64;
+            const list = source.*.ob_type == &py.PyList_Type;
             var inferred: DType = .boolean;
             var i: Count = 0;
             while (i < n) : (i += 1) {
-                const item = if (source.*.ob_type == &py.PyList_Type)
-                    py.PyList_GetItem(source, i)
+                const item = if (list)
+                    py.PyList_GetItemRef(source, i)
                 else
                     py.PyTuple_GetItem(source, i);
                 if (item == null) return null;
+                defer if (list) pyz.decref(item);
                 inferred = inferred.promote(scalar.infer(item) orelse .int64);
                 if (inferred == .complex128) break;
             }
@@ -167,7 +197,7 @@ pub fn Api(comptime T: type) type {
             if (source.*.ob_type == t) {
                 if (T.location(source) != .cpu) return pyz.fail(py.PyExc_TypeError, "expected CPU data");
                 const view = T.header(source).view();
-                return convert(t, view, requested orelse view.layout.dtype);
+                return convert(t, view, requested orelse view.layout.dtype, T.header(source).storage);
             }
             if (py.PyObject_CheckBuffer(source) != 0) {
                 var borrowed: Buffer = undefined;
@@ -177,7 +207,9 @@ pub fn Api(comptime T: type) type {
                 var spill: core.Layout.Spill = undefined;
                 const layout = borrowed.importLayout(&origin, &spill) orelse return null;
                 const view = Host{ .data = @ptrFromInt(origin), .layout = &layout };
-                return convert(t, view, requested orelse view.layout.dtype);
+                const root = bufferRoot(borrowed.view.obj);
+                if (py.PyErr_Occurred() != null) return null;
+                return convert(t, view, requested orelse view.layout.dtype, root);
             }
             const scalar_dtype = if (py.PySequence_Check(source) == 0) scalar.infer(source) else null;
             if (scalar_dtype) |inferred| {

@@ -107,6 +107,8 @@ pub fn Api(comptime T: type) type {
             const view = T.header(obj).view();
             const result = T.allocateShape(obj.*.ob_type, view.dims(), view.layout.dtype);
             if (result == null) return null;
+            const guard = T.Access.begin(&.{T.header(obj).storage});
+            defer guard.end();
             switch (view.layout.dtype) {
                 inline .complex64, .complex128 => |d| {
                     for (T.output(result, d.Type()), 0..) |*dest, i| {
@@ -162,7 +164,27 @@ pub fn Api(comptime T: type) type {
         };
 
         fn toList(obj: Object, _: Object) callconv(.c) Object {
-            if (T.location(obj) == .cpu) return nestedList(T.header(obj).view());
+            // Build Python lists outside the storage lock. Allocations can
+            // trigger GC and arbitrary finalizers that access the same tensor.
+            if (T.location(obj) == .cpu) {
+                const h = T.header(obj);
+                if (!pyz.free_threaded) {
+                    if (h.storage.access_root.pinned()) |host| host.finish();
+                    return nestedList(h.view());
+                }
+                // Scratch bytes are not a Tensor allocation and must not
+                // affect the storage cache or its user-visible counters.
+                const allocator = core.memory.allocator;
+                const bytes = allocator.alloc(u8, h.layout.nbytes()) catch return py.PyErr_NoMemory();
+                defer allocator.free(bytes);
+                var spill: core.Layout.Spill = undefined;
+                const layout = core.Layout.dense(h.layout.dtype, h.layout.dims(), &spill);
+                const snapshot = Host{ .layout = &layout, .data = bytes.ptr, .writable = true };
+                const guard = T.Access.begin(&.{h.storage});
+                core.mutation.copy(snapshot, h.view());
+                guard.end();
+                return nestedList(snapshot);
+            }
             const host = T.Devices.transfer(obj, .cpu, false);
             if (host == null) return null;
             defer pyz.decref(host);

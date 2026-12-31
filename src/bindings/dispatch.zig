@@ -4,6 +4,7 @@ const py = @import("py");
 const pyz = @import("../python.zig");
 const nd = @import("../dimensions.zig");
 const scalar = @import("../scalar.zig");
+const Storage = @import("../storage.zig").Storage;
 const Buffer = @import("../buffer.zig").Buffer;
 const core = @import("arvon");
 const D = core.dispatch;
@@ -214,7 +215,7 @@ pub fn Api(comptime T: type) type {
                 self.layout = core.Layout.dense(dtype, &.{}, null);
                 const view = scalarView(&self.bytes, &self.layout, self.value) orelse return error.ScalarConversion;
                 // Conversion can run Python after the output buffer was borrowed.
-                if (self.out != null and !T.header(self.out).writable) return error.ReadOnly;
+                if (self.out != null and !T.header(self.out).writable()) return error.ReadOnly;
                 return D.Operand.host(view);
             }
         };
@@ -322,15 +323,26 @@ pub fn Api(comptime T: type) type {
                 if (call.target != .cuda or call.destination != .direct) return pyz.fail(py.PyExc_RuntimeError, "CUDA graph capture requires a direct CUDA out= tensor");
                 for ([_]Obj{ p.left, p.right, out }) |obj| if (!@import("cuda_control.zig").captureTensor(obj)) return null;
             }
+            const borrowed_root = if (borrowed) T.Constructor.bufferRoot(buf.view.obj) else null;
+            if (py.PyErr_Occurred() != null) return null;
+            const resources = [_]?*Storage{
+                if (lhs) T.header(p.left).storage else borrowed_root,
+                if (rhs) T.header(p.right).storage else null,
+                if (out != null) T.header(out).storage else null,
+            };
             if (out != null) {
-                call.run(null) catch |err| return failure(err);
+                const guard = T.Access.begin(&resources);
+                const status = if (T.header(out).writable()) call.run(null) else error.ReadOnly;
+                guard.end();
+                status catch |err| return failure(err);
                 return T.retain(out);
             }
             var cls: Obj = null;
             defer if (cls != null) pyz.decref(cls);
             const typ = if (owner != null) owner.*.ob_type else blk: {
-                const mod = py.PyImport_AddModule("arvon._native");
+                const mod = py.PyImport_AddModuleRef("arvon._native");
                 if (mod == null) return null;
+                defer pyz.decref(mod);
                 cls = py.PyObject_GetAttrString(mod, "Tensor");
                 if (cls == null) return null;
                 if (!T.isTensorType(cls)) return pyz.fail(py.PyExc_TypeError, "expected native Tensor type");
@@ -342,7 +354,10 @@ pub fn Api(comptime T: type) type {
                 pyz.decref(result);
                 return failure(err);
             };
-            call.run(output) catch |err| {
+            const guard = T.Access.begin(&resources);
+            const status = call.run(output);
+            guard.end();
+            status catch |err| {
                 pyz.decref(result);
                 return failure(err);
             };
@@ -450,8 +465,9 @@ pub fn Api(comptime T: type) type {
 }
 
 fn autocastDtype(target: D.Backend) ?core.DType {
-    const module = py.PyImport_AddModule("arvon");
+    const module = py.PyImport_AddModuleRef("arvon");
     if (module == null) return null;
+    defer pyz.decref(module);
     var ctx: Obj = null;
     if (py.PyObject_GetOptionalAttrString(module, "_autocast_dtype", &ctx) <= 0) return null;
     defer pyz.decref(ctx);
@@ -490,7 +506,7 @@ pub fn cudaAvailable(_: Obj, _: Obj) callconv(.c) Obj {
 }
 
 pub fn setMatmulPrecision(_: Obj, value: Obj) callconv(.c) Obj {
-    if (py.PyUnicode_Check(value) != 0) {
+    if (pyz.typeCheck(value, &py.PyUnicode_Type)) {
         inline for (std.meta.tags(core.cuda.MatmulPrecision)) |mode| {
             if (py.PyUnicode_CompareWithASCIIString(value, @tagName(mode)) == 0) {
                 core.cuda.precision = mode;

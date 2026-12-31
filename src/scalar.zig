@@ -48,10 +48,11 @@ pub fn infer(obj: Object) ?DType {
     if (t == &py.PyLong_Type) return .int64;
     if (t == &py.PyFloat_Type) return .float64;
     if (t == &py.PyComplex_Type) return .complex128;
-    // A custom type lookup may run Python code and mutate the input list.
-    py.Py_IncRef(obj);
-    defer pyz.decref(obj);
-    if (py.PyObject_HasAttrString(@ptrCast(t), "__complex__") != 0) return .complex128;
+    // A custom type lookup may run Python and change the instance's class.
+    const cls = py.PyObject_Type(obj);
+    if (cls == null) return null;
+    defer pyz.decref(cls);
+    if (py.PyObject_HasAttrString(cls, "__complex__") != 0) return .complex128;
     if (py.PyIndex_Check(obj) != 0) return .int64;
     if (py.PyNumber_Check(obj) != 0) return .float64;
     return null;

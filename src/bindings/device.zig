@@ -6,8 +6,6 @@ const pyz = @import("../python.zig");
 const core = @import("arvon");
 const failure = @import("dispatch.zig").failure;
 const Object = pyz.Object;
-const Type = [*c]py.PyTypeObject;
-const Host = core.CpuView;
 const Location = core.DeviceLocation;
 const Buffer = core.device.Buffer;
 const Layout = core.Layout;
@@ -17,7 +15,7 @@ const scalars = @import("../scalar.zig");
 pub fn Api(comptime T: type) type {
     return struct {
         pub fn parse(obj: Object) ?Location {
-            if (py.PyType_IsSubtype(obj.*.ob_type, &py.PyUnicode_Type) == 0) {
+            if (!pyz.typeCheck(obj, &py.PyUnicode_Type)) {
                 _ = pyz.fail(py.PyExc_TypeError, "expected a device string");
                 return null;
             }
@@ -70,10 +68,13 @@ pub fn Api(comptime T: type) type {
             try call.run(null);
         }
 
-        pub fn copyHost(t: Type, view: Host, shape: []const isize) Object {
-            const result = T.allocateShape(t, shape, view.layout.dtype);
+        fn copyHost(obj: Object, shape: []const isize) Object {
+            const h = T.header(obj);
+            const result = T.allocateShape(obj.*.ob_type, shape, h.layout.dtype);
             if (result == null) return null;
-            core.mutation.copy(T.header(result).view(), view);
+            const guard = T.Access.begin(&.{h.storage});
+            defer guard.end();
+            core.mutation.copy(T.header(result).view(), h.view());
             return result;
         }
 
@@ -85,13 +86,16 @@ pub fn Api(comptime T: type) type {
             const out = T.header(dst);
             const input = T.header(src);
             const upload = if (non_blocking and T.location(dst) == .cuda) input.storage.pinned() else null;
+            const guard = T.Access.transfer(&.{ out.storage, input.storage }, upload);
+            defer guard.end();
+            if (!out.writable()) return error.ReadOnly;
             // CPU access waits for all pending DMA. A following upload only
             // needs a stream dependency and can borrow the raw allocation.
             const source = if (upload) |host| Buffer{
                 .location = .cpu,
                 .handle = host.host.bytes.ptr,
                 .size = host.host.bytes.len,
-                .writable = input.writable,
+                .writable = input.writable(),
             } else try input.resource();
             const target = try out.resource();
             const dev = core.Device{ .location = if (target.location == .cpu) source.location else target.location };
@@ -126,7 +130,7 @@ pub fn Api(comptime T: type) type {
             const h = T.header(obj);
             const from = T.location(obj);
             if ((from == .cuda or target == .cuda) and core.cuda.isCapturing()) return pyz.fail(py.PyExc_RuntimeError, "CUDA transfers cannot run during graph capture");
-            if (from == .cpu and target == .cpu) return copyHost(obj.*.ob_type, h.view(), shape);
+            if (from == .cpu and target == .cpu) return copyHost(obj, shape);
             if (from != .cpu and target != .cpu and !from.eql(target) and !(from == .cuda and target == .cuda))
                 return pyz.fail(py.PyExc_ValueError, "transfer through cpu() before switching accelerators");
             if (from == .cuda and target == .cuda and !from.eql(target)) {
@@ -149,7 +153,7 @@ pub fn Api(comptime T: type) type {
             var scalar = Layout.dense(layout.dtype, &.{}, null);
             scalar.offset = layout.position(index);
             const local = Layout.dense(layout.dtype, &.{}, null);
-            const dev = core.Device{ .location = T.location(obj) };
+            const dev = core.Device{ .location = T.header(obj).storage.backing.location() };
             const dst = try Buffer.host(.{ .data = out.ptr, .layout = &local, .writable = true });
             try dev.copy(dst, &local, try T.header(obj).resource(), &scalar);
         }
@@ -214,6 +218,8 @@ pub fn Api(comptime T: type) type {
             if (h.storage.pinned() != null) return T.retain(obj);
             const pinned = allocatePinned(obj, h.layout.dims());
             if (pinned == null) return null;
+            const guard = T.Access.begin(&.{h.storage});
+            defer guard.end();
             core.mutation.copy(T.header(pinned).view(), h.view());
             return pinned;
         }
@@ -228,9 +234,10 @@ pub fn Api(comptime T: type) type {
             const stream = @import("cuda_control.zig").getStream(capsule) orelse return null;
             const scope = core.cuda.Scope.enter(buffer.location.cuda) catch |err| return failure(err);
             defer scope.exit();
-            if (buffer.cuda_fence == null) {
-                stream.synchronize() catch |err| return failure(err);
-            } else buffer.recordStream(stream.*) catch |err| return failure(err);
+            const guard = T.Access.begin(&.{T.header(obj).storage});
+            const status = if (buffer.cuda_fence == null) stream.synchronize() else buffer.recordStream(stream.*);
+            guard.end();
+            status catch |err| return failure(err);
             return py.Py_NewRef(&py._Py_NoneStruct);
         }
 

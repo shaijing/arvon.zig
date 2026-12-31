@@ -153,7 +153,9 @@ The [CBLAS path](../src/kernels/cpu/blas.zig) uses `sgemm`, `dgemm`,
 `complex128` operands respectively. It accepts aligned row-major matrices,
 transposes, and padded rows. Each batch entry gets one call, including
 when an operand broadcasts across batches. Unsupported strides, dimensions
-outside the CBLAS integer range, and other dtypes use Zig.
+outside the CBLAS integer range, and other dtypes use Zig. While one
+Arvon call is using CBLAS, concurrent matrix products use Zig to avoid
+sharing scratch memory in serial BLAS implementations.
 
 BLAS manages its own threads. Set `OPENBLAS_NUM_THREADS` for pthread builds
 or `OMP_NUM_THREADS` for OpenMP builds before starting Python.

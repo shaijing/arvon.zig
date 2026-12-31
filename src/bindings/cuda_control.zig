@@ -51,7 +51,28 @@ fn Capsule(comptime Value: type, comptime name: [:0]const u8) type {
 }
 
 const Stream = Capsule(cuda.Stream, "arvon.cuda.Stream");
-const Event = Capsule(cuda.Event, "arvon.cuda.Event");
+// The handle is owned by the capsule. Only record mutates the Zig descriptor.
+const EventState = struct {
+    event: cuda.Event,
+    mutex: pyz.Mutex = .{},
+
+    fn deinit(self: *EventState) void {
+        self.event.deinit();
+    }
+
+    fn record(self: *EventState, stream: cuda.Stream) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.event.record(stream);
+    }
+
+    fn snapshot(self: *EventState) cuda.Event {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.event;
+    }
+};
+const Event = Capsule(EventState, "arvon.cuda.Event");
 pub const getStream = Stream.get;
 
 const DeviceInfo = struct {
@@ -160,18 +181,18 @@ fn control(_: Obj, args: Obj) callconv(.c) Obj {
         .stream_priority => return pyz.integer((Stream.get(a) orelse return null).priority() catch |err| return failure(err)),
         .stream_query => return py.PyBool_FromLong(@intFromBool((Stream.get(a) orelse return null).query() catch |err| return failure(err))),
         .stream_sync => (Stream.get(a) orelse return null).synchronize() catch |err| return failure(err),
-        .stream_wait => (Stream.get(a) orelse return null).wait((Event.get(b) orelse return null).*) catch |err| return failure(err),
+        .stream_wait => (Stream.get(a) orelse return null).wait((Event.get(b) orelse return null).snapshot()) catch |err| return failure(err),
         .stream_join => (Stream.get(a) orelse return null).join((Stream.get(b) orelse return null).*) catch |err| return failure(err),
         .new_event => {
             const timing = py.PyObject_IsTrue(a);
             if (timing < 0) return null;
-            return Event.own(scope.newEvent(.{ .timing = timing != 0 }) catch |err| return failure(err));
+            return Event.own(.{ .event = scope.newEvent(.{ .timing = timing != 0 }) catch |err| return failure(err) });
         },
         .event_record => (Event.get(a) orelse return null).record((Stream.get(b) orelse return null).*) catch |err| return failure(err),
-        .event_query => return py.PyBool_FromLong(@intFromBool((Event.get(a) orelse return null).query() catch |err| return failure(err))),
-        .event_sync => (Event.get(a) orelse return null).synchronize() catch |err| return failure(err),
+        .event_query => return py.PyBool_FromLong(@intFromBool((Event.get(a) orelse return null).snapshot().query() catch |err| return failure(err))),
+        .event_sync => (Event.get(a) orelse return null).snapshot().synchronize() catch |err| return failure(err),
         .event_elapsed => {
-            const ms = (Event.get(a) orelse return null).elapsedMs((Event.get(b) orelse return null).*) catch |err| return failure(err);
+            const ms = (Event.get(a) orelse return null).snapshot().elapsedMs((Event.get(b) orelse return null).snapshot()) catch |err| return failure(err);
             return py.PyFloat_FromDouble(ms orelse return pyz.fail(py.PyExc_RuntimeError, "CUDA event is not ready"));
         },
     }
@@ -224,6 +245,9 @@ const Graph = struct {
     }
 
     fn launch(self: *Graph) !void {
+        const mutex = &@import("../storage.zig").device_mutex;
+        mutex.lock();
+        defer mutex.unlock();
         const scope = try cuda.Scope.enter(self.index);
         defer scope.exit();
         const stream = try scope.currentStream();

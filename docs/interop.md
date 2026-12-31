@@ -2,7 +2,9 @@
 
 Choose how to exchange data based on whether changes should be visible
 to the original owner. A shared view keeps the source allocation alive.
-Use `.copy()` for a snapshot.
+Use `.copy()` for a snapshot. When sharing with another library,
+[synchronize access](thread-safety.md#sharing-with-other-code) if any
+participant can write to the allocation.
 
 | Goal | API | Storage |
 | --- | --- | --- |

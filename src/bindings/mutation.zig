@@ -5,6 +5,7 @@ const core = @import("arvon");
 const nd = @import("../dimensions.zig");
 const binding = @import("dispatch.zig");
 const scalar = @import("../scalar.zig");
+const Storage = @import("../storage.zig").Storage;
 const Object = pyz.Object;
 const Layout = core.Layout;
 const Host = core.CpuView;
@@ -18,7 +19,7 @@ pub fn Api(comptime T: type) type {
         }
 
         pub fn getWritable(obj: Object, _: ?*anyopaque) callconv(.c) Object {
-            return py.PyBool_FromLong(@intFromBool(T.header(obj).writable));
+            return py.PyBool_FromLong(@intFromBool(T.header(obj).writable()));
         }
 
         pub fn setWritable(obj: Object, value: Object, _: ?*anyopaque) callconv(.c) c_int {
@@ -32,7 +33,7 @@ pub fn Api(comptime T: type) type {
                 py.PyErr_SetString(py.PyExc_ValueError, "cannot enable writes on a read-only view");
                 return -1;
             }
-            h.writable = enabled;
+            h.setWritable(enabled);
             return 0;
         }
 
@@ -45,24 +46,30 @@ pub fn Api(comptime T: type) type {
         }
 
         pub fn checkWritable(obj: Object) bool {
-            if (T.header(obj).writable) return true;
+            if (T.header(obj).writable()) return true;
             py.PyErr_SetString(py.PyExc_ValueError, "Tensor is read-only");
             return false;
         }
 
-        fn write(obj: Object, comptime op: core.dispatch.Operator, layout: Layout, src: Host) bool {
-            if (!checkWritable(obj)) return false;
-            if (T.location(obj) != .cpu) {
-                const source = core.device.Buffer.host(src) catch |err| return failedWrite(err);
-                return writeDevice(op, obj, &layout, source, src.layout);
+        fn write(obj: Object, comptime op: core.dispatch.Operator, layout: Layout, src: Host, storage: ?*Storage) bool {
+            const guard = T.Access.begin(&.{ T.header(obj).storage, storage });
+            const status = writeLocked(obj, op, layout, src);
+            guard.end();
+            status catch |err| return failedWrite(err);
+            return true;
+        }
+
+        fn writeLocked(obj: Object, comptime op: core.dispatch.Operator, layout: Layout, src: Host) !void {
+            if (!T.header(obj).writable()) return error.ReadOnly;
+            if (T.header(obj).storage.backing != .cpu) {
+                return T.Devices.assign(op, obj, &layout, try core.device.Buffer.host(src), src.layout);
             }
             const dst = T.header(obj).borrow(&layout);
-            const dest = core.dispatch.Operand.host(dst) catch |err| return failedWrite(err);
-            const source = core.dispatch.Operand.host(src) catch |err| return failedWrite(err);
-            var call = core.dispatch.plan(op, .{ dest, source }, .inplace, .{}) catch |err| return failedWrite(err);
+            const dest = try core.dispatch.Operand.host(dst);
+            const source = try core.dispatch.Operand.host(src);
+            var call = try core.dispatch.plan(op, .{ dest, source }, .inplace, .{});
             defer call.deinit();
-            call.run(null) catch |err| return failedWrite(err);
-            return true;
+            try call.run(null);
         }
 
         fn failedWrite(err: anyerror) bool {
@@ -74,13 +81,8 @@ pub fn Api(comptime T: type) type {
             var bytes: [16]u8 = undefined;
             const scalar_layout = Layout.dense(dst.dtype, &.{}, null);
             const src = binding.scalarView(&bytes, &scalar_layout, value) orelse return false;
-            return write(obj, .fill, dst, src);
-        }
-
-        fn writeDevice(comptime op: core.dispatch.Operator, obj: Object, dst: *const Layout, src_buf: core.device.Buffer, src: *const Layout) bool {
             if (!checkWritable(obj)) return false;
-            T.Devices.assign(op, obj, dst, src_buf, src) catch |err| return failedWrite(err);
-            return true;
+            return write(obj, .fill, dst, src, null);
         }
 
         pub fn assign(obj: Object, dst: Layout, value: Object, single: bool) bool {
@@ -105,14 +107,18 @@ pub fn Api(comptime T: type) type {
                     _ = pyz.fail(py.PyExc_ValueError, "device copy requires matching devices and dtypes");
                     return false;
                 }
-                return writeDevice(.copy, obj, &dst, resident, &layout);
+                const guard = T.Access.begin(&.{ T.header(obj).storage, h.storage });
+                const status = if (T.header(obj).writable()) T.Devices.assign(.copy, obj, &dst, resident, &layout) else error.ReadOnly;
+                guard.end();
+                status catch |err| return failedWrite(err);
+                return true;
             }
             const src = h.borrow(&layout);
-            if (layout.dtype == dst.dtype) return write(obj, .copy, dst, src);
-            const tmp = T.convert(obj.*.ob_type, src, dst.dtype);
+            if (layout.dtype == dst.dtype) return write(obj, .copy, dst, src, h.storage);
+            const tmp = T.convert(obj.*.ob_type, src, dst.dtype, h.storage);
             if (tmp == null) return false;
             defer pyz.decref(tmp);
-            return write(obj, .copy, dst, T.header(tmp).view());
+            return write(obj, .copy, dst, T.header(tmp).view(), null);
         }
 
         pub fn setItem(obj: Object, key: Object, value: Object) callconv(.c) c_int {
@@ -134,7 +140,7 @@ pub fn Api(comptime T: type) type {
             if (!checkWritable(obj)) return null;
             const dst = T.header(obj).layout;
             const zero: [16]u8 = @splat(0);
-            if (!write(obj, .fill, dst, .{ .data = &zero, .layout = &Layout.dense(dst.dtype, &.{}, null) })) return null;
+            if (!write(obj, .fill, dst, .{ .data = &zero, .layout = &Layout.dense(dst.dtype, &.{}, null) }, null)) return null;
             return T.retain(obj);
         }
 
