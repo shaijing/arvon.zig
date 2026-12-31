@@ -331,6 +331,24 @@ for backend in off pthread; do
 done
 ```
 
+### Shared CPU inputs
+
+Use [bench_shared_matmul.py](../benchmarks/bench_shared_matmul.py) to
+measure independent Python callers on a free-threaded interpreter. Each
+caller uses one native thread, its own left operand and a preallocated
+output. The right operand is private, shared across callers, or shared
+through a read-only view. The script disables external BLAS and autotuning
+and needs only Arvon.
+
+```sh
+uv run --isolated --python 3.14t python benchmarks/bench_shared_matmul.py --workers 4
+```
+
+The table reports total matrix products per second. A shared/private
+ratio near 100% means readers sustained similar throughput in both
+cases. Sharing an output would require exclusive access to its storage.
+See [thread safety](thread-safety.md) for aliasing and synchronization.
+
 ### CUDA benchmark
 
 [bench_cuda_matmul.py](../benchmarks/bench_cuda_matmul.py) requires

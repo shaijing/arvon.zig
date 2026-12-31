@@ -107,7 +107,7 @@ pub fn Api(comptime T: type) type {
             const view = T.header(obj).view();
             const result = T.allocateShape(obj.*.ob_type, view.dims(), view.layout.dtype);
             if (result == null) return null;
-            const guard = T.Access.begin(&.{T.header(obj).storage});
+            const guard = T.Access.read(T.header(obj).storage);
             defer guard.end();
             switch (view.layout.dtype) {
                 inline .complex64, .complex128 => |d| {
@@ -180,7 +180,7 @@ pub fn Api(comptime T: type) type {
                 var spill: core.Layout.Spill = undefined;
                 const layout = core.Layout.dense(h.layout.dtype, h.layout.dims(), &spill);
                 const snapshot = Host{ .layout = &layout, .data = bytes.ptr, .writable = true };
-                const guard = T.Access.begin(&.{h.storage});
+                const guard = T.Access.read(h.storage);
                 core.mutation.copy(snapshot, h.view());
                 guard.end();
                 return nestedList(snapshot);

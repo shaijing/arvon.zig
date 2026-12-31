@@ -89,6 +89,43 @@ assert arvon.Tensor([40, 2]).sum().item() == 42
 
         parallel(copy_or_read)
 
+    def test_shared_matmul_readers_and_writer(self):
+        n = 96
+        weight = z.Tensor([1.0], "float32").expand(n, n).copy()
+        views = [weight.readonly(), weight.T, z.Tensor.from_buffer(memoryview(weight))]
+        ready = threading.Barrier(4, timeout=15)
+
+        def multiply_or_fill(i):
+            left = z.Tensor([1.0], "float32").expand(n, n).copy()
+            out = left.copy()
+            for step in range(40):
+                ready.wait()
+                if i == 3:
+                    weight.fill_(2 if step % 2 == 0 else 1)
+                else:
+                    z.matmul(left, views[i], out=out)
+                    # Every product must see one complete generation of B.
+                    self.assertIn(out.sum().item(), (n**3, 2 * n**3))
+
+        parallel(multiply_or_fill)
+
+    def test_matmul_out_alias_is_exclusive(self):
+        # Each multiplication shifts the columns right by one. Lost updates
+        # through a reimported output change the final permutation.
+        n = 32
+        x = z.Tensor(range(n), "float32").expand(n, n).copy()
+        out = z.Tensor.from_dlpack(x.__dlpack__(max_version=(1, 0), copy=False))
+        shift = z.Tensor(
+            [[int(j == (i + 1) % n) for j in range(n)] for i in range(n)], "float32"
+        )
+
+        def update(_):
+            for _ in range(23):
+                z.matmul(x, shift, out=out)
+
+        parallel(update)
+        self.assertEqual(x.tolist(), [[(i - 4 * 23) % n for i in range(n)]] * n)
+
     def test_scalar_callback_before_storage_lock(self):
         x = z.Tensor([1])
         ready = threading.Barrier(2, timeout=10)
@@ -177,6 +214,15 @@ assert arvon.Tensor([40, 2]).sum().item() == 42
 
         parallel(update)
         self.assertEqual(x.tolist(), [100] * 1024)
+
+    @unittest.skipUnless(z.cuda_available(), "requires CUDA")
+    def test_readers_of_one_pending_download(self):
+        device = z.Tensor(range(4096), "float32").cuda()
+        for _ in range(8):
+            pending = device.cpu(non_blocking=True)
+            views = [pending, pending[:], pending[::-1], pending.readonly()]
+            totals = parallel(lambda i, views=views: views[i].sum().item())
+            self.assertEqual(totals, [sum(range(4096))] * 4)
 
     @unittest.skipUnless(z.cuda_available(), "requires CUDA")
     def test_shared_cuda_and_pinned_storage(self):

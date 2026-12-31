@@ -325,13 +325,12 @@ pub fn Api(comptime T: type) type {
             }
             const borrowed_root = if (borrowed) T.Constructor.bufferRoot(buf.view.obj) else null;
             if (py.PyErr_Occurred() != null) return null;
-            const resources = [_]?*Storage{
+            const sources = [_]?*Storage{
                 if (lhs) T.header(p.left).storage else borrowed_root,
                 if (rhs) T.header(p.right).storage else null,
-                if (out != null) T.header(out).storage else null,
             };
             if (out != null) {
-                const guard = T.Access.begin(&resources);
+                const guard = T.Access.begin(&sources, T.header(out).storage);
                 const status = if (T.header(out).writable()) call.run(null) else error.ReadOnly;
                 guard.end();
                 status catch |err| return failure(err);
@@ -354,7 +353,7 @@ pub fn Api(comptime T: type) type {
                 pyz.decref(result);
                 return failure(err);
             };
-            const guard = T.Access.begin(&resources);
+            const guard = T.Access.begin(&sources, null);
             const status = call.run(output);
             guard.end();
             status catch |err| {

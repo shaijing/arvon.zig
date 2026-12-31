@@ -18,45 +18,87 @@ pub var device_mutex: pyz.Mutex = .{};
 /// Hold strong references to the operands throughout this scope. Never run
 /// Python callbacks, allocate Python objects or drop references under it.
 pub const Access = struct {
-    locks: [3]*pyz.Mutex = undefined,
+    roots: [3]*Storage = undefined,
     len: usize = 0,
+    output: ?*Storage = null,
+    device: bool = false,
 
-    pub fn begin(items: []const ?*Storage) Access {
-        return transfer(items, null);
+    pub fn read(input: ?*Storage) Access {
+        return begin(&.{input}, null);
     }
 
-    pub fn transfer(items: []const ?*Storage, upload: ?*core.device.transfer.Pinned) Access {
-        var guard: Access = .{};
-        std.debug.assert(items.len <= guard.locks.len);
-        if (pyz.free_threaded) {
-            // Sort by address and deduplicate aliases, including out= and
-            // opposing copies between two views of different roots.
-            for (items) |item| {
-                const storage = item orelse continue;
-                const mutex = storage.mutex();
-                var i: usize = 0;
-                while (i < guard.len and @intFromPtr(guard.locks[i]) < @intFromPtr(mutex)) i += 1;
-                if (i < guard.len and guard.locks[i] == mutex) continue;
-                var j = guard.len;
-                while (j > i) : (j -= 1) guard.locks[j] = guard.locks[j - 1];
-                guard.locks[i] = mutex;
-                guard.len += 1;
-            }
-            for (guard.locks[0..guard.len]) |mutex| mutex.lock();
-        }
-        // A repeated asynchronous upload orders itself on the CUDA stream.
-        for (items) |item| {
-            const storage = item orelse continue;
-            if (storage.access_root.pinned()) |host| if (host != upload) host.finish();
-        }
+    /// An unpublished result needs no lock. An existing destination always
+    /// takes precedence over inputs that alias it, including through DLPack.
+    pub fn begin(inputs: []const ?*Storage, output: ?*Storage) Access {
+        return transfer(inputs, output, null);
+    }
+
+    /// Permission changes serialize with writes without touching any bytes
+    /// or waiting for an outstanding asynchronous host transfer.
+    pub fn metadataWrite(storage: *Storage) Access {
+        return acquire(&.{}, storage);
+    }
+
+    pub fn transfer(inputs: []const ?*Storage, output: ?*Storage, upload: ?*core.device.transfer.Pinned) Access {
+        const guard = acquire(inputs, output);
+        for (inputs) |input| if (input) |src| guard.waitHost(src, upload);
+        if (output) |dst| guard.waitHost(dst, null);
         return guard;
     }
 
-    pub fn end(self: Access) void {
+    fn acquire(inputs: []const ?*Storage, output: ?*Storage) Access {
+        var guard: Access = .{};
+        if (!pyz.free_threaded) return guard;
+        std.debug.assert(inputs.len <= 2);
+        if (output) |dst| {
+            guard.output = dst.access_root;
+            guard.include(dst.access_root);
+        }
+        for (inputs) |input| if (input) |src| guard.include(src.access_root);
+        // All CPU roots in address order, then the device submission lock.
+        // No caller ever upgrades a held read lock to a write lock.
+        for (guard.roots[0..guard.len]) |root| root.cpu_lock.lock(guard.mode(root));
+        if (guard.device) device_mutex.lock();
+        return guard;
+    }
+
+    fn include(self: *Access, root: *Storage) void {
+        if (root.backing != .cpu) {
+            self.device = true;
+            return;
+        }
+        var i: usize = 0;
+        while (i < self.len and @intFromPtr(self.roots[i]) < @intFromPtr(root)) i += 1;
+        if (i < self.len and self.roots[i] == root) return;
+        var j = self.len;
+        while (j > i) : (j -= 1) self.roots[j] = self.roots[j - 1];
+        self.roots[i] = root;
+        self.len += 1;
+    }
+
+    fn mode(self: *const Access, root: *Storage) pyz.RwLock.Mode {
+        return if (self.output == root) .exclusive else .shared;
+    }
+
+    fn waitHost(self: *const Access, storage: *Storage, upload: ?*core.device.transfer.Pinned) void {
+        const host = storage.access_root.pinned() orelse return;
+        // Repeated asynchronous uploads order themselves on the CUDA stream.
+        if (host == upload) return;
+        // Even readers can consume and destroy the pending DMA event. Protect
+        // it with the same lock as transfer submission, then let readers run.
+        if (!self.device) device_mutex.lock();
+        defer if (!self.device) device_mutex.unlock();
+        host.finish();
+    }
+
+    pub fn end(self: *const Access) void {
+        if (!pyz.free_threaded) return;
+        if (self.device) device_mutex.unlock();
         var i = self.len;
         while (i > 0) {
             i -= 1;
-            self.locks[i].unlock();
+            const root = self.roots[i];
+            root.cpu_lock.unlock(self.mode(root));
         }
     }
 };
@@ -84,7 +126,7 @@ pub const Storage = struct {
     // Re-importing a native buffer can change its origin and layout while
     // retaining the original synchronization state through its exporter.
     access_root: *Storage,
-    cpu_mutex: pyz.Mutex,
+    cpu_lock: pyz.RwLock,
     // The last Python reference can disappear inside graph capture even
     // for unrelated tensors. Their CUDA frees must wait until capture ends.
     deferred_next: ?*Storage,
@@ -97,13 +139,8 @@ pub const Storage = struct {
     fn create() !*Storage {
         const self = try allocator.create(Storage);
         self.access_root = self;
-        self.cpu_mutex = .{};
+        self.cpu_lock = .{};
         return self;
-    }
-
-    pub fn mutex(self: *Storage) *pyz.Mutex {
-        if (self.backing != .cpu) return &device_mutex;
-        return &self.access_root.cpu_mutex;
     }
 
     /// Planning only needs the address. Access.begin waits for pending DMA

@@ -1,4 +1,5 @@
 //! Generic CPython ABI helpers and equivalents of Python.h macros.
+const std = @import("std");
 const py = @import("py");
 
 pub const Object = [*c]py.PyObject;
@@ -16,6 +17,37 @@ pub const Mutex = struct {
 
     pub fn unlock(self: *Mutex) void {
         if (free_threaded) py.PyMutex_Unlock(&self.raw);
+    }
+};
+
+/// Use the native fast path while attached. A blocking wait must let
+/// CPython stop the world for GC, even on a free-threaded interpreter.
+pub const RwLock = struct {
+    pub const Mode = enum { shared, exclusive };
+    const io = std.Io.Threaded.global_single_threaded.io();
+    raw: if (free_threaded) std.Io.RwLock else void = if (free_threaded) .init else {},
+
+    pub fn lock(self: *RwLock, mode: Mode) void {
+        if (!free_threaded) return;
+        const acquired = switch (mode) {
+            .shared => self.raw.tryLockShared(io),
+            .exclusive => self.raw.tryLock(io),
+        };
+        if (acquired) return;
+        const state = py.PyEval_SaveThread();
+        defer py.PyEval_RestoreThread(state);
+        switch (mode) {
+            .shared => self.raw.lockSharedUncancelable(io),
+            .exclusive => self.raw.lockUncancelable(io),
+        }
+    }
+
+    pub fn unlock(self: *RwLock, mode: Mode) void {
+        if (!free_threaded) return;
+        switch (mode) {
+            .shared => self.raw.unlockShared(io),
+            .exclusive => self.raw.unlock(io),
+        }
     }
 };
 

@@ -41,9 +41,8 @@ const Header = extern struct {
 
     pub fn setWritable(self: *Header, enabled: bool) void {
         // Serialize permission changes with commits through this view.
-        const mutex = self.storage.mutex();
-        mutex.lock();
-        defer mutex.unlock();
+        const guard = Access.metadataWrite(self.storage);
+        defer guard.end();
         @atomicStore(bool, &self.write_enabled, enabled, .release);
     }
 
@@ -185,7 +184,7 @@ fn getBuffer(obj: Object, view: [*c]py.Py_buffer, flags: c_int) callconv(.c) c_i
         return -1;
     }
     const h = header(obj);
-    const guard = Access.begin(&.{h.storage});
+    const guard = Access.read(h.storage);
     const origin = h.storage.address();
     const writable = h.writable();
     guard.end();

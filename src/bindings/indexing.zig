@@ -90,7 +90,7 @@ pub fn Api(comptime T: type) type {
             var bytes: [16]u8 = undefined;
             const out = bytes[0..view.dtype.width()];
             const h = T.header(obj);
-            const guard = T.Access.begin(&.{h.storage});
+            const guard = T.Access.read(h.storage);
             if (h.storage.backing == .cpu) {
                 @memcpy(out, h.borrow(&view).bytesAt(index)[0..out.len]);
                 guard.end();

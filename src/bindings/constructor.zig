@@ -38,7 +38,7 @@ pub fn Api(comptime T: type) type {
             const source = T.header(owner);
             // Complete pending host transfers before publishing a raw pointer.
             if (source.storage.access_root.pinned() != null) {
-                const guard = T.Access.begin(&.{source.storage});
+                const guard = T.Access.read(source.storage);
                 guard.end();
             }
             const buf = source.resource() catch |err| return binding.failure(err);
@@ -112,7 +112,7 @@ pub fn Api(comptime T: type) type {
                 pyz.decref(result);
                 return binding.failure(err);
             };
-            const guard = T.Access.begin(&.{storage});
+            const guard = T.Access.read(storage);
             const status = core.dispatch.castInto(.{ .layout = &h.layout, .buffer = buffer }, src);
             guard.end();
             status catch |err| {

@@ -21,11 +21,17 @@ mutexes.
 
 ## Concurrent tensor operations
 
-Independent CPU allocations can run concurrently. Native reads and writes
-on the same CPU storage take a common lock, including operations on slices,
-transposes, reversed views and `out=` tensors. The lock also follows a
-direct round trip through an Arvon DLPack capsule or a Python memoryview
-whose exporter is an Arvon Tensor.
+Native CPU operations can read the same allocation concurrently. For
+example, several threads can call `matmul(a, weight, out=result)` with
+one shared weight tensor and a private result per thread. A writable
+input can still be read concurrently. Calling `readonly()` is optional.
+
+Writes require exclusive access to the destination allocation, including
+in-place updates and `out=`. If a destination aliases an input, Arvon
+takes one exclusive lock for that allocation before execution. Slices,
+transposes and reversed views share the same lock, even for disjoint
+ranges. The lock also follows a direct round trip through an Arvon
+DLPack capsule or a Python memoryview whose exporter is an Arvon Tensor.
 
 For example, each `add_` below performs one update under the storage lock.
 
@@ -79,9 +85,9 @@ assumes a single Python interpreter and valid buffer and DLPack producers.
 | Area | Synchronization and ownership |
 | --- | --- |
 | [Python boundary](../src/python.zig), [constructors](../src/bindings/constructor.zig) and [CUDA discovery](../src/bindings/cuda.zig) | Retain list elements, modules and heap types during use. Snapshot the module search path before borrowing string data. Borrow tuple elements only while holding their owner. |
-| [Tensor](../src/tensor.zig) and [storage](../src/storage.zig) | Views retain the root. Layouts stay fixed. Access guards deduplicate up to two inputs and one output, acquire mutexes in address order, and release in reverse order. Writable flags use atomic reads and serialized updates. |
+| [Tensor](../src/tensor.zig) and [storage](../src/storage.zig) | Access guards deduplicate CPU storage roots, select shared or exclusive access, and lock in address order before taking any device lock. Contended waits detach the Python thread state. Locks are released in reverse order. Writable flags use atomic reads and serialized updates. |
 | [Dispatch](../src/bindings/dispatch.zig), [mutation](../src/bindings/mutation.zig) and [reads](../src/bindings/properties.zig) | Resolve Python callbacks before locking. Recheck write access at execution. Copy scalar bytes and CPU list snapshots before boxing Python objects. Convert errors to Python exceptions after unlocking. |
-| [DLPack](../src/dlpack.zig) and [device transfers](../src/bindings/device.zig) | Claim and rename a capsule in one CPython critical section. A managed export retains its owner. Local reimports reuse the original lock, pending host transfer state and CUDA fence. Pinned storage waits for pending transfers before host access. |
+| [DLPack](../src/dlpack.zig) and [device transfers](../src/bindings/device.zig) | Claim and rename a capsule in one CPython critical section. A managed export retains its owner. Local reimports reuse the original lock, pending host transfer state and CUDA fence. The device mutex protects completion of pending transfers even when multiple readers share pinned memory. |
 | [CPU cache](../src/core/storage_cache.zig), [workers](../src/kernels/cpu/pool.zig) and [BLAS](../src/kernels/cpu/blas.zig) | Cache bins and statistics share a mutex. An atomic owner controls worker slots and scratch buffers. Concurrent pool submissions use private scratch. A busy CBLAS path falls back to native GEMM. |
 | [Accelerator control](../src/bindings/cuda_control.zig) and [CUDA runtime](../src/runtime/cuda.zig) | One submission lock spans waits, launches and fence updates, including graph replay. Device execution remains asynchronous. Event descriptors have individual locks. Device selection, streams, precision and capture state are thread-local. |
 | [CUDA libraries](../src/runtime/cuda/loader.zig), [memory](../src/runtime/cuda/memory.zig) and [handles](../src/kernels/cuda/handles.zig) | Loader configuration freezes before user-space library lookup. Per-library locks protect initialization. Cache operations protect idle allocations and counters. Handles are leased exclusively. |
@@ -93,8 +99,12 @@ assumes a single Python interpreter and valid buffer and DLPack producers.
 Run [the compatibility script](../scripts/test-python.sh) for CPU and
 NumPy tests on all six builds. The [free-threading tests](../tests/test_free_threading.py)
 exercise import, alias updates, opposing copies, callbacks, capsule
-ownership, mutable inputs, concurrent GEMM and cache eviction. With a
-visible CUDA device and the matching [CUDA extra](cuda.md#installation-and-device-selection),
+ownership, mutable inputs, shared matrix reads during writes, aliased
+matrix outputs and cache eviction. See the
+[shared matmul benchmark](performance.md#shared-cpu-inputs) for a
+throughput comparison.
+
+With a visible CUDA device and the matching [CUDA extra](cuda.md#installation-and-device-selection),
 `zig build test` also exercises shared events, pinned transfers and
 cross-stream updates through a DLPack alias.
 

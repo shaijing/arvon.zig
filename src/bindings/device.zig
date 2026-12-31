@@ -72,7 +72,7 @@ pub fn Api(comptime T: type) type {
             const h = T.header(obj);
             const result = T.allocateShape(obj.*.ob_type, shape, h.layout.dtype);
             if (result == null) return null;
-            const guard = T.Access.begin(&.{h.storage});
+            const guard = T.Access.read(h.storage);
             defer guard.end();
             core.mutation.copy(T.header(result).view(), h.view());
             return result;
@@ -86,7 +86,7 @@ pub fn Api(comptime T: type) type {
             const out = T.header(dst);
             const input = T.header(src);
             const upload = if (non_blocking and T.location(dst) == .cuda) input.storage.pinned() else null;
-            const guard = T.Access.transfer(&.{ out.storage, input.storage }, upload);
+            const guard = T.Access.transfer(&.{input.storage}, out.storage, upload);
             defer guard.end();
             if (!out.writable()) return error.ReadOnly;
             // CPU access waits for all pending DMA. A following upload only
@@ -218,7 +218,7 @@ pub fn Api(comptime T: type) type {
             if (h.storage.pinned() != null) return T.retain(obj);
             const pinned = allocatePinned(obj, h.layout.dims());
             if (pinned == null) return null;
-            const guard = T.Access.begin(&.{h.storage});
+            const guard = T.Access.read(h.storage);
             defer guard.end();
             core.mutation.copy(T.header(pinned).view(), h.view());
             return pinned;
@@ -234,7 +234,7 @@ pub fn Api(comptime T: type) type {
             const stream = @import("cuda_control.zig").getStream(capsule) orelse return null;
             const scope = core.cuda.Scope.enter(buffer.location.cuda) catch |err| return failure(err);
             defer scope.exit();
-            const guard = T.Access.begin(&.{T.header(obj).storage});
+            const guard = T.Access.read(T.header(obj).storage);
             const status = if (buffer.cuda_fence == null) stream.synchronize() else buffer.recordStream(stream.*);
             guard.end();
             status catch |err| return failure(err);

@@ -52,7 +52,7 @@ pub fn Api(comptime T: type) type {
         }
 
         fn write(obj: Object, comptime op: core.dispatch.Operator, layout: Layout, src: Host, storage: ?*Storage) bool {
-            const guard = T.Access.begin(&.{ T.header(obj).storage, storage });
+            const guard = T.Access.begin(&.{storage}, T.header(obj).storage);
             const status = writeLocked(obj, op, layout, src);
             guard.end();
             status catch |err| return failedWrite(err);
@@ -107,7 +107,7 @@ pub fn Api(comptime T: type) type {
                     _ = pyz.fail(py.PyExc_ValueError, "device copy requires matching devices and dtypes");
                     return false;
                 }
-                const guard = T.Access.begin(&.{ T.header(obj).storage, h.storage });
+                const guard = T.Access.begin(&.{h.storage}, T.header(obj).storage);
                 const status = if (T.header(obj).writable()) T.Devices.assign(.copy, obj, &dst, resident, &layout) else error.ReadOnly;
                 guard.end();
                 status catch |err| return failedWrite(err);
