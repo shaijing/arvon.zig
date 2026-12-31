@@ -1,6 +1,7 @@
 import gc
 import math
 import operator
+import sysconfig
 import unittest
 import weakref
 from array import array
@@ -19,6 +20,7 @@ except ModuleNotFoundError as exc:
 class ExtensionTests(unittest.TestCase):
     def test_native(self):
         self.assertIsInstance(arvon._native.__loader__, ExtensionFileLoader)
+        self.assertTrue(arvon._native.__file__.endswith(sysconfig.get_config_var("EXT_SUFFIX")))
         self.assertIs(arvon.Tensor, arvon._native.Tensor)
         self.assertEqual(arvon.Tensor.__name__, "Tensor")
         self.assertEqual(arvon.Tensor.__module__, "arvon")
@@ -198,6 +200,19 @@ class DTypeTests(unittest.TestCase):
             arvon.Tensor([2**64 - 1, 1], "uint64").sum()
         with self.assertRaises(OverflowError):
             arvon.Tensor([2**32], "uint64").sum_squares()
+
+    def test_signed_index_conversion(self):
+        class NegativeOne:
+            def __index__(self):
+                return -1
+
+        class BadIndex:
+            def __index__(self):
+                raise ValueError("invalid index")
+
+        self.assertEqual(arvon.Tensor(NegativeOne(), "int64").item(), -1)
+        with self.assertRaisesRegex(ValueError, "invalid index"):
+            arvon.Tensor(BadIndex(), "int64")
 
     def test_float_values(self):
         a = arvon.Tensor([0.5, 1.25], "float32")

@@ -11,20 +11,34 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "storage_cache", storage_cache);
     const config = b.run(&.{
         python, "-c",
-        \\import sys, sysconfig as s
-        \\print(s.get_path('include'))
+        \\import os, sys, sysconfig as s
+        \\if sys.implementation.name != 'cpython' or sys.version_info < (3, 13):
+        \\    sys.exit(f'Arvon requires CPython 3.13 or later, got {sys.executable}')
+        \\include = s.get_path('include')
+        \\if not os.path.isfile(os.path.join(include, 'Python.h')):
+        \\    sys.exit(f'Missing {include}/Python.h for {sys.executable}. Install the matching CPython development headers.')
+        \\print(include)
+        \\print(s.get_path('platinclude'))
         \\print(s.get_config_var('EXT_SUFFIX'))
     });
-    var lines = std.mem.tokenizeScalar(u8, config, '\n');
+    var lines = std.mem.tokenizeAny(u8, config, "\r\n");
     const include = lines.next().?;
+    const platinclude = lines.next().?;
     const filename = b.fmt("_native{s}", .{lines.next().?});
 
+    // translate-c needs a typed initializer to expand PyModuleDef_HEAD_INIT.
+    // Let the selected Python.h supply the object layout and reference count.
+    const header = b.addWriteFiles().add("py.h",
+        \\#include <Python.h>
+        \\static const PyModuleDef_Base pyz_module_head = PyModuleDef_HEAD_INIT;
+    );
     const py = b.addTranslateC(.{
-        .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ include, "Python.h" }) },
+        .root_source_file = header,
         .target = target,
         .optimize = optimize,
     });
     py.addIncludePath(.{ .cwd_relative = include });
+    if (!std.mem.eql(u8, include, platinclude)) py.addIncludePath(.{ .cwd_relative = platinclude });
 
     const mod = b.addModule("arvon", .{
         .root_source_file = b.path("src/root.zig"),

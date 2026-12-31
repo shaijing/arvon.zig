@@ -2,9 +2,9 @@
 
 ## Build from source
 
-Use CPython 3.14 or later with development headers and Zig 0.17.1 on
-`PATH`. The development commands below have been tested on Linux x86_64
-with CPython 3.14.11. Run them from the repository root.
+Use CPython 3.13, 3.14, or 3.15 with matching development headers and
+Zig 0.17.1 on `PATH`. Run the commands below from the repository root.
+The checkout defaults to CPython 3.13.
 
 ```sh
 uv sync
@@ -17,10 +17,15 @@ to build a ReleaseFast extension in `python/arvon/`. Importing `arvon`
 loads `arvon._native`. For a regular source installation, use
 `python -m pip install .`.
 
-[build.zig](../build.zig) reads the include directory and extension
-suffix from Python's `sysconfig` and translates `Python.h` with Zig's
-`translate-c`. By default it uses `.venv/bin/python`. Override the
-interpreter with `zig build -Dpython=/path/to/python`.
+[build.zig](../build.zig) reads the header directories and extension
+suffix from the selected interpreter's `sysconfig`. Zig's `translate-c`
+expands `PyModuleDef_HEAD_INIT` from that interpreter's `Python.h`.
+Each minor version loads its own `_native` binary.
+
+Zig uses `.venv/bin/python` by default. Select a different version with
+`uv sync --python 3.15`, or use `zig build test -Dpython=/path/to/python`
+to keep the current virtual environment. If a system interpreter lacks
+`Python.h`, install its development package or use a uv-managed interpreter.
 
 After editing native code, rebuild the in-place extension and start a
 new Python process. A process that already imported the module keeps
@@ -48,6 +53,15 @@ The allocator and cache switches are independent build-time choices.
 For runtime thread limits and tuning, see [performance](performance.md).
 
 ## Test coverage
+
+From a source checkout, run the [CPython compatibility tests](../scripts/test-python.sh)
+to build and test the installed package on all three supported versions.
+The script uses isolated uv environments with NumPy, hides CUDA devices,
+and leaves `.venv` unchanged.
+
+```sh
+./scripts/test-python.sh
+```
 
 `zig build test` runs native Zig tests and Python integration tests.
 Zig unit tests live alongside the implementation. Python tests use
@@ -96,6 +110,14 @@ Setuptools uses [MANIFEST.in](../MANIFEST.in) to include native sources
 and guides in the source distribution. The default build produces a
 source archive and a platform-specific wheel in `dist/`.
 
+To build a wheel for each supported CPython version, run
+
+```sh
+for version in 3.13 3.14 3.15; do
+    uv build --wheel --python "$version"
+done
+```
+
 On glibc-based Linux, the wheel build targets glibc 2.35 and a baseline
 CPU. `setup.py` sets the corresponding manylinux platform tag. Editable
 installs and ordinary `zig build` runs instead target the host CPU.
@@ -107,11 +129,11 @@ than the declared tag.
 
 Match the CPython ABI, operating system, and architecture to the wheel
 filename. Installing a matching wheel requires no Zig compiler. For
-example, on Linux x86_64 with CPython 3.14 and glibc 2.35 or newer, run
+example, on Linux x86_64 with CPython 3.13 and glibc 2.35 or newer, run
 the following from the checkout after building.
 
 ```sh
-python -m pip install ./dist/arvon-0.1.0-cp314-cp314-manylinux_2_35_x86_64.whl
+python -m pip install ./dist/arvon-0.1.0-cp313-cp313-manylinux_2_35_x86_64.whl
 ```
 
 ### Verify a release
@@ -120,10 +142,10 @@ Inspect the platform tag and test the wheel in an isolated interpreter
 so the checkout cannot shadow the installed package.
 
 ```sh
-wheel=./dist/arvon-0.1.0-cp314-cp314-manylinux_2_35_x86_64.whl
+wheel=./dist/arvon-0.1.0-cp313-cp313-manylinux_2_35_x86_64.whl
 uvx auditwheel show "$wheel"
 unzip -p "$wheel" '*.dist-info/WHEEL'
-uv run --isolated --no-project --python 3.14 --with "$wheel" \
+uv run --isolated --no-project --python 3.13 --with "$wheel" \
   python -I -c 'from arvon import Tensor; assert Tensor([40, 2]).sum().item() == 42'
 ```
 

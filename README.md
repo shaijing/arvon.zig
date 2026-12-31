@@ -8,14 +8,16 @@ CUDA on Linux and Metal on macOS support a subset of operations and dtypes.
 
 ## Install
 
-From a source checkout, use CPython 3.14 or later with development headers
-and Zig 0.17.1 on your `PATH`.
+Arvon supports CPython 3.13, 3.14, and 3.15. Building from source requires
+the matching Python development headers and Zig 0.17.1 on your `PATH`.
 
 ```sh
 python -m pip install .
 ```
 
 For an editable install, run `uv sync` and use `.venv/bin/python`.
+The checkout defaults to 3.13. Use `uv sync --python 3.14` or
+`uv sync --python 3.15` to select another version.
 You can also install a [compatible wheel](docs/development.md#install-a-wheel)
 without Zig.
 

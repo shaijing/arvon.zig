@@ -63,7 +63,7 @@ pub fn box(value: anytype) Object {
     if (comptime core.isComplex(T)) return py.PyComplex_FromDoubles(value.re, value.im);
     if (T == bool) return py.PyBool_FromLong(@intFromBool(value));
     if (@typeInfo(T) == .float) return py.PyFloat_FromDouble(value);
-    if (@typeInfo(T).int.signedness == .unsigned) return py.PyLong_FromUInt64(value);
+    if (@typeInfo(T).int.signedness == .unsigned) return py.PyLong_FromUnsignedLongLong(value);
     return pyz.integer(value);
 }
 
@@ -103,8 +103,8 @@ pub fn unbox(comptime T: type, obj: Object) ?T {
         if (value == @import("std").math.maxInt(u64) and py.PyErr_Occurred() != null) return null;
         return checked(T, value);
     }
-    var value: i64 = undefined;
-    if (py.PyLong_AsInt64(obj, &value) != 0) return null;
+    const value = py.PyLong_AsLongLong(obj);
+    if (value == -1 and py.PyErr_Occurred() != null) return null;
     return checked(T, value);
 }
 

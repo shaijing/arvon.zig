@@ -3,7 +3,13 @@ name = "arvon"
 version = "0.1.0"
 description = "A CPython extension written in Zig"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.13"
+classifiers = [
+  "Programming Language :: Python :: Implementation :: CPython",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
+]
 license-files = ["vendor/mimalloc/LICENSE"]
 authors = [{ name = "shaijing", email = "lingyu@science4ai.com" }]
 dependencies = []
